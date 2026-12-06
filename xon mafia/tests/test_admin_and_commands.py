@@ -159,3 +159,17 @@ def test_configurable_welcome_bonus_from_admin(tmp_path: Path):
             await db.close()
 
     _run(scenario())
+
+
+def test_admin_ids_flexible_parsing_and_lower_rewards():
+    from bot.config import _parse_admin_ids
+
+    assert _parse_admin_ids("12345") == {12345}
+    assert _parse_admin_ids("12345, 67890") == {12345, 67890}
+    assert _parse_admin_ids("[12345 67890]") == {12345, 67890}
+    assert _parse_admin_ids("") == set()
+
+    cfg = Config(bot_token="test")
+    assert cfg.win_coin_reward == 100
+    assert cfg.win_olmos_reward == 1
+    assert cfg.participation_coin_reward == 30

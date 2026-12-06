@@ -217,3 +217,58 @@ def test_commissar_shoot_hero_only_hp_and_multiplayer_voting_lynch(tmp_path: Pat
             await db.close()
 
     _run(scenario())
+
+
+def test_finish_game_winners_losers_in_group_and_rewards_in_dm(tmp_path: Path):
+    async def scenario():
+        cfg = Config(bot_token="test", database_path=str(tmp_path / "finish.db"))
+        db = Database(cfg.database_path, cfg)
+        await db.init()
+        try:
+            for uid, name in [(1, "Don"), (2, "Doc"), (3, "Civ")]:
+                await db.ensure_user(uid, name)
+
+            group_msgs = []
+            dm_msgs = {}
+
+            gm = GameManager(bot=None, db=db, config=cfg)
+
+            async def fake_send_group(chat_id, text, reply_markup=None):
+                group_msgs.append((chat_id, text))
+
+            async def fake_send_dm(user_id, text, reply_markup=None):
+                dm_msgs[user_id] = text
+                return True
+
+            gm._send_group = fake_send_group
+            gm._send_dm = fake_send_dm
+
+            game = GameState(chat_id=-100999, creator_id=1, phase=GamePhase.DAY, day_number=2)
+            gm.games[-100999] = game
+            game.players = {
+                1: PlayerState(user_id=1, full_name="Don", role_id=RoleId.DON, alive=False),
+                2: PlayerState(user_id=2, full_name="Doc", role_id=RoleId.DOCTOR, alive=True),
+                3: PlayerState(user_id=3, full_name="Civ", role_id=RoleId.CIVILIAN, alive=True),
+            }
+
+            await gm._finish_game(game, "peaceful")
+
+            assert len(group_msgs) == 1
+            group_txt = group_msgs[0][1]
+            assert "G'oliblar" in group_txt
+            assert "Mag'lublar" in group_txt
+            assert "Doc" in group_txt and "Civ" in group_txt and "Don" in group_txt
+            # Rewards must NOT be shown in group summary, only sent in DMs
+            assert f"+{cfg.win_coin_reward}" not in group_txt
+
+            # Every player received personal DM with their reward
+            assert set(dm_msgs.keys()) == {1, 2, 3}
+            assert f"+{cfg.win_coin_reward:,}" in dm_msgs[2]
+            assert f"+{cfg.win_olmos_reward:,}" in dm_msgs[2]
+            assert f"+{cfg.participation_coin_reward:,}" in dm_msgs[1]
+            assert "G'ALABA" in dm_msgs[2]
+            assert "MAG'LUBIYAT" in dm_msgs[1]
+        finally:
+            await db.close()
+
+    _run(scenario())
