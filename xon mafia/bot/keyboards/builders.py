@@ -378,14 +378,17 @@ def admin_home_kb(maintenance: bool = False) -> InlineKeyboardMarkup:
     )
     kb.row(
         InlineKeyboardButton(text="🎁 Welcome", callback_data="adm:welcome"),
+        InlineKeyboardButton(text="💱 Kurs", callback_data="adm:rates"),
+    )
+    kb.row(
         InlineKeyboardButton(text=maint_label, callback_data="adm:maint"),
-    )
-    kb.row(
         InlineKeyboardButton(text="🧾 Audit log", callback_data="adm:audit"),
-        InlineKeyboardButton(text="🎮 Faol o'yinlar", callback_data="adm:games"),
     )
     kb.row(
+        InlineKeyboardButton(text="🎮 Faol o'yinlar", callback_data="adm:games"),
         InlineKeyboardButton(text="🔄 Yangilash", callback_data="adm:home"),
+    )
+    kb.row(
         InlineKeyboardButton(text="🏠 Menyu", callback_data="menu:home"),
     )
     return kb.as_markup()
@@ -664,5 +667,22 @@ def admin_promos_kb(promos: List[PromoCode]) -> InlineKeyboardMarkup:
             )
         )
     kb.row(InlineKeyboardButton(text="➕ Promokod yaratish", callback_data="adm:add_promo"))
+    kb.row(InlineKeyboardButton(text="⬅️ Admin panel", callback_data="adm:home"))
+    return kb.as_markup()
+
+
+def admin_rates_kb() -> InlineKeyboardMarkup:
+    kb = InlineKeyboardBuilder()
+    kb.row(
+        InlineKeyboardButton(text="📈 Sotib -50", callback_data="adm:rbuy:-50"),
+        InlineKeyboardButton(text="📈 Sotib +50", callback_data="adm:rbuy:50"),
+        InlineKeyboardButton(text="📈 +100", callback_data="adm:rbuy:100"),
+    )
+    kb.row(
+        InlineKeyboardButton(text="📉 Sotish -50", callback_data="adm:rsell:-50"),
+        InlineKeyboardButton(text="📉 Sotish +50", callback_data="adm:rsell:50"),
+        InlineKeyboardButton(text="📉 +100", callback_data="adm:rsell:100"),
+    )
+    kb.row(InlineKeyboardButton(text="✏️ Aniq kurs kiritish", callback_data="adm:set_rates"))
     kb.row(InlineKeyboardButton(text="⬅️ Admin panel", callback_data="adm:home"))
     return kb.as_markup()

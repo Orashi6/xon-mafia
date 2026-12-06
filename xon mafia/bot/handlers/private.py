@@ -515,25 +515,24 @@ async def cb_menu_daily(cb: CallbackQuery, db: Database) -> None:
 
 
 @router.callback_query(F.data == "menu:exchange")
-async def cb_menu_exchange(cb: CallbackQuery, db: Database, config: Config) -> None:
-    user = await db.ensure_user(cb.from_user.id, cb.from_user.full_name, cb.from_user.username)
+async def cb_menu_exchange(cb: CallbackQuery, db: Database) -> None:
+    user, (buy_price, sell_price) = await asyncio.gather(
+        db.ensure_user(cb.from_user.id, cb.from_user.full_name, cb.from_user.username),
+        db.get_exchange_rates(),
+    )
     text = (
         "💱 <b>VALYUTA AYIRBOSHLASH</b>\n\n"
         f"💵 Xon Coin: <b>{user.xon_coin:,}</b>\n"
         f"💎 Olmos: <b>{user.olmos:,}</b>\n\n"
-        f"📈 Sotib olish: <b>{config.olmos_buy_price_coin:,} 💵 = 1 💎</b>\n"
-        f"📉 Sotish: <b>1 💎 = {config.olmos_sell_price_coin:,} 💵</b>"
+        f"📈 Sotib olish: <b>{buy_price:,} 💵 = 1 💎</b>\n"
+        f"📉 Sotish: <b>1 💎 = {sell_price:,} 💵</b>"
     )
-    await _safe_edit(
-        cb,
-        text,
-        reply_markup=exchange_kb(config.olmos_buy_price_coin, config.olmos_sell_price_coin),
-    )
+    await _safe_edit(cb, text, reply_markup=exchange_kb(buy_price, sell_price))
     await cb.answer()
 
 
 @router.callback_query(F.data.startswith("ex:"))
-async def cb_exchange_action(cb: CallbackQuery, db: Database, config: Config) -> None:
+async def cb_exchange_action(cb: CallbackQuery, db: Database) -> None:
     parts = (cb.data or "").split(":")
     if len(parts) != 3 or not parts[2].isdigit():
         await cb.answer("Noto'g'ri so'rov.", show_alert=True)
@@ -549,21 +548,20 @@ async def cb_exchange_action(cb: CallbackQuery, db: Database, config: Config) ->
         ok, msg = False, "Noma'lum amal."
 
     await cb.answer(msg, show_alert=not ok)
-    user = await db.get_user(cb.from_user.id)
+    user, (buy_price, sell_price) = await asyncio.gather(
+        db.get_user(cb.from_user.id),
+        db.get_exchange_rates(),
+    )
     if user:
         text = (
             "💱 <b>VALYUTA AYIRBOSHLASH</b>\n\n"
             f"{msg}\n\n"
             f"💵 Xon Coin: <b>{user.xon_coin:,}</b>\n"
             f"💎 Olmos: <b>{user.olmos:,}</b>\n\n"
-            f"📈 Sotib olish: <b>{config.olmos_buy_price_coin:,} 💵 = 1 💎</b>\n"
-            f"📉 Sotish: <b>1 💎 = {config.olmos_sell_price_coin:,} 💵</b>"
+            f"📈 Sotib olish: <b>{buy_price:,} 💵 = 1 💎</b>\n"
+            f"📉 Sotish: <b>1 💎 = {sell_price:,} 💵</b>"
         )
-        await _safe_edit(
-            cb,
-            text,
-            reply_markup=exchange_kb(config.olmos_buy_price_coin, config.olmos_sell_price_coin),
-        )
+        await _safe_edit(cb, text, reply_markup=exchange_kb(buy_price, sell_price))
 
 
 @router.callback_query(F.data.startswith("menu:top:"))

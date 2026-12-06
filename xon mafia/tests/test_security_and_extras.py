@@ -217,3 +217,36 @@ def test_chat_keeper_mute_duration_and_dot_commands():
     assert DOT_CMD_RE.match(".unmute") is not None
     assert DOT_CMD_RE.match(".unban 12345") is not None
     assert DOT_CMD_RE.match("salom .del") is None
+
+
+def test_admin_configurable_exchange_rates(tmp_path: Path):
+    async def scenario():
+        cfg = Config(bot_token="test", database_path=str(tmp_path / "rates.db"))
+        db = Database(cfg.database_path, cfg)
+        await db.init()
+        try:
+            assert await db.get_exchange_rates() == (cfg.olmos_buy_price_coin, cfg.olmos_sell_price_coin)
+
+            # Admin updates rates to 500 buy / 350 sell
+            assert await db.set_exchange_rates(buy_price=500, sell_price=350) == (500, 350)
+            assert await db.get_exchange_rates() == (500, 350)
+
+            await db.ensure_user(1, "Trader")
+            await db.add_balance(1, coin=1000)
+            before = await db.get_user(1)
+
+            ok1, _ = await db.exchange_coin_to_olmos(1, 2)  # costs 2 * 500 = 1000 coin
+            assert ok1 is True
+            mid = await db.get_user(1)
+            assert mid.xon_coin == before.xon_coin - 1000
+            assert mid.olmos == before.olmos + 2
+
+            ok2, _ = await db.exchange_olmos_to_coin(1, 1)  # gains 1 * 350 = 350 coin
+            assert ok2 is True
+            after = await db.get_user(1)
+            assert after.xon_coin == mid.xon_coin + 350
+            assert after.olmos == mid.olmos - 1
+        finally:
+            await db.close()
+
+    _run(scenario())

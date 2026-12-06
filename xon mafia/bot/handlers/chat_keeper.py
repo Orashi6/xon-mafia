@@ -136,6 +136,8 @@ async def _get_group_admin_ids(message: Message) -> Set[int]:
 
 
 async def _is_group_admin(message: Message, user_id: int, config: Config) -> bool:
+    if message.sender_chat is not None and message.sender_chat.id == message.chat.id:
+        return True
     if user_id in config.admin_ids:
         return True
     admin_ids = await _get_group_admin_ids(message)

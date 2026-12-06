@@ -19,6 +19,7 @@ from bot.keyboards.builders import (
     admin_grant_hero_kb,
     admin_home_kb,
     admin_promos_kb,
+    admin_rates_kb,
     admin_stars_kb,
     admin_user_manage_kb,
     admin_users_kb,
@@ -109,6 +110,16 @@ async def _build_promos_admin_text(db: Database) -> str:
         ]
     )
     return "\n".join(lines)
+
+
+async def _build_rates_admin_text(db: Database) -> str:
+    buy_p, sell_p = await db.get_exchange_rates()
+    return (
+        "💱 <b>ALMASHTIRISH KURSI</b>\n\n"
+        f"📈 Sotib olish: <b>{buy_p:,} 💵 Xon Coin = 1 💎 Olmos</b>\n"
+        f"📉 Sotish: <b>1 💎 Olmos = {sell_p:,} 💵 Xon Coin</b>\n\n"
+        "Aniq kiritish: <code>/set_rate &lt;sotib&gt; &lt;sotish&gt;</code>"
+    )
 
 
 async def _build_audit_text(db: Database) -> str:
@@ -1261,6 +1272,20 @@ async def on_admin_pending_input(message: Message, db: Database, config: Config)
         await message.answer(msg, parse_mode="HTML", reply_markup=admin_channels_kb(channels))
         return
 
+    if action == "set_rates":
+        parts = raw.split()
+        if len(parts) != 2 or not parts[0].isdigit() or not parts[1].isdigit():
+            await message.answer("❌ Format: <code>sotib sotish</code>\nMisol: <code>400 250</code>", parse_mode="HTML")
+            return
+        b, sl = await db.set_exchange_rates(buy_price=int(parts[0]), sell_price=int(parts[1]))
+        await db.log_admin_action(message.from_user.id, "set_rates", details=f"buy={b}, sell={sl}")
+        await message.answer(
+            "✅ Kurs yangilandi!\n\n" + await _build_rates_admin_text(db),
+            parse_mode="HTML",
+            reply_markup=admin_rates_kb(),
+        )
+        return
+
 
 # ---------------- MAINTENANCE, AUDIT LOG, PROMOS & BROADCAST CONFIRM ----------------
 
@@ -1403,3 +1428,82 @@ async def cb_admin_del_promo(cb: CallbackQuery, db: Database, config: Config) ->
     promos = await db.list_promos()
     await cb.answer("🗑️ Promokod o'chirildi.")
     await _safe_edit(cb, await _build_promos_admin_text(db), reply_markup=admin_promos_kb(promos))
+
+
+# ---------------- EXCHANGE RATES ADMIN CONTROLS ----------------
+
+@router.message(Command("set_rate", "set_rates"))
+async def cmd_set_rates(
+    message: Message,
+    command: CommandObject,
+    db: Database,
+    config: Config,
+) -> None:
+    if not _is_admin(message, config):
+        return
+    parts = (command.args or "").split()
+    if len(parts) != 2 or not parts[0].isdigit() or not parts[1].isdigit():
+        await message.answer(
+            "Format: <code>/set_rate &lt;sotib_olish&gt; &lt;sotish&gt;</code>\n"
+            "Misol: <code>/set_rate 400 250</code>",
+            parse_mode="HTML",
+        )
+        return
+    b, sl = await db.set_exchange_rates(buy_price=int(parts[0]), sell_price=int(parts[1]))
+    await db.log_admin_action(message.from_user.id, "set_rates", details=f"buy={b}, sell={sl}")
+    await message.answer(
+        "✅ Kurs yangilandi!\n\n" + await _build_rates_admin_text(db),
+        parse_mode="HTML",
+        reply_markup=admin_rates_kb(),
+    )
+
+
+@router.callback_query(F.data == "adm:rates")
+async def cb_admin_rates(cb: CallbackQuery, db: Database, config: Config) -> None:
+    if not _is_admin_id(cb.from_user.id, config):
+        await cb.answer("❌ Faqat adminlar uchun!", show_alert=True)
+        return
+    await _safe_edit(cb, await _build_rates_admin_text(db), reply_markup=admin_rates_kb())
+    await cb.answer()
+
+
+@router.callback_query(F.data.startswith("adm:rbuy:"))
+async def cb_admin_rate_buy(cb: CallbackQuery, db: Database, config: Config) -> None:
+    if not _is_admin_id(cb.from_user.id, config):
+        await cb.answer("❌ Faqat adminlar uchun!", show_alert=True)
+        return
+    delta = int((cb.data or "adm:rbuy:0").split(":")[2])
+    cur_buy, _ = await db.get_exchange_rates()
+    new_buy, new_sell = await db.set_exchange_rates(buy_price=max(10, cur_buy + delta))
+    await db.log_admin_action(cb.from_user.id, "set_rates", details=f"buy={new_buy}, sell={new_sell}")
+    await cb.answer(f"📈 Sotib olish kursi: {new_buy:,} 💵")
+    await _safe_edit(cb, await _build_rates_admin_text(db), reply_markup=admin_rates_kb())
+
+
+@router.callback_query(F.data.startswith("adm:rsell:"))
+async def cb_admin_rate_sell(cb: CallbackQuery, db: Database, config: Config) -> None:
+    if not _is_admin_id(cb.from_user.id, config):
+        await cb.answer("❌ Faqat adminlar uchun!", show_alert=True)
+        return
+    delta = int((cb.data or "adm:rsell:0").split(":")[2])
+    _, cur_sell = await db.get_exchange_rates()
+    new_buy, new_sell = await db.set_exchange_rates(sell_price=max(10, cur_sell + delta))
+    await db.log_admin_action(cb.from_user.id, "set_rates", details=f"buy={new_buy}, sell={new_sell}")
+    await cb.answer(f"📉 Sotish kursi: {new_sell:,} 💵")
+    await _safe_edit(cb, await _build_rates_admin_text(db), reply_markup=admin_rates_kb())
+
+
+@router.callback_query(F.data == "adm:set_rates")
+async def cb_admin_set_rates_prompt(cb: CallbackQuery, config: Config) -> None:
+    if not _is_admin_id(cb.from_user.id, config):
+        await cb.answer("❌ Faqat adminlar uchun!", show_alert=True)
+        return
+    _pending_admin_action[cb.from_user.id] = "set_rates"
+    await _safe_edit(
+        cb,
+        "💱 <b>ANIQ KURS KIRITISH</b>\n\n"
+        "Format: <code>sotib_olish sotish</code>\n"
+        "Misol: <code>450 300</code> (450 💵 = 1 💎 sotib olish, 1 💎 = 300 💵 sotish)",
+        reply_markup=admin_cancel_input_kb(),
+    )
+    await cb.answer()

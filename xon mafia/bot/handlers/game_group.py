@@ -18,7 +18,17 @@ def _is_group(message: Message) -> bool:
     return message.chat.type in ("group", "supergroup")
 
 
-async def _is_group_admin(bot, chat_id: int, user_id: int, config: Config) -> bool:
+async def _is_group_admin(
+    bot,
+    chat_id: int,
+    user_id: int,
+    config: Config,
+    *,
+    sender_chat_id: int | None = None,
+) -> bool:
+    # Anonymous group admin / owner posting as the group itself
+    if sender_chat_id is not None and sender_chat_id == chat_id:
+        return True
     if user_id in config.admin_ids:
         return True
     if bot is not None:
@@ -36,7 +46,14 @@ async def _can_manage_game(message: Message, creator_id: int, config: Config) ->
         return False
     if message.from_user.id == creator_id:
         return True
-    return await _is_group_admin(message.bot, message.chat.id, message.from_user.id, config)
+    sender_chat_id = message.sender_chat.id if message.sender_chat else None
+    return await _is_group_admin(
+        message.bot,
+        message.chat.id,
+        message.from_user.id,
+        config,
+        sender_chat_id=sender_chat_id,
+    )
 
 
 def _settings_text(gs: GroupSettings) -> str:
@@ -123,12 +140,19 @@ async def cmd_stopgame(message: Message, game_manager: GameManager, config: Conf
     await message.answer(msg)
 
 
-@router.message(Command("settings"))
+@router.message(Command("settings", "setting"))
 async def cmd_group_settings(message: Message, db: Database, config: Config) -> None:
     if not _is_group(message) or message.from_user is None:
         await message.answer("⚙️ Bu buyruq faqat guruh adminlari uchun guruh ichida ishlaydi.")
         return
-    if not await _is_group_admin(message.bot, message.chat.id, message.from_user.id, config):
+    sender_chat_id = message.sender_chat.id if message.sender_chat else None
+    if not await _is_group_admin(
+        message.bot,
+        message.chat.id,
+        message.from_user.id,
+        config,
+        sender_chat_id=sender_chat_id,
+    ):
         await message.answer("❌ Faqat guruh adminlari sozlamalarni o'zgartira oladi.")
         return
     gs = await db.get_group_settings(message.chat.id)

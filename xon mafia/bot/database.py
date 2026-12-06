@@ -459,6 +459,7 @@ class Database:
         self._cache_welcome: Optional[Tuple[int, int]] = None
         self._cache_star_packages: Optional[List[StarPackage]] = None
         self._cache_vip_price: Optional[int] = None
+        self._cache_exchange_rates: Optional[Tuple[int, int]] = None
         self._cache_group_settings: Dict[int, GroupSettings] = {}
 
     @property
@@ -810,10 +811,62 @@ class Database:
             await self._log_tx(s, receiver_id, currency, amount, f"transfer_from:{sender_id}")
             return True, "O'tkazma muvaffaqiyatli amalga oshirildi!"
 
+    async def get_exchange_rates(self) -> Tuple[int, int]:
+        """Return (olmos_buy_price_coin, olmos_sell_price_coin)."""
+        if self._cache_exchange_rates is not None:
+            return self._cache_exchange_rates
+        async with self._session() as s:
+            rows = await s.fetchall(
+                "SELECT key, value FROM bot_settings WHERE key IN ('exchange_buy_coin', 'exchange_sell_coin')"
+            )
+        mapping = {str(r["key"]): str(r["value"]) for r in rows}
+        buy_p = (
+            int(mapping["exchange_buy_coin"])
+            if mapping.get("exchange_buy_coin", "").isdigit() and int(mapping["exchange_buy_coin"]) > 0
+            else self.config.olmos_buy_price_coin
+        )
+        sell_p = (
+            int(mapping["exchange_sell_coin"])
+            if mapping.get("exchange_sell_coin", "").isdigit() and int(mapping["exchange_sell_coin"]) > 0
+            else self.config.olmos_sell_price_coin
+        )
+        self._cache_exchange_rates = (buy_p, sell_p)
+        return buy_p, sell_p
+
+    async def set_exchange_rates(
+        self,
+        *,
+        buy_price: Optional[int] = None,
+        sell_price: Optional[int] = None,
+    ) -> Tuple[int, int]:
+        cur_buy, cur_sell = await self.get_exchange_rates()
+        new_buy = max(10, buy_price) if buy_price is not None else cur_buy
+        new_sell = max(10, sell_price) if sell_price is not None else cur_sell
+        async with self._session(write=True) as s:
+            await s.execute(
+                """
+                INSERT INTO bot_settings (key, value) VALUES (?, ?)
+                ON CONFLICT(key) DO UPDATE SET value = EXCLUDED.value
+                """,
+                "exchange_buy_coin",
+                str(new_buy),
+            )
+            await s.execute(
+                """
+                INSERT INTO bot_settings (key, value) VALUES (?, ?)
+                ON CONFLICT(key) DO UPDATE SET value = EXCLUDED.value
+                """,
+                "exchange_sell_coin",
+                str(new_sell),
+            )
+        self._cache_exchange_rates = (new_buy, new_sell)
+        return new_buy, new_sell
+
     async def exchange_coin_to_olmos(self, user_id: int, olmos_amount: int) -> Tuple[bool, str]:
         if olmos_amount <= 0:
             return False, "Miqdor musbat bo'lishi kerak."
-        cost_coin = olmos_amount * self.config.olmos_buy_price_coin
+        buy_price, _ = await self.get_exchange_rates()
+        cost_coin = olmos_amount * buy_price
         async with self._session(write=True) as s:
             row = await s.fetchone("SELECT xon_coin FROM users WHERE user_id = ?", user_id)
             if row is None:
@@ -840,7 +893,8 @@ class Database:
     async def exchange_olmos_to_coin(self, user_id: int, olmos_amount: int) -> Tuple[bool, str]:
         if olmos_amount <= 0:
             return False, "Miqdor musbat bo'lishi kerak."
-        gain_coin = olmos_amount * self.config.olmos_sell_price_coin
+        _, sell_price = await self.get_exchange_rates()
+        gain_coin = olmos_amount * sell_price
         async with self._session(write=True) as s:
             row = await s.fetchone("SELECT olmos FROM users WHERE user_id = ?", user_id)
             if row is None:
