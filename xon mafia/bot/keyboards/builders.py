@@ -12,7 +12,11 @@ from bot.models.items import list_items
 from bot.models.roles import ROLES
 
 
-def main_menu_kb(bot_username: Optional[str] = None) -> InlineKeyboardMarkup:
+def main_menu_kb(
+    bot_username: Optional[str] = None,
+    *,
+    is_admin: bool = False,
+) -> InlineKeyboardMarkup:
     kb = InlineKeyboardBuilder()
     kb.row(
         InlineKeyboardButton(text="👤 Profil", callback_data="menu:profile"),
@@ -30,9 +34,15 @@ def main_menu_kb(bot_username: Optional[str] = None) -> InlineKeyboardMarkup:
         InlineKeyboardButton(text="🎭 Rollar va Geroylar", callback_data="chars:roles"),
         InlineKeyboardButton(text="🏆 Reyting", callback_data="menu:top:wins"),
     )
-    kb.row(
-        InlineKeyboardButton(text="📖 Qoidalar", callback_data="menu:rules"),
-    )
+    if is_admin:
+        kb.row(
+            InlineKeyboardButton(text="📖 Qoidalar", callback_data="menu:rules"),
+            InlineKeyboardButton(text="🛠️ Admin panel", callback_data="adm:home"),
+        )
+    else:
+        kb.row(
+            InlineKeyboardButton(text="📖 Qoidalar", callback_data="menu:rules"),
+        )
     if bot_username:
         kb.row(
             InlineKeyboardButton(
@@ -355,6 +365,7 @@ def admin_home_kb() -> InlineKeyboardMarkup:
     )
     kb.row(
         InlineKeyboardButton(text="🔄 Yangilash", callback_data="adm:home"),
+        InlineKeyboardButton(text="🏠 Asosiy menyu", callback_data="menu:home"),
     )
     return kb.as_markup()
 

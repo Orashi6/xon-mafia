@@ -260,14 +260,16 @@ def test_finish_game_winners_losers_in_group_and_rewards_in_dm(tmp_path: Path):
             assert "Doc" in group_txt and "Civ" in group_txt and "Don" in group_txt
             # Rewards must NOT be shown in group summary, only sent in DMs
             assert f"+{cfg.win_coin_reward}" not in group_txt
+            assert "💵" not in group_txt
+            assert "💎" not in group_txt
 
             # Every player received personal DM with their reward
             assert set(dm_msgs.keys()) == {1, 2, 3}
             assert f"+{cfg.win_coin_reward:,}" in dm_msgs[2]
             assert f"+{cfg.win_olmos_reward:,}" in dm_msgs[2]
             assert f"+{cfg.participation_coin_reward:,}" in dm_msgs[1]
-            assert "G'ALABA" in dm_msgs[2]
-            assert "MAG'LUBIYAT" in dm_msgs[1]
+            assert "g'alaba" in dm_msgs[2].lower()
+            assert "mag'lubiyat" in dm_msgs[1].lower()
         finally:
             await db.close()
 

@@ -192,7 +192,17 @@ async def cmd_admin(
     game_manager: GameManager,
     config: Config,
 ) -> None:
+    if message.from_user is None:
+        return
     if not _is_admin(message, config):
+        if message.chat.type == "private":
+            await message.answer(
+                "🔒 <b>Admin huquqi yo'q.</b>\n\n"
+                f"🆔 Sizning Telegram ID: <code>{message.from_user.id}</code>\n"
+                f"Admin bo'lish uchun Render / <code>.env</code> sozlamasiga:\n"
+                f"<code>ADMIN_IDS={message.from_user.id}</code> deb kiriting.",
+                parse_mode="HTML",
+            )
         return
     text = await _build_admin_home_text(db, game_manager)
     await message.answer(text, parse_mode="HTML", reply_markup=admin_home_kb())

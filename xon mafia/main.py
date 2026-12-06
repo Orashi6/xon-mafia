@@ -10,7 +10,8 @@ from aiohttp import web
 from aiogram import Bot, Dispatcher
 from aiogram.client.default import DefaultBotProperties
 from aiogram.enums import ParseMode
-from aiogram.types import BotCommand
+from aiogram.exceptions import TelegramAPIError
+from aiogram.types import BotCommand, BotCommandScopeChat
 
 from bot.config import load_config
 from bot.database import Database
@@ -25,7 +26,7 @@ from bot.handlers import (
 )
 
 
-async def set_bot_commands(bot: Bot) -> None:
+async def set_bot_commands(bot: Bot, admin_ids: set[int]) -> None:
     commands = [
         BotCommand(command="start", description="Asosiy menyu"),
         BotCommand(command="game", description="Guruhda Mafia o'yinini boshlash"),
@@ -45,6 +46,17 @@ async def set_bot_commands(bot: Bot) -> None:
         BotCommand(command="rules", description="O'yin va geroy qoidalari"),
     ]
     await bot.set_my_commands(commands)
+
+    admin_commands = [
+        BotCommand(command="admin", description="Admin panel"),
+        BotCommand(command="user", description="User profilini boshqarish"),
+        BotCommand(command="set_welcome", description="Welcome bonus sozlash"),
+    ] + commands
+    for admin_id in admin_ids:
+        try:
+            await bot.set_my_commands(admin_commands, scope=BotCommandScopeChat(chat_id=admin_id))
+        except TelegramAPIError:
+            pass
 
 
 async def start_health_server(port: int) -> web.AppRunner:
@@ -112,7 +124,8 @@ async def run() -> None:
     dp.include_router(game_group_router)
     dp.include_router(game_actions_router)
 
-    await set_bot_commands(bot)
+    await set_bot_commands(bot, config.admin_ids)
+    logging.info("Admin IDs: %s", sorted(config.admin_ids))
     logging.info("Xon Mafia bot ishga tushdi: @%s", game_manager.bot_username)
 
     try:

@@ -538,7 +538,7 @@ class Database:
             sender_balance = int(sender[currency])
             if sender_balance < amount:
                 label = "💵 Xon Coin" if currency == "xon_coin" else "💎 Olmos"
-                return False, f"Hisobingizda yetarli {label} yo'q (bor: {sender_balance:,})."
+                return False, f"Hisobingizda yetarli {label} yo'q."
 
             if currency == "xon_coin":
                 await s.execute("UPDATE users SET xon_coin = xon_coin - ? WHERE user_id = ?", amount, sender_id)

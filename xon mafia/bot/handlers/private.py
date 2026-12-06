@@ -31,6 +31,10 @@ async def _safe_edit(cb: CallbackQuery, text: str, reply_markup=None) -> None:
         pass
 
 
+def _user_profile_link(user_id: int, full_name: str) -> str:
+    return f'<a href="tg://user?id={user_id}">{escape(full_name)}</a>'
+
+
 def _home_text(full_name: str, coin: int, olmos: int, welcome_banner: str = "") -> str:
     return (
         f"🎩 <b>XON MAFIA</b>\n"
@@ -144,6 +148,7 @@ async def cmd_start(
     command: CommandObject,
     db: Database,
     game_manager: GameManager,
+    config: Config,
 ) -> None:
     if message.from_user is None:
         return
@@ -192,7 +197,10 @@ async def cmd_start(
     await message.answer(
         _home_text(user.full_name, user.xon_coin, user.olmos, welcome_banner=welcome_note),
         parse_mode="HTML",
-        reply_markup=main_menu_kb(game_manager.bot_username),
+        reply_markup=main_menu_kb(
+            game_manager.bot_username,
+            is_admin=(message.from_user.id in config.admin_ids),
+        ),
     )
 
 
@@ -366,16 +374,11 @@ async def _execute_currency_transfer(
     ok, result_msg = await db.transfer_currency(message.from_user.id, receiver_id, currency, amount)
     if ok:
         label = "💵 Xon Coin" if currency == "xon_coin" else "💎 Olmos"
-        sender_after = await db.get_user(message.from_user.id)
-        rem = (
-            f"{sender_after.xon_coin:,} 💵"
-            if (sender_after and currency == "xon_coin")
-            else f"{sender_after.olmos:,} 💎" if sender_after else ""
-        )
+        sender_link = _user_profile_link(message.from_user.id, message.from_user.full_name)
+        receiver_link = _user_profile_link(receiver_id, receiver_name)
         await message.answer(
-            f"✅ <b>{escape(message.from_user.full_name)}</b> ➜ <b>{escape(receiver_name)}</b>\n"
-            f"💸 O'tkazildi: <b>{amount:,} {label}</b>\n"
-            f"💳 Qoldiq balansingiz: <b>{rem}</b>",
+            f"✅ {sender_link} ➜ {receiver_link}\n"
+            f"💸 <b>{amount:,} {label}</b> o'tkazildi.",
             parse_mode="HTML",
         )
     else:
@@ -408,29 +411,39 @@ async def cmd_money(message: Message, command: CommandObject, db: Database) -> N
         await _execute_currency_transfer(message, db, parts, cmd_name="money")
         return
 
-    # Otherwise show balance card (target = @username arg, replied user, or caller)
-    target = caller
-    if len(parts) == 1:
-        ref = parts[0].strip().lstrip("@")
-        found = await db.get_user(int(ref)) if ref.isdigit() else await db.find_user_by_username(ref)
-        if found is None:
-            await message.answer("❌ Foydalanuvchi topilmadi.")
-            return
-        target = found
-    elif replied_user is not None and not replied_user.is_bot:
-        target = await db.ensure_user(replied_user.id, replied_user.full_name, replied_user.username)
-
-    active_hero = await db.get_active_hero(target.user_id)
-    hero_txt = f"\n🦸 Faol geroy: <b>{active_hero.hero.label}</b> (Lv.{active_hero.level})" if active_hero else ""
-    await message.answer(
-        f"💰 <b>{escape(target.full_name)}</b> hisobi:\n"
-        f"💵 Xon Coin: <b>{target.xon_coin:,}</b>\n"
-        f"💎 Olmos: <b>{target.olmos:,}</b>"
-        f"{hero_txt}\n\n"
-        "<i>Guruhda pul berish uchun xabarga reply qilib:</i>\n"
-        "<code>/give 500</code> yoki <code>/give olmos 5</code>",
-        parse_mode="HTML",
+    # Never expose user balances in groups; send balance privately to DM instead
+    active_hero = await db.get_active_hero(caller.user_id)
+    hero_txt = f"\n🦸 Geroy: <b>{active_hero.hero.label}</b> (Lv.{active_hero.level})" if active_hero else ""
+    caller_link = _user_profile_link(caller.user_id, caller.full_name)
+    balance_text = (
+        f"💰 {caller_link}\n"
+        f"💵 Xon Coin: <b>{caller.xon_coin:,}</b>\n"
+        f"💎 Olmos: <b>{caller.olmos:,}</b>"
+        f"{hero_txt}"
     )
+
+    if message.chat.type != "private":
+        sent_dm = False
+        if message.bot is not None:
+            try:
+                await message.bot.send_message(
+                    chat_id=caller.user_id,
+                    text=balance_text,
+                    parse_mode="HTML",
+                )
+                sent_dm = True
+            except TelegramAPIError:
+                sent_dm = False
+        if sent_dm:
+            await message.answer("🔒 Balansingiz shaxsiy xabaringizga yuborildi.")
+        else:
+            await message.answer(
+                "🔒 Balans guruhda ko'rsatilmaydi. Bot lichkasida <code>/money</code> yozing.",
+                parse_mode="HTML",
+            )
+        return
+
+    await message.answer(balance_text, parse_mode="HTML")
 
 
 @router.message(Command("give", "send"))
@@ -444,12 +457,20 @@ async def cmd_give_or_send(message: Message, command: CommandObject, db: Databas
 # ---------------- MENU CALLBACKS ----------------
 
 @router.callback_query(F.data == "menu:home")
-async def cb_menu_home(cb: CallbackQuery, db: Database, game_manager: GameManager) -> None:
+async def cb_menu_home(
+    cb: CallbackQuery,
+    db: Database,
+    game_manager: GameManager,
+    config: Config,
+) -> None:
     user = await db.ensure_user(cb.from_user.id, cb.from_user.full_name, cb.from_user.username)
     await _safe_edit(
         cb,
         _home_text(user.full_name, user.xon_coin, user.olmos),
-        reply_markup=main_menu_kb(game_manager.bot_username),
+        reply_markup=main_menu_kb(
+            game_manager.bot_username,
+            is_admin=(cb.from_user.id in config.admin_ids),
+        ),
     )
     await cb.answer()
 

@@ -942,14 +942,17 @@ class GameManager:
         game.phase = GamePhase.FINISHED
 
         banner_map = {
-            "peaceful": "🏙️ <b>TINCH AHOLI G'ALABA QOZONDI!</b>",
-            "mafia": "🎩 <b>MAFIYA G'ALABA QOZONDI!</b>",
-            "maniac": "🔪 <b>MANYAK G'ALABA QOZONDI!</b>",
-            "draw": "🤝 <b>DURRANG!</b>",
+            "peaceful": "🎉 <b>Tinch aholi g'alaba qozondi!</b>",
+            "mafia": "🎩 <b>Mafiya g'alaba qozondi!</b>",
+            "maniac": "🔪 <b>Manyak g'alaba qozondi!</b>",
+            "draw": "🤝 <b>Durrang!</b>",
         }
-        header = banner_map.get(winner_side, "🏁 <b>O'YIN TUGADI</b>")
+        subtitle = banner_map.get(winner_side, "")
 
-        lines: List[str] = [header, ""]
+        winners_lines: List[str] = []
+        losers_lines: List[str] = []
+        dm_payloads: List[Tuple[int, str]] = []
+
         for p in game.players.values():
             won = (
                 (winner_side == "peaceful" and p.role.faction == Faction.PEACEFUL)
@@ -972,14 +975,58 @@ class GameManager:
                 reward_olmos=olmos_reward,
             )
 
-            status_icon = "🏆" if won else ("🟢" if p.alive else "💀")
-            olmos_str = f" +{olmos_reward}💎" if olmos_reward > 0 else ""
+            if won:
+                icon = "✅" if p.alive else "🏅"
+                winners_lines.append(f"{icon} {p.mention_html} — {p.role.label}")
+            else:
+                icon = "💀" if not p.alive else "❌"
+                losers_lines.append(f"{icon} {p.mention_html} — {p.role.label}")
 
-            lines.append(
-                f"{status_icon} {p.mention_html} — {p.role.label} · +{coin_reward}💵{olmos_str}"
+            # Build personal DM reward message (never shown in group)
+            updated = await self.db.get_user(p.user_id)
+            if winner_side == "draw":
+                dm_title = "🤝 <b>Durrang!</b>"
+            elif won:
+                dm_title = "🏆 <b>Tabriklaymiz — g'alaba!</b>"
+            else:
+                dm_title = "💔 <b>O'yin tugadi — mag'lubiyat</b>"
+
+            reward_lines = [f"💵 Xon Coin: <b>+{coin_reward:,}</b>"]
+            if olmos_reward > 0:
+                reward_lines.append(f"💎 Olmos: <b>+{olmos_reward:,}</b>")
+
+            balance_line = ""
+            if updated is not None:
+                balance_line = (
+                    f"\n\n💳 Balansingiz: <b>{updated.xon_coin:,} 💵</b> · "
+                    f"<b>{updated.olmos:,} 💎</b>"
+                )
+
+            dm_text = (
+                f"{dm_title}\n\n"
+                f"🎭 Rolingiz: <b>{p.role.label}</b>\n"
+                + "\n".join(reward_lines)
+                + balance_line
             )
+            dm_payloads.append((p.user_id, dm_text))
 
-        await self._send_group(game.chat_id, "\n".join(lines))
+        group_lines: List[str] = ["🏁 <b>O'YIN TUGADI!</b>"]
+        if subtitle:
+            group_lines.append(subtitle)
+        if winners_lines:
+            group_lines.append("")
+            group_lines.append("🏆 <b>G'oliblar:</b>")
+            group_lines.extend(winners_lines)
+        if losers_lines:
+            group_lines.append("")
+            group_lines.append("❌ <b>Mag'lublar:</b>")
+            group_lines.extend(losers_lines)
+
+        await self._send_group(game.chat_id, "\n".join(group_lines))
+
+        for uid, dm_text in dm_payloads:
+            await self._send_dm(uid, dm_text)
+
         self.games.pop(game.chat_id, None)
 
     def format_alive_list(self, game: GameState) -> str:
@@ -1032,14 +1079,14 @@ class GameManager:
                         await asyncio.sleep(0.5)
                     await self._send_group(game.chat_id, report)
 
-                if self.bot is not None:
-                    await asyncio.sleep(0.4)
-                await self._send_group(game.chat_id, self.format_alive_list(game))
-
                 winner = game.check_winner()
                 if winner is not None:
                     await self._finish_game(game, winner)
                     return
+
+                if self.bot is not None:
+                    await asyncio.sleep(0.4)
+                await self._send_group(game.chat_id, self.format_alive_list(game))
 
                 # -------- DAY DISCUSSION --------
                 game.begin_phase(GamePhase.DAY)
