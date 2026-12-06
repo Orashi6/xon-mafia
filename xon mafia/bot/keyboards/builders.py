@@ -5,7 +5,7 @@ from typing import Dict, List, Optional, Set
 from aiogram.types import InlineKeyboardButton, InlineKeyboardMarkup
 from aiogram.utils.keyboard import InlineKeyboardBuilder
 
-from bot.database import OwnedHero, RequiredChannel, StarPackage, UserProfile
+from bot.database import GroupSettings, OwnedHero, PromoCode, RequiredChannel, StarPackage, UserProfile
 from bot.game.state import PlayerState
 from bot.models.heroes import Hero, get_upgrade_cost, list_heroes
 from bot.models.items import list_items
@@ -20,27 +20,36 @@ def main_menu_kb(
     kb = InlineKeyboardBuilder()
     kb.row(
         InlineKeyboardButton(text="👤 Profil", callback_data="menu:profile"),
-        InlineKeyboardButton(text="🎁 Kunlik bonus", callback_data="menu:daily"),
+        InlineKeyboardButton(text="🎁 Bonus", callback_data="menu:daily"),
     )
     kb.row(
-        InlineKeyboardButton(text="🦸 Geroylar do'koni", callback_data="menu:hero_shop"),
+        InlineKeyboardButton(text="🦸 Geroylar", callback_data="menu:hero_shop"),
         InlineKeyboardButton(text="⚔️ Mening geroylarim", callback_data="menu:my_heroes"),
     )
     kb.row(
-        InlineKeyboardButton(text="💎 Olmos / VIP (⭐)", callback_data="menu:buy_olmos"),
-        InlineKeyboardButton(text="💱 Ayirboshlash", callback_data="menu:exchange"),
+        InlineKeyboardButton(text="📦 Sandiqlar", callback_data="menu:cases"),
+        InlineKeyboardButton(text="🛒 Buyumlar", callback_data="menu:item_shop"),
     )
     kb.row(
-        InlineKeyboardButton(text="🛒 Buyumlar do'koni", callback_data="menu:item_shop"),
-        InlineKeyboardButton(text="🎭 Rollar va Geroylar", callback_data="chars:roles"),
+        InlineKeyboardButton(text="💎 Olmos / VIP", callback_data="menu:buy_olmos"),
+        InlineKeyboardButton(text="💱 Almashish", callback_data="menu:exchange"),
     )
     kb.row(
+        InlineKeyboardButton(text="🤝 Referal", callback_data="menu:ref"),
+        InlineKeyboardButton(text="🏷️ Promokod", callback_data="menu:promo"),
+    )
+    kb.row(
+        InlineKeyboardButton(text="🎭 Rollar", callback_data="chars:roles"),
         InlineKeyboardButton(text="🏆 Reyting", callback_data="menu:top:wins"),
-        InlineKeyboardButton(text="📖 Qoidalar", callback_data="menu:rules"),
     )
     if is_admin:
         kb.row(
-            InlineKeyboardButton(text="🛠️ Admin panel", callback_data="adm:home"),
+            InlineKeyboardButton(text="📖 Qoidalar", callback_data="menu:rules"),
+            InlineKeyboardButton(text="🛠️ Admin", callback_data="adm:home"),
+        )
+    else:
+        kb.row(
+            InlineKeyboardButton(text="📖 Qoidalar", callback_data="menu:rules"),
         )
     if bot_username:
         kb.row(
@@ -352,26 +361,32 @@ def lynch_kb(
 
 # ---------------- ADMIN PANEL KEYBOARDS ----------------
 
-def admin_home_kb() -> InlineKeyboardMarkup:
+def admin_home_kb(maintenance: bool = False) -> InlineKeyboardMarkup:
+    maint_label = "🔴 Texnik rejim: ON" if maintenance else "🟢 Texnik rejim: OFF"
     kb = InlineKeyboardBuilder()
     kb.row(
         InlineKeyboardButton(text="📊 Statistika", callback_data="adm:stats"),
-        InlineKeyboardButton(text="👥 Foydalanuvchilar", callback_data="adm:users:0"),
+        InlineKeyboardButton(text="👥 Userlar", callback_data="adm:users:0"),
     )
     kb.row(
         InlineKeyboardButton(text="📢 Broadcast", callback_data="adm:broadcast"),
-        InlineKeyboardButton(text="🎁 Welcome bonus", callback_data="adm:welcome"),
+        InlineKeyboardButton(text="🏷️ Promokodlar", callback_data="adm:promos"),
     )
     kb.row(
-        InlineKeyboardButton(text="⭐ Stars narxlari", callback_data="adm:stars"),
-        InlineKeyboardButton(text="📣 Majburiy obuna", callback_data="adm:channels"),
+        InlineKeyboardButton(text="⭐ Stars / VIP", callback_data="adm:stars"),
+        InlineKeyboardButton(text="📣 Obuna kanallar", callback_data="adm:channels"),
     )
     kb.row(
+        InlineKeyboardButton(text="🎁 Welcome", callback_data="adm:welcome"),
+        InlineKeyboardButton(text=maint_label, callback_data="adm:maint"),
+    )
+    kb.row(
+        InlineKeyboardButton(text="🧾 Audit log", callback_data="adm:audit"),
         InlineKeyboardButton(text="🎮 Faol o'yinlar", callback_data="adm:games"),
-        InlineKeyboardButton(text="🔄 Yangilash", callback_data="adm:home"),
     )
     kb.row(
-        InlineKeyboardButton(text="🏠 Asosiy menyu", callback_data="menu:home"),
+        InlineKeyboardButton(text="🔄 Yangilash", callback_data="adm:home"),
+        InlineKeyboardButton(text="🏠 Menyu", callback_data="menu:home"),
     )
     return kb.as_markup()
 
@@ -581,5 +596,73 @@ def admin_channels_kb(channels: List[RequiredChannel]) -> InlineKeyboardMarkup:
             )
         )
     kb.row(InlineKeyboardButton(text="➕ Kanal qo'shish", callback_data="adm:add_ch"))
+    kb.row(InlineKeyboardButton(text="⬅️ Admin panel", callback_data="adm:home"))
+    return kb.as_markup()
+
+
+# ---------------- CASES, REFERRAL, GROUP SETTINGS & ADMIN EXTRAS ----------------
+
+def cases_kb(normal_price: int, olmos_price: int) -> InlineKeyboardMarkup:
+    kb = InlineKeyboardBuilder()
+    kb.row(
+        InlineKeyboardButton(
+            text=f"📦 Oddiy sandiq · {normal_price:,} 💵",
+            callback_data="case:open:normal",
+        )
+    )
+    kb.row(
+        InlineKeyboardButton(
+            text=f"💎 Olmos sandig'i · {olmos_price:,} 💎",
+            callback_data="case:open:olmos",
+        )
+    )
+    kb.row(InlineKeyboardButton(text="⬅️ Asosiy menyu", callback_data="menu:home"))
+    return kb.as_markup()
+
+
+def referral_kb(share_url: Optional[str] = None) -> InlineKeyboardMarkup:
+    kb = InlineKeyboardBuilder()
+    if share_url:
+        kb.row(InlineKeyboardButton(text="📤 Do'stlarga ulashish", url=share_url))
+    kb.row(InlineKeyboardButton(text="⬅️ Asosiy menyu", callback_data="menu:home"))
+    return kb.as_markup()
+
+
+def group_settings_kb(gs: GroupSettings) -> InlineKeyboardMarkup:
+    mode_lbl = "⚡ Rejim: Tezkor" if gs.mode == "fast" else "🎩 Rejim: Klassik"
+    night_lbl = "🔇 Tungi sukunat: ON" if gs.night_silence else "🔊 Tungi sukunat: OFF"
+    dead_lbl = "🔇 O'liklar sukuti: ON" if gs.dead_silence else "🔊 O'liklar sukuti: OFF"
+    kb = InlineKeyboardBuilder()
+    kb.row(InlineKeyboardButton(text=mode_lbl, callback_data=f"gset:{gs.chat_id}:mode"))
+    kb.row(InlineKeyboardButton(text=night_lbl, callback_data=f"gset:{gs.chat_id}:night"))
+    kb.row(InlineKeyboardButton(text=dead_lbl, callback_data=f"gset:{gs.chat_id}:dead"))
+    kb.row(
+        InlineKeyboardButton(
+            text=f"👥 Min o'yinchilar: {gs.min_players} (o'zgartirish)",
+            callback_data=f"gset:{gs.chat_id}:minp",
+        )
+    )
+    return kb.as_markup()
+
+
+def admin_broadcast_confirm_kb() -> InlineKeyboardMarkup:
+    kb = InlineKeyboardBuilder()
+    kb.row(
+        InlineKeyboardButton(text="✅ Ha, yuborish", callback_data="adm:bcast_go"),
+        InlineKeyboardButton(text="❌ Bekor qilish", callback_data="adm:cancel"),
+    )
+    return kb.as_markup()
+
+
+def admin_promos_kb(promos: List[PromoCode]) -> InlineKeyboardMarkup:
+    kb = InlineKeyboardBuilder()
+    for p in promos[:8]:
+        kb.row(
+            InlineKeyboardButton(
+                text=f"🗑️ {p.code} ({p.used_count}/{p.max_uses}) · {p.coin}💵 {p.olmos}💎",
+                callback_data=f"adm:del_promo:{p.code}",
+            )
+        )
+    kb.row(InlineKeyboardButton(text="➕ Promokod yaratish", callback_data="adm:add_promo"))
     kb.row(InlineKeyboardButton(text="⬅️ Admin panel", callback_data="adm:home"))
     return kb.as_markup()

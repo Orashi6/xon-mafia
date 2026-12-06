@@ -124,8 +124,13 @@ def test_lobby_single_join_button_and_one_game_per_group(tmp_path: Path):
 
             game = gm.get_game(-100777)
             assert game is not None
+            await gm.join_lobby(-100777, 1, "Azimjon")
             lobby_txt = gm.format_lobby_text(game)
             assert "Geroylar faol" not in lobby_txt
+            assert "Ro'yxatdan o'tish davom etmoqda!" in lobby_txt
+            assert "Ro'yhatdan o'tganlar:" in lobby_txt
+            assert "Azimjon" in lobby_txt
+            assert "Jami: 1 ta" in lobby_txt
 
             kb = lobby_kb(-100777, gm.bot_username)
             assert len(kb.inline_keyboard) == 1
@@ -270,6 +275,51 @@ def test_finish_game_winners_losers_in_group_and_rewards_in_dm(tmp_path: Path):
             assert f"+{cfg.participation_coin_reward:,}" in dm_msgs[1]
             assert "g'alaba" in dm_msgs[2].lower()
             assert "mag'lubiyat" in dm_msgs[1].lower()
+        finally:
+            await db.close()
+
+    _run(scenario())
+
+
+def test_lobby_pin_on_create_and_unpin_on_finish_and_stop(tmp_path: Path):
+    async def scenario():
+        cfg = Config(bot_token="test", database_path=str(tmp_path / "pin.db"))
+        db = Database(cfg.database_path, cfg)
+        await db.init()
+        try:
+            events = []
+
+            class FakeMsg:
+                message_id = 4242
+
+            class FakeBot:
+                async def send_message(self, chat_id, text, parse_mode=None, reply_markup=None):
+                    return FakeMsg()
+
+                async def pin_chat_message(self, chat_id, message_id, disable_notification=True):
+                    events.append(("pin", chat_id, message_id))
+
+                async def unpin_chat_message(self, chat_id, message_id):
+                    events.append(("unpin", chat_id, message_id))
+
+                async def edit_message_reply_markup(self, chat_id, message_id, reply_markup=None):
+                    pass
+
+            gm = GameManager(bot=FakeBot(), db=db, config=cfg)
+            await gm.create_lobby(-10042, 1, "Creator")
+            assert ("pin", -10042, 4242) in events
+
+            await gm.stop_game(-10042)
+            assert ("unpin", -10042, 4242) in events
+
+            # Also verify unpin on _finish_game
+            events.clear()
+            await db.ensure_user(1, "Winner")
+            game = GameState(chat_id=-10043, creator_id=1, phase=GamePhase.DAY, lobby_message_id=999)
+            gm.games[-10043] = game
+            game.players = {1: PlayerState(user_id=1, full_name="Winner", role_id=RoleId.CIVILIAN)}
+            await gm._finish_game(game, "peaceful")
+            assert ("unpin", -10043, 999) in events
         finally:
             await db.close()
 

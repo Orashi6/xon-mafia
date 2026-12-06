@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 from html import escape
 from typing import List, Optional, Tuple
 
@@ -47,13 +48,14 @@ def _home_text(full_name: str, coin: int, olmos: int, welcome_banner: str = "") 
 
 
 async def _build_profile_text(db: Database, user_id: int) -> str:
-    user = await db.get_user(user_id)
+    user, active_hero, owned_heroes, items = await asyncio.gather(
+        db.get_user(user_id),
+        db.get_active_hero(user_id),
+        db.get_user_heroes(user_id),
+        db.get_user_items(user_id),
+    )
     if user is None:
         return "❌ Profil topilmadi. /start bosing."
-
-    active_hero = await db.get_active_hero(user_id)
-    owned_heroes = await db.get_user_heroes(user_id)
-    items = await db.get_user_items(user_id)
 
     if active_hero:
         hero_line = (
@@ -170,8 +172,12 @@ async def cmd_start(
             bonus_parts.append(f"+{w_olmos:,} 💎")
         welcome_note = f"\n🎁 <b>Welcome bonus:</b> {' · '.join(bonus_parts)}\n"
 
-    # Handle deep link from group lobby: /start join_<chat_id>
+    # Handle deep link from group lobby or referral: /start join_<chat_id> | /start ref_<user_id>
     args = (command.args or "").strip()
+    if args.startswith("ref_") and is_new:
+        raw_ref = args[len("ref_"):]
+        if raw_ref.isdigit():
+            await db.set_referrer(message.from_user.id, int(raw_ref))
     if args.startswith("join_"):
         raw_chat_id = args[len("join_"):]
         try:
@@ -313,6 +319,7 @@ def parse_currency_transfer(
 async def _execute_currency_transfer(
     message: Message,
     db: Database,
+    config: Config,
     parts: List[str],
     cmd_name: str,
 ) -> None:
@@ -374,7 +381,13 @@ async def _execute_currency_transfer(
         )
         return
 
-    ok, result_msg = await db.transfer_currency(message.from_user.id, receiver_id, currency, amount)
+    ok, result_msg = await db.transfer_currency(
+        message.from_user.id,
+        receiver_id,
+        currency,
+        amount,
+        enforce_limits=(message.from_user.id not in config.admin_ids),
+    )
     if ok:
         label = "💵 Xon Coin" if currency == "xon_coin" else "💎 Olmos"
         sender_link = _user_profile_link(message.from_user.id, message.from_user.full_name)
@@ -389,7 +402,7 @@ async def _execute_currency_transfer(
 
 
 @router.message(Command("money"))
-async def cmd_money(message: Message, command: CommandObject, db: Database) -> None:
+async def cmd_money(message: Message, command: CommandObject, db: Database, config: Config) -> None:
     """In groups or DM:
     - /money -> show your own Xon Coin & Olmos balance
     - /money (reply or @username) -> show that user's balance
@@ -411,7 +424,7 @@ async def cmd_money(message: Message, command: CommandObject, db: Database) -> N
 
     # Check if this is a transfer call (e.g. /money 500 on reply, or /money olmos 5, or /money @u 500)
     if parse_currency_transfer(parts, has_reply=(replied_user is not None)) is not None:
-        await _execute_currency_transfer(message, db, parts, cmd_name="money")
+        await _execute_currency_transfer(message, db, config, parts, cmd_name="money")
         return
 
     # Never expose user balances in groups; send balance privately to DM instead
@@ -450,11 +463,11 @@ async def cmd_money(message: Message, command: CommandObject, db: Database) -> N
 
 
 @router.message(Command("give", "send"))
-async def cmd_give_or_send(message: Message, command: CommandObject, db: Database) -> None:
+async def cmd_give_or_send(message: Message, command: CommandObject, db: Database, config: Config) -> None:
     """Transfer Xon Coin or Olmos in groups or DM."""
     parts = (command.args or "").split()
     cmd_name = (command.command or "give").lower()
-    await _execute_currency_transfer(message, db, parts, cmd_name=cmd_name)
+    await _execute_currency_transfer(message, db, config, parts, cmd_name=cmd_name)
 
 
 # ---------------- MENU CALLBACKS ----------------
@@ -580,7 +593,7 @@ async def cb_check_subscription(
     if cb.bot is None:
         await cb.answer()
         return
-    missing = await get_missing_channels(cb.bot, db, cb.from_user.id)
+    missing = await get_missing_channels(cb.bot, db, cb.from_user.id, force_refresh=True)
     pending = (cb.data or "sub:check:")[len("sub:check:"):]
     if missing:
         await cb.answer("❌ Hali barcha kanallarga obuna bo'lmadingiz!", show_alert=True)

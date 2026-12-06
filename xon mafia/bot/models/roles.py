@@ -23,6 +23,9 @@ class RoleId(str, Enum):
     LAWYER = "lawyer"
     MANIAC = "maniac"
     KAMIKAZE = "kamikaze"
+    SUICIDE = "suicide"
+    BODYGUARD = "bodyguard"
+    WIZARD = "wizard"
 
 
 @dataclass(frozen=True)
@@ -45,17 +48,17 @@ class Role:
     @property
     def faction_label(self) -> str:
         if self.faction == Faction.PEACEFUL:
-            return "🏙️ Tinch aholi"
+            return "👨🏼 Tinch aholi"
         if self.faction == Faction.MAFIA:
-            return "🎩 Mafiya"
-        return "⚡ Neytral"
+            return "🤵🏼‍♂️ Mafiya"
+        return "🔪 Neytral"
 
 
 ROLES: Dict[RoleId, Role] = {
     RoleId.CIVILIAN: Role(
         id=RoleId.CIVILIAN,
         name="Tinch aholi",
-        emoji="👤",
+        emoji="👨🏼",
         faction=Faction.PEACEFUL,
         can_deal_damage=False,
         base_damage=0,
@@ -69,20 +72,20 @@ ROLES: Dict[RoleId, Role] = {
     RoleId.DOCTOR: Role(
         id=RoleId.DOCTOR,
         name="Doktor",
-        emoji="🩺",
+        emoji="👨🏼‍⚕️",
         faction=Faction.PEACEFUL,
         can_deal_damage=False,
         base_damage=0,
         base_hp=100,
         description=(
-            "Har kecha bir o'yinchini davolaysiz (o'limli zarbadan saqlaydi va +75 HP tiklaydi). "
+            "Har kecha bir o'yinchini davolaysiz (o'limli zarbadan saqlaydi). "
             "Geroyingiz bo'lsa, o'zingizni ham 🛡️ himoya qila olasiz!"
         ),
     ),
     RoleId.COMMISSAR: Role(
         id=RoleId.COMMISSAR,
         name="Komissar",
-        emoji="🕵️",
+        emoji="🕵🏼‍♂️",
         faction=Faction.PEACEFUL,
         can_deal_damage=True,
         base_damage=100,
@@ -95,7 +98,7 @@ ROLES: Dict[RoleId, Role] = {
     RoleId.LOVER: Role(
         id=RoleId.LOVER,
         name="Mashuqa",
-        emoji="💃",
+        emoji="💃🏼",
         faction=Faction.PEACEFUL,
         can_deal_damage=False,
         base_damage=0,
@@ -122,7 +125,7 @@ ROLES: Dict[RoleId, Role] = {
     RoleId.DON: Role(
         id=RoleId.DON,
         name="Don",
-        emoji="🎩",
+        emoji="🤵🏼‍♂️",
         faction=Faction.MAFIA,
         can_deal_damage=True,
         base_damage=100,
@@ -135,7 +138,7 @@ ROLES: Dict[RoleId, Role] = {
     RoleId.MAFIA: Role(
         id=RoleId.MAFIA,
         name="Mafiya",
-        emoji="🔫",
+        emoji="🤵🏻",
         faction=Faction.MAFIA,
         can_deal_damage=True,
         base_damage=85,
@@ -148,7 +151,7 @@ ROLES: Dict[RoleId, Role] = {
     RoleId.LAWYER: Role(
         id=RoleId.LAWYER,
         name="Advokat",
-        emoji="⚖️",
+        emoji="👨🏼‍⚖️",
         faction=Faction.MAFIA,
         can_deal_damage=False,
         base_damage=0,
@@ -184,6 +187,45 @@ ROLES: Dict[RoleId, Role] = {
             "o'zingiz bilan portlatasiz! Geroyingiz darajasiga qarab portlash zarbasi ⚔️ kuchayadi!"
         ),
     ),
+    RoleId.SUICIDE: Role(
+        id=RoleId.SUICIDE,
+        name="Suidsid",
+        emoji="🃏",
+        faction=Faction.NEUTRAL,
+        can_deal_damage=False,
+        base_damage=0,
+        base_hp=100,
+        description=(
+            "Ayyor o'yinchi! Maqsadingiz — kunduzi shahar sizni osishi. "
+            "Agar osilsangiz, darhol yolg'iz o'zingiz g'alaba qozonasiz!"
+        ),
+    ),
+    RoleId.BODYGUARD: Role(
+        id=RoleId.BODYGUARD,
+        name="Qorovul",
+        emoji="🛡️",
+        faction=Faction.PEACEFUL,
+        can_deal_damage=False,
+        base_damage=0,
+        base_hp=100,
+        description=(
+            "Har kecha bir o'yinchini qo'riqlaysiz — unga hujum bo'lsa, zarbani o'zingizga olasiz. "
+            "Geroyingiz bo'lsa, qalqon bilan zarbani kamaytira olasiz!"
+        ),
+    ),
+    RoleId.WIZARD: Role(
+        id=RoleId.WIZARD,
+        name="Sehrgar",
+        emoji="🧙🏼‍♂️",
+        faction=Faction.MAFIA,
+        can_deal_damage=False,
+        base_damage=0,
+        base_hp=100,
+        description=(
+            "Mafiya sehrgari! Har kecha bir o'yinchini sehrlaysiz — uning geroy qalqoni o'sha tun "
+            "ishlamaydi va Komissar tekshiruvida Mafiya bo'lib ko'rinadi."
+        ),
+    ),
 }
 
 
@@ -207,14 +249,18 @@ def build_role_pool(player_count: int) -> List[RoleId]:
     if player_count >= 8:
         pool.append(RoleId.SNIPER)
     if player_count >= 9:
-        pool.append(RoleId.MAFIA)
+        pool.append(RoleId.BODYGUARD)
     if player_count >= 10:
         pool.append(RoleId.LAWYER)
     if player_count >= 11:
-        pool.append(RoleId.KAMIKAZE)
+        pool.append(RoleId.SUICIDE)
+    if player_count >= 12:
+        pool.append(RoleId.WIZARD)
     if player_count >= 13:
+        pool.append(RoleId.KAMIKAZE)
+    if player_count >= 15:
         pool.append(RoleId.MAFIA)
-    if player_count >= 16:
+    if player_count >= 17:
         pool.append(RoleId.MAFIA)
 
     while len(pool) < player_count:

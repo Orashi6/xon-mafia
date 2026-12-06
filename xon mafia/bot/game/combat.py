@@ -67,7 +67,7 @@ def calculate_defense_pct(defender: PlayerState) -> Tuple[int, bool]:
     - Actively pressing the Hero Shield button at night grants full defense %;
       otherwise passive defense grants half %.
     """
-    if defender.role.can_deal_damage:
+    if defender.role.can_deal_damage or defender.cursed_this_night:
         return 0, False
 
     if defender.hero is not None and defender.hero_level > 0:

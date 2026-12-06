@@ -41,6 +41,8 @@ class PlayerState:
     ammo: int = 0
     hero_shield_active: bool = False  # Activated by peaceful/non-damage hero owners at night
     blocked_this_night: bool = False
+    cursed_this_night: bool = False   # Cursed by Wizard: hero defense disabled tonight
+    afk_strikes: int = 0
 
     # Game performance stats
     kills: int = 0
@@ -88,6 +90,8 @@ class NightActions:
     commissar_mode: Optional[str] = None  # "check" | "shoot"
     lover_target: Optional[int] = None
     lawyer_target: Optional[int] = None
+    bodyguard_target: Optional[int] = None
+    wizard_target: Optional[int] = None
     acted_users: Set[int] = field(default_factory=set)
 
     def clear(self) -> None:
@@ -99,6 +103,8 @@ class NightActions:
         self.commissar_mode = None
         self.lover_target = None
         self.lawyer_target = None
+        self.bodyguard_target = None
+        self.wizard_target = None
         self.acted_users.clear()
 
 
@@ -111,11 +117,18 @@ class GameState:
     players: Dict[int, PlayerState] = field(default_factory=dict)
     night: NightActions = field(default_factory=NightActions)
 
-    # Day voting
+    # Day voting & special win flags
     day_votes: Dict[int, int] = field(default_factory=dict)      # voter_uid -> target_uid
     lynch_candidate_id: Optional[int] = None
     lynch_votes: Dict[int, bool] = field(default_factory=dict)   # voter_uid -> True(hang)/False(spare)
     lynch_message_id: Optional[int] = None
+    suicide_winner_id: Optional[int] = None
+
+    # Group settings snapshot for this game
+    mode: str = "classic"
+    night_silence: bool = True
+    dead_silence: bool = True
+    min_players: int = 4
 
     # Lobby & async coordination
     lobby_message_id: Optional[int] = None
@@ -153,6 +166,8 @@ class GameState:
                 RoleId.COMMISSAR,
                 RoleId.LOVER,
                 RoleId.LAWYER,
+                RoleId.BODYGUARD,
+                RoleId.WIZARD,
             ):
                 actors.add(p.user_id)
             elif p.role_id == RoleId.SNIPER and p.ammo > 0:
@@ -163,7 +178,10 @@ class GameState:
         return actors
 
     def check_winner(self) -> Optional[str]:
-        """Return winning side code ('peaceful', 'mafia', 'maniac', 'draw') or None."""
+        """Return winning side code ('peaceful', 'mafia', 'maniac', 'suicide', 'draw') or None."""
+        if self.suicide_winner_id is not None:
+            return "suicide"
+
         alive = self.alive_players()
         if not alive:
             return "draw"

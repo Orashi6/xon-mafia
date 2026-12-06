@@ -19,13 +19,15 @@ from bot.game.engine import GameManager
 from bot.handlers import (
     admin_router,
     characters_router,
+    chat_keeper_router,
+    extras_router,
     game_actions_router,
     game_group_router,
     payments_router,
     private_router,
     shop_router,
 )
-from bot.middlewares import ForceSubscribeMiddleware
+from bot.middlewares import ForceSubscribeMiddleware, RateLimitMiddleware
 
 
 async def set_bot_commands(bot: Bot, admin_ids: set[int]) -> None:
@@ -35,24 +37,29 @@ async def set_bot_commands(bot: Bot, admin_ids: set[int]) -> None:
         BotCommand(command="startgame", description="O'yinni darhol boshlash"),
         BotCommand(command="extend", description="Ro'yxat vaqtini +30s uzaytirish"),
         BotCommand(command="players", description="Tirik o'yinchilar ro'yxati"),
+        BotCommand(command="settings", description="Guruh sozlamalari (adminlar)"),
         BotCommand(command="stopgame", description="O'yinni to'xtatish"),
         BotCommand(command="profile", description="Mening profilim va balansim"),
-        BotCommand(command="money", description="Balansni ko'rish / Xon Coin berish"),
+        BotCommand(command="money", description="Balans / Xon Coin berish"),
         BotCommand(command="give", description="Guruhda Xon Coin yoki Olmos berish"),
-        BotCommand(command="characters", description="Barcha rollar va geroylar ro'yxati"),
-        BotCommand(command="roles", description="Mafia rollari ro'yxati"),
+        BotCommand(command="characters", description="Barcha rollar va geroylar"),
+        BotCommand(command="case", description="Sandiqlar ochish"),
+        BotCommand(command="promo", description="Promokod faollashtirish"),
+        BotCommand(command="ref", description="Do'st taklif qilish bonusi"),
         BotCommand(command="shop", description="Geroylar do'koni"),
         BotCommand(command="heroes", description="Mening geroylarim"),
         BotCommand(command="buy", description="Olmos / VIP sotib olish (Stars)"),
-        BotCommand(command="bonus", description="Kunlik Xon Coin va Olmos bonusi"),
-        BotCommand(command="top", description="Eng kuchli o'yinchilar reytingi"),
-        BotCommand(command="rules", description="O'yin va geroy qoidalari"),
+        BotCommand(command="bonus", description="Kunlik bonus"),
+        BotCommand(command="top", description="Eng kuchli o'yinchilar"),
+        BotCommand(command="rules", description="O'yin qoidalari"),
     ]
     await bot.set_my_commands(commands)
 
     admin_commands = [
         BotCommand(command="admin", description="Admin panel"),
         BotCommand(command="broadcast", description="Barchaga xabar yuborish"),
+        BotCommand(command="maintenance", description="Texnik ishlar rejimi"),
+        BotCommand(command="add_promo", description="Promokod yaratish"),
         BotCommand(command="user", description="User profilini boshqarish"),
         BotCommand(command="set_welcome", description="Welcome bonus sozlash"),
         BotCommand(command="set_stars", description="Stars narxini sozlash"),
@@ -123,24 +130,32 @@ async def run() -> None:
     dp["db"] = db
     dp["game_manager"] = game_manager
 
+    rate_limit = RateLimitMiddleware()
     force_sub = ForceSubscribeMiddleware()
+    dp.message.middleware(rate_limit)
+    dp.callback_query.middleware(rate_limit)
     dp.message.middleware(force_sub)
     dp.callback_query.middleware(force_sub)
 
     dp.include_router(admin_router)
     dp.include_router(payments_router)
+    dp.include_router(extras_router)
     dp.include_router(characters_router)
     dp.include_router(private_router)
     dp.include_router(shop_router)
-    dp.include_router(game_group_router)
+    dp.include_router(chat_keeper_router)
     dp.include_router(game_actions_router)
+    dp.include_router(game_group_router)
 
     await set_bot_commands(bot, config.admin_ids)
     logging.info("Admin IDs: %s", sorted(config.admin_ids))
     logging.info("Xon Mafia bot ishga tushdi: @%s", game_manager.bot_username)
 
     try:
-        await dp.start_polling(bot)
+        await dp.start_polling(
+            bot,
+            allowed_updates=dp.resolve_used_update_types(),
+        )
     finally:
         for chat_id in list(game_manager.games.keys()):
             await game_manager.stop_game(chat_id)

@@ -3,6 +3,7 @@ from __future__ import annotations
 import datetime as dt
 import json
 import logging
+import random
 import ssl
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
@@ -97,6 +98,8 @@ class UserProfile:
     last_daily_at: Optional[str]
     is_banned: bool = False
     vip_until: Optional[str] = None
+    referred_by: Optional[int] = None
+    referral_rewarded: bool = False
 
     @property
     def is_vip(self) -> bool:
@@ -122,6 +125,35 @@ class RequiredChannel:
     invite_url: str
 
 
+@dataclass(frozen=True)
+class PromoCode:
+    code: str
+    coin: int
+    olmos: int
+    max_uses: int
+    used_count: int
+    created_at: str
+
+
+@dataclass(frozen=True)
+class GroupSettings:
+    chat_id: int
+    mode: str = "classic"  # "classic" | "fast"
+    night_silence: bool = True
+    dead_silence: bool = True
+    min_players: int = 4
+
+
+@dataclass(frozen=True)
+class AuditEntry:
+    id: int
+    admin_id: int
+    action: str
+    target: str
+    details: str
+    created_at: str
+
+
 DEFAULT_STAR_PACKAGES: List[Tuple[int, int]] = [
     (10, 15),
     (30, 40),
@@ -130,6 +162,13 @@ DEFAULT_STAR_PACKAGES: List[Tuple[int, int]] = [
     (500, 500),
 ]
 DEFAULT_VIP_PRICE_OLMOS = 60
+REFERRAL_REWARD_COIN = 200
+REFERRAL_REWARD_OLMOS = 2
+MIN_GAMES_FOR_TRANSFER = 1
+MAX_DAILY_COIN_TRANSFER = 5000
+MAX_DAILY_OLMOS_TRANSFER = 50
+NORMAL_CASE_PRICE_COIN = 400
+OLMOS_CASE_PRICE_OLMOS = 20
 
 
 @dataclass
@@ -247,10 +286,50 @@ POSTGRES_SCHEMA_STATEMENTS = [
         created_at TEXT NOT NULL
     )
     """,
+    """
+    CREATE TABLE IF NOT EXISTS promo_codes (
+        code TEXT PRIMARY KEY,
+        coin INTEGER NOT NULL DEFAULT 0,
+        olmos INTEGER NOT NULL DEFAULT 0,
+        max_uses INTEGER NOT NULL DEFAULT 1,
+        used_count INTEGER NOT NULL DEFAULT 0,
+        created_at TEXT NOT NULL
+    )
+    """,
+    """
+    CREATE TABLE IF NOT EXISTS promo_redemptions (
+        code TEXT NOT NULL REFERENCES promo_codes(code) ON DELETE CASCADE,
+        user_id BIGINT NOT NULL REFERENCES users(user_id) ON DELETE CASCADE,
+        redeemed_at TEXT NOT NULL,
+        PRIMARY KEY (code, user_id)
+    )
+    """,
+    """
+    CREATE TABLE IF NOT EXISTS group_settings (
+        chat_id BIGINT PRIMARY KEY,
+        mode TEXT NOT NULL DEFAULT 'classic',
+        night_silence INTEGER NOT NULL DEFAULT 1,
+        dead_silence INTEGER NOT NULL DEFAULT 1,
+        min_players INTEGER NOT NULL DEFAULT 4
+    )
+    """,
+    """
+    CREATE TABLE IF NOT EXISTS admin_audit_logs (
+        id BIGSERIAL PRIMARY KEY,
+        admin_id BIGINT NOT NULL,
+        action TEXT NOT NULL,
+        target TEXT NOT NULL DEFAULT '',
+        details TEXT NOT NULL DEFAULT '',
+        created_at TEXT NOT NULL
+    )
+    """,
     "CREATE INDEX IF NOT EXISTS idx_users_username_lower ON users (LOWER(username))",
     "CREATE INDEX IF NOT EXISTS idx_transactions_user_id ON transactions (user_id)",
+    "CREATE UNIQUE INDEX IF NOT EXISTS idx_star_payments_charge_id ON star_payments (charge_id) WHERE charge_id <> ''",
     "ALTER TABLE users ADD COLUMN IF NOT EXISTS is_banned INTEGER NOT NULL DEFAULT 0",
     "ALTER TABLE users ADD COLUMN IF NOT EXISTS vip_until TEXT",
+    "ALTER TABLE users ADD COLUMN IF NOT EXISTS referred_by BIGINT",
+    "ALTER TABLE users ADD COLUMN IF NOT EXISTS referral_rewarded INTEGER NOT NULL DEFAULT 0",
 ]
 
 SQLITE_SCHEMA_SCRIPT = """
@@ -320,6 +399,43 @@ CREATE TABLE IF NOT EXISTS star_payments (
     created_at TEXT NOT NULL,
     FOREIGN KEY (user_id) REFERENCES users(user_id) ON DELETE CASCADE
 );
+
+CREATE TABLE IF NOT EXISTS promo_codes (
+    code TEXT PRIMARY KEY,
+    coin INTEGER NOT NULL DEFAULT 0,
+    olmos INTEGER NOT NULL DEFAULT 0,
+    max_uses INTEGER NOT NULL DEFAULT 1,
+    used_count INTEGER NOT NULL DEFAULT 0,
+    created_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS promo_redemptions (
+    code TEXT NOT NULL,
+    user_id INTEGER NOT NULL,
+    redeemed_at TEXT NOT NULL,
+    PRIMARY KEY (code, user_id),
+    FOREIGN KEY (code) REFERENCES promo_codes(code) ON DELETE CASCADE,
+    FOREIGN KEY (user_id) REFERENCES users(user_id) ON DELETE CASCADE
+);
+
+CREATE TABLE IF NOT EXISTS group_settings (
+    chat_id INTEGER PRIMARY KEY,
+    mode TEXT NOT NULL DEFAULT 'classic',
+    night_silence INTEGER NOT NULL DEFAULT 1,
+    dead_silence INTEGER NOT NULL DEFAULT 1,
+    min_players INTEGER NOT NULL DEFAULT 4
+);
+
+CREATE TABLE IF NOT EXISTS admin_audit_logs (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    admin_id INTEGER NOT NULL,
+    action TEXT NOT NULL,
+    target TEXT NOT NULL DEFAULT '',
+    details TEXT NOT NULL DEFAULT '',
+    created_at TEXT NOT NULL
+);
+
+CREATE UNIQUE INDEX IF NOT EXISTS idx_star_payments_charge_id ON star_payments (charge_id) WHERE charge_id <> '';
 """
 
 
@@ -336,6 +452,15 @@ class Database:
         self._pool: Any = None
         self._sqlite_conn: Any = None
 
+        # Lightweight in-memory read caches (invalidated on writes) to eliminate Neon round-trips
+        self._known_users: Dict[int, Tuple[str, Optional[str]]] = {}
+        self._cache_channels: Optional[List[RequiredChannel]] = None
+        self._cache_maintenance: Optional[bool] = None
+        self._cache_welcome: Optional[Tuple[int, int]] = None
+        self._cache_star_packages: Optional[List[StarPackage]] = None
+        self._cache_vip_price: Optional[int] = None
+        self._cache_group_settings: Dict[int, GroupSettings] = {}
+
     @property
     def backend_label(self) -> str:
         return "Neon PostgreSQL (asyncpg)" if self.backend == "postgres" else f"SQLite ({self.target})"
@@ -348,8 +473,8 @@ class Database:
             self._pool = await asyncpg.create_pool(
                 dsn=clean_dsn,
                 ssl=ssl_opt,
-                min_size=1,
-                max_size=10,
+                min_size=2,
+                max_size=15,
                 command_timeout=30,
                 max_inactive_connection_lifetime=240,
                 statement_cache_size=0,  # Required for Neon PgBouncer (-pooler)
@@ -375,6 +500,14 @@ class Database:
             if "vip_until" not in cols:
                 await self._sqlite_conn.execute(
                     "ALTER TABLE users ADD COLUMN vip_until TEXT"
+                )
+            if "referred_by" not in cols:
+                await self._sqlite_conn.execute(
+                    "ALTER TABLE users ADD COLUMN referred_by INTEGER"
+                )
+            if "referral_rewarded" not in cols:
+                await self._sqlite_conn.execute(
+                    "ALTER TABLE users ADD COLUMN referral_rewarded INTEGER NOT NULL DEFAULT 0"
                 )
             await self._sqlite_conn.commit()
             logger.info("Connected to local SQLite database: %s", self.target)
@@ -433,6 +566,8 @@ class Database:
             last_daily_at=row["last_daily_at"],
             is_banned=bool(row.get("is_banned", 0)),
             vip_until=row.get("vip_until"),
+            referred_by=int(row["referred_by"]) if row.get("referred_by") is not None else None,
+            referral_rewarded=bool(row.get("referral_rewarded", 0)),
         )
 
     async def _log_tx(
@@ -469,8 +604,12 @@ class Database:
         return coin, olmos
 
     async def get_welcome_bonus(self) -> Tuple[int, int]:
+        if self._cache_welcome is not None:
+            return self._cache_welcome
         async with self._session() as s:
-            return await self._read_welcome_bonus(s)
+            val = await self._read_welcome_bonus(s)
+        self._cache_welcome = val
+        return val
 
     async def set_welcome_bonus(
         self,
@@ -498,6 +637,7 @@ class Database:
                 "welcome_olmos",
                 str(new_olmos),
             )
+            self._cache_welcome = (new_coin, new_olmos)
             return new_coin, new_olmos
 
     # ---------------- USERS & ECONOMY ----------------
@@ -510,6 +650,13 @@ class Database:
     ) -> Tuple[UserProfile, bool, Tuple[int, int]]:
         clean_name = (full_name or f"Player {user_id}").strip()[:64]
         clean_user = username.lstrip("@") if username else None
+
+        # Fast path: returning user with unchanged name/username -> single read query, no write tx!
+        if self._known_users.get(user_id) == (clean_name, clean_user):
+            existing = await self.get_user(user_id)
+            if existing is not None:
+                return existing, False, (0, 0)
+
         is_new = False
         welcome_granted = (0, 0)
 
@@ -534,6 +681,7 @@ class Database:
                 )
                 await self._log_tx(s, user_id, "xon_coin", w_coin, "welcome_bonus")
                 await self._log_tx(s, user_id, "olmos", w_olmos, "welcome_bonus")
+                fresh = await s.fetchone("SELECT * FROM users WHERE user_id = ?", user_id)
             elif row["full_name"] != clean_name or row["username"] != clean_user:
                 await s.execute(
                     "UPDATE users SET full_name = ?, username = ? WHERE user_id = ?",
@@ -541,9 +689,15 @@ class Database:
                     clean_user,
                     user_id,
                 )
-            fresh = await s.fetchone("SELECT * FROM users WHERE user_id = ?", user_id)
-            assert fresh is not None
-            return self._row_to_profile(fresh), is_new, welcome_granted
+                fresh = await s.fetchone("SELECT * FROM users WHERE user_id = ?", user_id)
+            else:
+                fresh = row
+
+        assert fresh is not None
+        if len(self._known_users) > 5000:
+            self._known_users.clear()
+        self._known_users[user_id] = (clean_name, clean_user)
+        return self._row_to_profile(fresh), is_new, welcome_granted
 
     async def ensure_user(
         self,
@@ -597,6 +751,8 @@ class Database:
         receiver_id: int,
         currency: str,
         amount: int,
+        *,
+        enforce_limits: bool = False,
     ) -> Tuple[bool, str]:
         if sender_id == receiver_id:
             return False, "O'zingizga pul o'tkaza olmaysiz."
@@ -610,6 +766,33 @@ class Database:
             receiver = await s.fetchone("SELECT * FROM users WHERE user_id = ?", receiver_id)
             if sender is None or receiver is None:
                 return False, "Foydalanuvchi bazada topilmadi (avval botga /start bosishi kerak)."
+
+            if enforce_limits:
+                if int(sender["games_played"]) < MIN_GAMES_FOR_TRANSFER:
+                    return (
+                        False,
+                        f"Pul o'tkazish uchun kamida {MIN_GAMES_FOR_TRANSFER} ta o'yin o'ynashingiz kerak.",
+                    )
+                since_iso = (dt.datetime.now(dt.timezone.utc) - dt.timedelta(hours=24)).isoformat()
+                lim_row = await s.fetchone(
+                    """
+                    SELECT COALESCE(SUM(-amount), 0) AS sent_24h
+                    FROM transactions
+                    WHERE user_id = ? AND currency = ? AND amount < 0
+                      AND reason LIKE 'transfer_to:%' AND created_at >= ?
+                    """,
+                    sender_id,
+                    currency,
+                    since_iso,
+                )
+                sent_24h = int(lim_row["sent_24h"]) if lim_row else 0
+                daily_cap = MAX_DAILY_COIN_TRANSFER if currency == "xon_coin" else MAX_DAILY_OLMOS_TRANSFER
+                if sent_24h + amount > daily_cap:
+                    label = "💵 Xon Coin" if currency == "xon_coin" else "💎 Olmos"
+                    return (
+                        False,
+                        f"Kunlik o'tkazma limiti ({daily_cap:,} {label}) oshib ketdi.",
+                    )
 
             sender_balance = int(sender[currency])
             if sender_balance < amount:
@@ -1050,7 +1233,9 @@ class Database:
         damage_blocked: int,
         reward_coin: int,
         reward_olmos: int,
-    ) -> None:
+    ) -> Optional[Tuple[int, int, int]]:
+        """Record game stats/rewards. If this user's referrer earns a referral bonus, returns (referrer_id, coin, olmos)."""
+        ref_payout: Optional[Tuple[int, int, int]] = None
         async with self._session(write=True) as s:
             await s.execute(
                 """
@@ -1074,6 +1259,30 @@ class Database:
             )
             await self._log_tx(s, user_id, "xon_coin", reward_coin, "game_reward")
             await self._log_tx(s, user_id, "olmos", reward_olmos, "game_reward")
+
+            # Anti-farm referral reward: paid only after invited friend finishes their 1st game!
+            urow = await s.fetchone(
+                "SELECT referred_by, referral_rewarded FROM users WHERE user_id = ?",
+                user_id,
+            )
+            if urow and urow["referred_by"] is not None and int(urow["referral_rewarded"]) == 0:
+                ref_id = int(urow["referred_by"])
+                ref_exists = await s.fetchone("SELECT user_id FROM users WHERE user_id = ?", ref_id)
+                if ref_exists is not None:
+                    await s.execute(
+                        "UPDATE users SET referral_rewarded = 1 WHERE user_id = ?",
+                        user_id,
+                    )
+                    await s.execute(
+                        "UPDATE users SET xon_coin = xon_coin + ?, olmos = olmos + ? WHERE user_id = ?",
+                        REFERRAL_REWARD_COIN,
+                        REFERRAL_REWARD_OLMOS,
+                        ref_id,
+                    )
+                    await self._log_tx(s, ref_id, "xon_coin", REFERRAL_REWARD_COIN, f"referral:{user_id}")
+                    await self._log_tx(s, ref_id, "olmos", REFERRAL_REWARD_OLMOS, f"referral:{user_id}")
+                    ref_payout = (ref_id, REFERRAL_REWARD_COIN, REFERRAL_REWARD_OLMOS)
+        return ref_payout
 
     async def get_leaderboard(self, metric: str = "wins", limit: int = 10) -> List[UserProfile]:
         allowed = {
@@ -1311,8 +1520,12 @@ class Database:
         return [StarPackage(olmos=o, stars=st) for o, st in DEFAULT_STAR_PACKAGES]
 
     async def get_star_packages(self) -> List[StarPackage]:
+        if self._cache_star_packages is not None:
+            return list(self._cache_star_packages)
         async with self._session() as s:
-            return await self._read_star_packages(s)
+            pkgs = await self._read_star_packages(s)
+        self._cache_star_packages = pkgs
+        return list(pkgs)
 
     async def set_star_package(self, olmos: int, stars: int) -> List[StarPackage]:
         if olmos <= 0 or stars <= 0:
@@ -1331,7 +1544,8 @@ class Database:
                 "star_packages",
                 payload,
             )
-            return updated
+            self._cache_star_packages = updated
+            return list(updated)
 
     async def delete_star_package(self, olmos: int) -> List[StarPackage]:
         async with self._session(write=True) as s:
@@ -1348,7 +1562,8 @@ class Database:
                 "star_packages",
                 payload,
             )
-            return updated
+            self._cache_star_packages = updated
+            return list(updated)
 
     async def record_star_payment(
         self,
@@ -1357,10 +1572,21 @@ class Database:
         stars: int,
         charge_id: str = "",
     ) -> Optional[UserProfile]:
+        """Idempotently credit Olmos for a Telegram Stars payment (deduped by charge_id)."""
+        clean_charge = (charge_id or "").strip()
         async with self._session(write=True) as s:
             row = await s.fetchone("SELECT user_id FROM users WHERE user_id = ?", user_id)
             if row is None:
                 return None
+            if clean_charge:
+                dup = await s.fetchone(
+                    "SELECT id FROM star_payments WHERE charge_id = ?",
+                    clean_charge,
+                )
+                if dup is not None:
+                    fresh_dup = await s.fetchone("SELECT * FROM users WHERE user_id = ?", user_id)
+                    return self._row_to_profile(fresh_dup) if fresh_dup else None
+
             await s.execute(
                 "UPDATE users SET olmos = olmos + ? WHERE user_id = ?",
                 olmos,
@@ -1374,7 +1600,7 @@ class Database:
                 user_id,
                 olmos,
                 stars,
-                charge_id or "",
+                clean_charge,
                 self._now_iso(),
             )
             await self._log_tx(s, user_id, "olmos", olmos, f"stars_buy:{stars}xtr")
@@ -1384,11 +1610,13 @@ class Database:
     # ---------------- VIP STATUS ----------------
 
     async def get_vip_price(self) -> int:
+        if self._cache_vip_price is not None:
+            return self._cache_vip_price
         async with self._session() as s:
             row = await s.fetchone("SELECT value FROM bot_settings WHERE key = ?", "vip_price_olmos")
-        if row and str(row["value"]).isdigit():
-            return int(row["value"])
-        return DEFAULT_VIP_PRICE_OLMOS
+        val = int(row["value"]) if (row and str(row["value"]).isdigit()) else DEFAULT_VIP_PRICE_OLMOS
+        self._cache_vip_price = val
+        return val
 
     async def set_vip_price(self, olmos: int) -> int:
         price = max(1, olmos)
@@ -1401,6 +1629,7 @@ class Database:
                 "vip_price_olmos",
                 str(price),
             )
+        self._cache_vip_price = price
         return price
 
     async def buy_vip(self, user_id: int, days: int = 30) -> Tuple[bool, str]:
@@ -1454,6 +1683,7 @@ class Database:
                 invite_url.strip(),
                 self._now_iso(),
             )
+        self._cache_channels = None
 
     async def remove_required_channel(self, channel_id: str) -> bool:
         clean_id = channel_id.strip()
@@ -1465,14 +1695,17 @@ class Database:
             if existing is None:
                 return False
             await s.execute("DELETE FROM required_channels WHERE channel_id = ?", clean_id)
-            return True
+        self._cache_channels = None
+        return True
 
     async def list_required_channels(self) -> List[RequiredChannel]:
+        if self._cache_channels is not None:
+            return list(self._cache_channels)
         async with self._session() as s:
             rows = await s.fetchall(
                 "SELECT channel_id, title, invite_url FROM required_channels ORDER BY created_at ASC"
             )
-        return [
+        channels = [
             RequiredChannel(
                 channel_id=str(r["channel_id"]),
                 title=str(r["title"]),
@@ -1480,3 +1713,446 @@ class Database:
             )
             for r in rows
         ]
+        self._cache_channels = channels
+        return list(channels)
+
+
+    # ---------------- MAINTENANCE MODE ----------------
+
+    async def is_maintenance(self) -> bool:
+        if self._cache_maintenance is not None:
+            return self._cache_maintenance
+        async with self._session() as s:
+            row = await s.fetchone("SELECT value FROM bot_settings WHERE key = ?", "maintenance_mode")
+        val = bool(row and str(row["value"]) == "1")
+        self._cache_maintenance = val
+        return val
+
+    async def set_maintenance(self, enabled: bool) -> bool:
+        async with self._session(write=True) as s:
+            await s.execute(
+                """
+                INSERT INTO bot_settings (key, value) VALUES (?, ?)
+                ON CONFLICT(key) DO UPDATE SET value = EXCLUDED.value
+                """,
+                "maintenance_mode",
+                "1" if enabled else "0",
+            )
+        self._cache_maintenance = enabled
+        return enabled
+
+    # ---------------- ADMIN AUDIT LOG ----------------
+
+    async def log_admin_action(
+        self,
+        admin_id: int,
+        action: str,
+        target: str = "",
+        details: str = "",
+    ) -> None:
+        async with self._session(write=True) as s:
+            await s.execute(
+                """
+                INSERT INTO admin_audit_logs (admin_id, action, target, details, created_at)
+                VALUES (?, ?, ?, ?, ?)
+                """,
+                admin_id,
+                action.strip()[:64],
+                str(target).strip()[:80],
+                details.strip()[:200],
+                self._now_iso(),
+            )
+
+    async def get_audit_logs(self, limit: int = 12) -> List[AuditEntry]:
+        async with self._session() as s:
+            rows = await s.fetchall(
+                "SELECT id, admin_id, action, target, details, created_at FROM admin_audit_logs ORDER BY id DESC LIMIT ?",
+                limit,
+            )
+        return [
+            AuditEntry(
+                id=int(r["id"]),
+                admin_id=int(r["admin_id"]),
+                action=str(r["action"]),
+                target=str(r["target"]),
+                details=str(r["details"]),
+                created_at=str(r["created_at"]),
+            )
+            for r in rows
+        ]
+
+    # ---------------- PROMOCODES ----------------
+
+    async def create_promo(
+        self,
+        code: str,
+        coin: int = 0,
+        olmos: int = 0,
+        max_uses: int = 10,
+    ) -> Tuple[bool, str]:
+        clean = code.strip().upper()
+        if not clean or len(clean) > 32 or " " in clean:
+            return False, "Kod bo'sh joylarsiz va 32 belgidan oshmasligi kerak."
+        if coin <= 0 and olmos <= 0:
+            return False, "Kamida Xon Coin yoki Olmos 0 dan katta bo'lishi kerak."
+        if max_uses <= 0:
+            return False, "Limit 1 dan katta bo'lishi kerak."
+
+        async with self._session(write=True) as s:
+            await s.execute(
+                """
+                INSERT INTO promo_codes (code, coin, olmos, max_uses, used_count, created_at)
+                VALUES (?, ?, ?, ?, 0, ?)
+                ON CONFLICT(code) DO UPDATE SET
+                    coin = EXCLUDED.coin,
+                    olmos = EXCLUDED.olmos,
+                    max_uses = EXCLUDED.max_uses
+                """,
+                clean,
+                max(0, coin),
+                max(0, olmos),
+                max_uses,
+                self._now_iso(),
+            )
+        return True, f"✅ Promokod yaratildi: <code>{clean}</code> ({coin:,} 💵 · {olmos:,} 💎 · limit: {max_uses})"
+
+    async def delete_promo(self, code: str) -> bool:
+        clean = code.strip().upper()
+        async with self._session(write=True) as s:
+            row = await s.fetchone("SELECT code FROM promo_codes WHERE code = ?", clean)
+            if row is None:
+                return False
+            await s.execute("DELETE FROM promo_codes WHERE code = ?", clean)
+            return True
+
+    async def list_promos(self) -> List[PromoCode]:
+        async with self._session() as s:
+            rows = await s.fetchall(
+                "SELECT code, coin, olmos, max_uses, used_count, created_at FROM promo_codes ORDER BY created_at DESC"
+            )
+        return [
+            PromoCode(
+                code=str(r["code"]),
+                coin=int(r["coin"]),
+                olmos=int(r["olmos"]),
+                max_uses=int(r["max_uses"]),
+                used_count=int(r["used_count"]),
+                created_at=str(r["created_at"]),
+            )
+            for r in rows
+        ]
+
+    async def redeem_promo(self, user_id: int, code: str) -> Tuple[bool, str]:
+        clean = code.strip().upper()
+        if not clean:
+            return False, "Promokod kiriting."
+
+        async with self._session(write=True) as s:
+            promo = await s.fetchone(
+                "SELECT code, coin, olmos, max_uses, used_count FROM promo_codes WHERE code = ?",
+                clean,
+            )
+            if promo is None:
+                return False, "❌ Bunday promokod topilmadi."
+            if int(promo["used_count"]) >= int(promo["max_uses"]):
+                return False, "⏳ Bu promokodning limiti tugagan."
+
+            already = await s.fetchone(
+                "SELECT code FROM promo_redemptions WHERE code = ? AND user_id = ?",
+                clean,
+                user_id,
+            )
+            if already is not None:
+                return False, "⚠️ Siz bu promokoddan allaqachon foydalangansiz."
+
+            coin = int(promo["coin"])
+            olmos = int(promo["olmos"])
+            await s.execute(
+                "INSERT INTO promo_redemptions (code, user_id, redeemed_at) VALUES (?, ?, ?)",
+                clean,
+                user_id,
+                self._now_iso(),
+            )
+            await s.execute(
+                "UPDATE promo_codes SET used_count = used_count + 1 WHERE code = ?",
+                clean,
+            )
+            await s.execute(
+                "UPDATE users SET xon_coin = xon_coin + ?, olmos = olmos + ? WHERE user_id = ?",
+                coin,
+                olmos,
+                user_id,
+            )
+            await self._log_tx(s, user_id, "xon_coin", coin, f"promo:{clean}")
+            await self._log_tx(s, user_id, "olmos", olmos, f"promo:{clean}")
+
+            parts = []
+            if coin > 0:
+                parts.append(f"+{coin:,} 💵 Xon Coin")
+            if olmos > 0:
+                parts.append(f"+{olmos:,} 💎 Olmos")
+            return True, f"🎉 Promokod faollashtirildi!\n{' · '.join(parts)}"
+
+    # ---------------- REFERRALS ----------------
+
+    async def set_referrer(self, user_id: int, referrer_id: int) -> bool:
+        if user_id == referrer_id:
+            return False
+        async with self._session(write=True) as s:
+            u = await s.fetchone("SELECT referred_by FROM users WHERE user_id = ?", user_id)
+            ref = await s.fetchone("SELECT user_id FROM users WHERE user_id = ?", referrer_id)
+            if u is None or ref is None or u["referred_by"] is not None:
+                return False
+            await s.execute(
+                "UPDATE users SET referred_by = ? WHERE user_id = ?",
+                referrer_id,
+                user_id,
+            )
+            return True
+
+    async def get_referral_stats(self, user_id: int) -> Tuple[int, int]:
+        """Return (total_invited, rewarded_count)."""
+        async with self._session() as s:
+            row = await s.fetchone(
+                """
+                SELECT
+                    COUNT(*) AS total,
+                    COALESCE(SUM(CASE WHEN referral_rewarded = 1 THEN 1 ELSE 0 END), 0) AS rewarded
+                FROM users
+                WHERE referred_by = ?
+                """,
+                user_id,
+            )
+        if row is None:
+            return 0, 0
+        return int(row["total"]), int(row["rewarded"])
+
+    # ---------------- GROUP SETTINGS ----------------
+
+    async def get_group_settings(self, chat_id: int) -> GroupSettings:
+        cached = self._cache_group_settings.get(chat_id)
+        if cached is not None:
+            return cached
+        async with self._session() as s:
+            row = await s.fetchone(
+                "SELECT chat_id, mode, night_silence, dead_silence, min_players FROM group_settings WHERE chat_id = ?",
+                chat_id,
+            )
+        if row is None:
+            gs = GroupSettings(chat_id=chat_id, min_players=self.config.min_players)
+        else:
+            gs = GroupSettings(
+                chat_id=int(row["chat_id"]),
+                mode=str(row["mode"]),
+                night_silence=bool(int(row["night_silence"])),
+                dead_silence=bool(int(row["dead_silence"])),
+                min_players=max(4, min(10, int(row["min_players"]))),
+            )
+        self._cache_group_settings[chat_id] = gs
+        return gs
+
+    async def update_group_settings(
+        self,
+        chat_id: int,
+        *,
+        mode: Optional[str] = None,
+        night_silence: Optional[bool] = None,
+        dead_silence: Optional[bool] = None,
+        min_players: Optional[int] = None,
+    ) -> GroupSettings:
+        cur = await self.get_group_settings(chat_id)
+        new_mode = mode if mode in ("classic", "fast") else cur.mode
+        new_night = cur.night_silence if night_silence is None else night_silence
+        new_dead = cur.dead_silence if dead_silence is None else dead_silence
+        new_min = max(4, min(10, min_players)) if min_players is not None else cur.min_players
+
+        async with self._session(write=True) as s:
+            await s.execute(
+                """
+                INSERT INTO group_settings (chat_id, mode, night_silence, dead_silence, min_players)
+                VALUES (?, ?, ?, ?, ?)
+                ON CONFLICT(chat_id) DO UPDATE SET
+                    mode = EXCLUDED.mode,
+                    night_silence = EXCLUDED.night_silence,
+                    dead_silence = EXCLUDED.dead_silence,
+                    min_players = EXCLUDED.min_players
+                """,
+                chat_id,
+                new_mode,
+                1 if new_night else 0,
+                1 if new_dead else 0,
+                new_min,
+            )
+        gs = GroupSettings(
+            chat_id=chat_id,
+            mode=new_mode,
+            night_silence=new_night,
+            dead_silence=new_dead,
+            min_players=new_min,
+        )
+        self._cache_group_settings[chat_id] = gs
+        return gs
+
+    # ---------------- CASES (GACHA) ----------------
+
+    async def open_case(self, user_id: int, case_type: str) -> Tuple[bool, str]:
+        """Open a 'normal' (400 Xon Coin) or 'olmos' (20 Olmos) case atomically."""
+        if case_type not in ("normal", "olmos"):
+            return False, "Noto'g'ri sandiq turi."
+
+        async with self._session(write=True) as s:
+            user = await s.fetchone(
+                "SELECT xon_coin, olmos, active_hero_id FROM users WHERE user_id = ?",
+                user_id,
+            )
+            if user is None:
+                return False, "Profil topilmadi."
+
+            if case_type == "normal":
+                if int(user["xon_coin"]) < NORMAL_CASE_PRICE_COIN:
+                    return (
+                        False,
+                        f"Yetarli 💵 Xon Coin yo'q! Kerak: {NORMAL_CASE_PRICE_COIN:,}, sizda: {int(user['xon_coin']):,}.",
+                    )
+                await s.execute(
+                    "UPDATE users SET xon_coin = xon_coin - ? WHERE user_id = ?",
+                    NORMAL_CASE_PRICE_COIN,
+                    user_id,
+                )
+                await self._log_tx(s, user_id, "xon_coin", -NORMAL_CASE_PRICE_COIN, "case:normal")
+
+                roll = random.random()
+                if roll < 0.35:
+                    prize_coin = random.choice([200, 350, 500, 750])
+                    await s.execute(
+                        "UPDATE users SET xon_coin = xon_coin + ? WHERE user_id = ?",
+                        prize_coin,
+                        user_id,
+                    )
+                    await self._log_tx(s, user_id, "xon_coin", prize_coin, "case_prize:coin")
+                    return True, f"📦 <b>Oddiy sandiq ochildi!</b>\n\n🎉 Yutuq: <b>+{prize_coin:,} 💵 Xon Coin</b>"
+                if roll < 0.65:
+                    item_id = random.choice(["shield", "fake_docs", "medkit"])
+                    meta = get_item(item_id)
+                    await s.execute(
+                        """
+                        INSERT INTO user_items (user_id, item_id, quantity) VALUES (?, ?, 1)
+                        ON CONFLICT(user_id, item_id) DO UPDATE SET quantity = user_items.quantity + 1
+                        """,
+                        user_id,
+                        item_id,
+                    )
+                    label = meta.label if meta else item_id
+                    return True, f"📦 <b>Oddiy sandiq ochildi!</b>\n\n🎉 Yutuq: <b>{label} (x1)</b>"
+                if roll < 0.88:
+                    prize_olmos = random.choice([2, 3, 5])
+                    await s.execute(
+                        "UPDATE users SET olmos = olmos + ? WHERE user_id = ?",
+                        prize_olmos,
+                        user_id,
+                    )
+                    await self._log_tx(s, user_id, "olmos", prize_olmos, "case_prize:olmos")
+                    return True, f"📦 <b>Oddiy sandiq ochildi!</b>\n\n🎉 Yutuq: <b>+{prize_olmos} 💎 Olmos</b>"
+                hero_id = random.choice(["iron_guard", "xon_warrior", "wolf_hunter", "frost_shield"])
+                hero = get_hero(hero_id)
+                assert hero is not None
+                existing = await s.fetchone(
+                    "SELECT level FROM user_heroes WHERE user_id = ? AND hero_id = ?",
+                    user_id,
+                    hero_id,
+                )
+                if existing is None:
+                    await s.execute(
+                        "INSERT INTO user_heroes (user_id, hero_id, level, acquired_at) VALUES (?, ?, 1, ?)",
+                        user_id,
+                        hero_id,
+                        self._now_iso(),
+                    )
+                    if not user["active_hero_id"]:
+                        await s.execute(
+                            "UPDATE users SET active_hero_id = ? WHERE user_id = ?",
+                            hero_id,
+                            user_id,
+                        )
+                    return True, f"📦 <b>Oddiy sandiq ochildi!</b>\n\n🌟 SUPER YUTUQ: <b>{hero.label} (Lv.1)</b>!"
+                lvl = int(existing["level"])
+                if lvl < MAX_HERO_LEVEL:
+                    await s.execute(
+                        "UPDATE user_heroes SET level = level + 1 WHERE user_id = ? AND hero_id = ?",
+                        user_id,
+                        hero_id,
+                    )
+                    return True, f"📦 <b>Oddiy sandiq ochildi!</b>\n\n⬆️ <b>{hero.label}</b> Lv.{lvl + 1} ga ko'tarildi!"
+                await s.execute("UPDATE users SET olmos = olmos + 10 WHERE user_id = ?", user_id)
+                await self._log_tx(s, user_id, "olmos", 10, "case_prize:dup_hero")
+                return True, f"📦 <b>Oddiy sandiq ochildi!</b>\n\n💎 {hero.label} max darajada -> <b>+10 💎 Olmos</b>!"
+
+            # Premium Olmos Case
+            if int(user["olmos"]) < OLMOS_CASE_PRICE_OLMOS:
+                return (
+                    False,
+                    f"Yetarli 💎 Olmos yo'q! Kerak: {OLMOS_CASE_PRICE_OLMOS:,}, sizda: {int(user['olmos']):,}.",
+                )
+            await s.execute(
+                "UPDATE users SET olmos = olmos - ? WHERE user_id = ?",
+                OLMOS_CASE_PRICE_OLMOS,
+                user_id,
+            )
+            await self._log_tx(s, user_id, "olmos", -OLMOS_CASE_PRICE_OLMOS, "case:olmos")
+
+            roll = random.random()
+            if roll < 0.35:
+                item_id = random.choice(["super_shield", "double_reward", "active_role"])
+                meta = get_item(item_id)
+                await s.execute(
+                    """
+                    INSERT INTO user_items (user_id, item_id, quantity) VALUES (?, ?, 2)
+                    ON CONFLICT(user_id, item_id) DO UPDATE SET quantity = user_items.quantity + 2
+                    """,
+                    user_id,
+                    item_id,
+                )
+                label = meta.label if meta else item_id
+                return True, f"💎 <b>Olmos sandig'i ochildi!</b>\n\n🎉 Yutuq: <b>{label} (x2)</b>"
+            if roll < 0.65:
+                jackpot = random.choice([25, 35, 50, 80])
+                await s.execute(
+                    "UPDATE users SET olmos = olmos + ? WHERE user_id = ?",
+                    jackpot,
+                    user_id,
+                )
+                await self._log_tx(s, user_id, "olmos", jackpot, "case_prize:jackpot")
+                return True, f"💎 <b>Olmos sandig'i ochildi!</b>\n\n🔥 JACKPOT: <b>+{jackpot} 💎 Olmos</b>!"
+            hero_id = random.choice(["shadow_assassin", "flame_knight", "black_dragon", "great_xon"])
+            hero = get_hero(hero_id)
+            assert hero is not None
+            existing = await s.fetchone(
+                "SELECT level FROM user_heroes WHERE user_id = ? AND hero_id = ?",
+                user_id,
+                hero_id,
+            )
+            if existing is None:
+                await s.execute(
+                    "INSERT INTO user_heroes (user_id, hero_id, level, acquired_at) VALUES (?, ?, 1, ?)",
+                    user_id,
+                    hero_id,
+                    self._now_iso(),
+                )
+                if not user["active_hero_id"]:
+                    await s.execute(
+                        "UPDATE users SET active_hero_id = ? WHERE user_id = ?",
+                        hero_id,
+                        user_id,
+                    )
+                return True, f"💎 <b>Olmos sandig'i ochildi!</b>\n\n👑 AFSONAVIY YUTUQ: <b>{hero.label} (Lv.1)</b>!"
+            lvl = int(existing["level"])
+            if lvl < MAX_HERO_LEVEL:
+                await s.execute(
+                    "UPDATE user_heroes SET level = level + 1 WHERE user_id = ? AND hero_id = ?",
+                    user_id,
+                    hero_id,
+                )
+                return True, f"💎 <b>Olmos sandig'i ochildi!</b>\n\n⬆️ <b>{hero.label}</b> Lv.{lvl + 1} ga ko'tarildi!"
+            await s.execute("UPDATE users SET olmos = olmos + 45 WHERE user_id = ?", user_id)
+            await self._log_tx(s, user_id, "olmos", 45, "case_prize:dup_epic_hero")
+            return True, f"💎 <b>Olmos sandig'i ochildi!</b>\n\n💎 {hero.label} max darajada -> <b>+45 💎 Olmos</b>!"

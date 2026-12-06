@@ -1,7 +1,9 @@
 from __future__ import annotations
 
+import asyncio
 import logging
-from typing import Any, Awaitable, Callable, Dict, List
+import time
+from typing import Any, Awaitable, Callable, Dict, List, Optional
 
 from aiogram import BaseMiddleware, Bot
 from aiogram.exceptions import TelegramAPIError
@@ -14,29 +16,62 @@ from bot.keyboards.builders import force_sub_kb
 logger = logging.getLogger(__name__)
 
 SUBSCRIBED_STATUSES = {"creator", "administrator", "member", "restricted"}
+SUB_CACHE_TTL_SECONDS = 120.0
+
+# (user_id, channel_id) -> monotonic expiry timestamp
+_sub_ok_cache: Dict[tuple[int, str], float] = {}
+
+
+def invalidate_sub_cache(user_id: int) -> None:
+    keys = [k for k in _sub_ok_cache if k[0] == user_id]
+    for k in keys:
+        _sub_ok_cache.pop(k, None)
+
+
+async def _check_one_channel(
+    bot: Bot,
+    ch: RequiredChannel,
+    user_id: int,
+    *,
+    force_refresh: bool = False,
+) -> Optional[RequiredChannel]:
+    now = time.monotonic()
+    cache_key = (user_id, ch.channel_id)
+    if not force_refresh:
+        exp = _sub_ok_cache.get(cache_key)
+        if exp is not None and exp > now:
+            return None
+
+    chat_ref: Any = int(ch.channel_id) if ch.channel_id.lstrip("-").isdigit() else ch.channel_id
+    try:
+        member = await bot.get_chat_member(chat_id=chat_ref, user_id=user_id)
+        if member.status in SUBSCRIBED_STATUSES:
+            if len(_sub_ok_cache) > 5000:
+                _sub_ok_cache.clear()
+            _sub_ok_cache[cache_key] = now + SUB_CACHE_TTL_SECONDS
+            return None
+        return ch
+    except TelegramAPIError as exc:
+        logger.warning("Force-sub check failed for %s: %s", ch.channel_id, exc)
+        return None
 
 
 async def get_missing_channels(
     bot: Bot,
     db: Database,
     user_id: int,
+    *,
+    force_refresh: bool = False,
 ) -> List[RequiredChannel]:
-    """Return list of required channels that `user_id` has not joined yet."""
+    """Return list of required channels that `user_id` has not joined yet (parallel + cached)."""
     channels = await db.list_required_channels()
     if not channels:
         return []
 
-    missing: List[RequiredChannel] = []
-    for ch in channels:
-        chat_ref: Any = int(ch.channel_id) if ch.channel_id.lstrip("-").isdigit() else ch.channel_id
-        try:
-            member = await bot.get_chat_member(chat_id=chat_ref, user_id=user_id)
-            if member.status not in SUBSCRIBED_STATUSES:
-                missing.append(ch)
-        except TelegramAPIError as exc:
-            # If bot lacks permissions in channel, log warning and don't lock out all users
-            logger.warning("Force-sub check failed for %s: %s", ch.channel_id, exc)
-    return missing
+    results = await asyncio.gather(
+        *(_check_one_channel(bot, ch, user_id, force_refresh=force_refresh) for ch in channels)
+    )
+    return [ch for ch in results if ch is not None]
 
 
 def build_force_sub_text() -> str:
@@ -67,7 +102,6 @@ class ForceSubscribeMiddleware(BaseMiddleware):
         pending_payload = ""
 
         if isinstance(event, Message):
-            # Never block Telegram Stars payment completion messages
             if event.successful_payment is not None:
                 return await handler(event, data)
             is_private = event.chat.type == "private"
@@ -78,7 +112,6 @@ class ForceSubscribeMiddleware(BaseMiddleware):
                 pending_payload = text.split(maxsplit=1)[1].strip()
         elif isinstance(event, CallbackQuery):
             cb_data = event.data or ""
-            # Allow verification button and in-game night/vote buttons so active games don't stall
             if cb_data.startswith(("sub:check", "night:", "vote:", "lynch:")):
                 return await handler(event, data)
             is_private = event.message is not None and event.message.chat.type == "private"
@@ -87,7 +120,6 @@ class ForceSubscribeMiddleware(BaseMiddleware):
         if not is_private or user_id is None:
             return await handler(event, data)
 
-        # Admins bypass force subscribe
         if user_id in config.admin_ids:
             return await handler(event, data)
 

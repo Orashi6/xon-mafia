@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import asyncio
+
 from aiogram import F, Router
 from aiogram.exceptions import TelegramAPIError
 from aiogram.filters import Command
@@ -74,9 +76,11 @@ def _hero_card_text(hero: Hero, owned: OwnedHero | None, coin: int, olmos: int) 
 
 
 async def _hero_shop_view(db: Database, user_id: int):
-    user = await db.get_user(user_id)
+    user, owned = await asyncio.gather(
+        db.get_user(user_id),
+        db.get_user_heroes(user_id),
+    )
     assert user is not None
-    owned = await db.get_user_heroes(user_id)
     owned_ids = {h.hero.id for h in owned}
     text = (
         "🦸 <b>GEROYLAR DO'KONI</b>\n\n"
@@ -89,9 +93,11 @@ async def _hero_shop_view(db: Database, user_id: int):
 
 
 async def _my_heroes_view(db: Database, user_id: int):
-    user = await db.get_user(user_id)
+    user, owned = await asyncio.gather(
+        db.get_user(user_id),
+        db.get_user_heroes(user_id),
+    )
     assert user is not None
-    owned = await db.get_user_heroes(user_id)
     if not owned:
         text = (
             "⚔️ <b>MENING GEROYLARIM</b>\n\n"
@@ -109,9 +115,11 @@ async def _my_heroes_view(db: Database, user_id: int):
 
 
 async def _item_shop_view(db: Database, user_id: int):
-    user = await db.get_user(user_id)
+    user, inv = await asyncio.gather(
+        db.get_user(user_id),
+        db.get_user_items(user_id),
+    )
     assert user is not None
-    inv = await db.get_user_items(user_id)
     lines = [
         "🛒 <b>BUYUMLAR DO'KONI</b>",
         "",

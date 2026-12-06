@@ -1,0 +1,219 @@
+from __future__ import annotations
+
+import asyncio
+from pathlib import Path
+
+from bot.config import Config
+from bot.database import (
+    NORMAL_CASE_PRICE_COIN,
+    OLMOS_CASE_PRICE_OLMOS,
+    REFERRAL_REWARD_COIN,
+    REFERRAL_REWARD_OLMOS,
+    Database,
+)
+from bot.game.engine import GameManager
+from bot.game.state import GamePhase, GameState, PlayerState
+from bot.middlewares.rate_limit import RateLimitMiddleware
+from bot.models.heroes import get_hero
+from bot.models.roles import RoleId
+
+
+def _run(coro):
+    return asyncio.run(coro)
+
+
+def test_rate_limit_middleware():
+    rl = RateLimitMiddleware(msg_interval=1.0, cb_interval=0.5)
+    assert rl.check_allowed(10, "msg", now=100.0) is True
+    assert rl.check_allowed(10, "msg", now=100.4) is False
+    assert rl.check_allowed(10, "msg", now=101.1) is True
+
+    assert rl.check_allowed(10, "cb", now=100.0) is True
+    assert rl.check_allowed(10, "cb", now=100.2) is False
+    assert rl.check_allowed(10, "cb", now=100.6) is True
+
+
+def test_idempotent_stars_anti_farm_transfers_promos_referrals_cases_and_audit(tmp_path: Path):
+    async def scenario():
+        cfg = Config(bot_token="test", admin_ids={1}, database_path=str(tmp_path / "sec.db"))
+        db = Database(cfg.database_path, cfg)
+        await db.init()
+        try:
+            u1 = await db.ensure_user(10, "Referrer")
+            u2 = await db.ensure_user(20, "NewFriend")
+
+            # 1. Idempotent Stars payment: same charge_id must NOT double credit
+            p1 = await db.record_star_payment(10, olmos=30, stars=40, charge_id="uniq_chg_1")
+            p2 = await db.record_star_payment(10, olmos=30, stars=40, charge_id="uniq_chg_1")
+            assert p1 is not None and p2 is not None
+            assert p1.olmos == cfg.starting_olmos + 30
+            assert p2.olmos == cfg.starting_olmos + 30
+
+            # 2. Anti-farm transfer: blocked when games_played == 0
+            ok_block, msg_block = await db.transfer_currency(20, 10, "xon_coin", 100, enforce_limits=True)
+            assert ok_block is False
+            assert "o'yin" in msg_block
+
+            # 3. Referral binding + anti-farm payout only after friend finishes 1st game
+            assert await db.set_referrer(20, 10) is True
+            assert await db.set_referrer(20, 10) is False  # cannot re-bind
+            total_inv, rewarded_before = await db.get_referral_stats(10)
+            assert total_inv == 1 and rewarded_before == 0
+
+            before_ref_coin = (await db.get_user(10)).xon_coin
+            payout = await db.record_game_result(20, True, 0, 0, 0, 100, 1)
+            assert payout == (10, REFERRAL_REWARD_COIN, REFERRAL_REWARD_OLMOS)
+            assert (await db.get_user(10)).xon_coin == before_ref_coin + REFERRAL_REWARD_COIN
+
+            # Second game must NOT pay referral again
+            payout2 = await db.record_game_result(20, False, 0, 0, 0, 30, 0)
+            assert payout2 is None
+
+            # Now user 20 has games_played >= 1 -> transfer allowed up to daily cap
+            await db.add_balance(20, coin=10000)
+            ok_tr, _ = await db.transfer_currency(20, 10, "xon_coin", 4000, enforce_limits=True)
+            assert ok_tr is True
+            ok_cap, cap_msg = await db.transfer_currency(20, 10, "xon_coin", 2000, enforce_limits=True)
+            assert ok_cap is False
+            assert "limit" in cap_msg.lower()
+
+            # 4. Promocodes
+            ok_pr, _ = await db.create_promo("XON2026", coin=300, olmos=2, max_uses=1)
+            assert ok_pr is True
+            ok_red, _ = await db.redeem_promo(10, "xon2026")
+            assert ok_red is True
+            ok_dup, _ = await db.redeem_promo(10, "XON2026")
+            assert ok_dup is False
+            ok_lim, _ = await db.redeem_promo(20, "XON2026")
+            assert ok_lim is False  # max_uses=1 exhausted
+
+            # 5. Cases (Normal & Olmos)
+            await db.add_balance(10, coin=NORMAL_CASE_PRICE_COIN, olmos=OLMOS_CASE_PRICE_OLMOS)
+            ok_c1, txt_c1 = await db.open_case(10, "normal")
+            assert ok_c1 is True and "Oddiy sandiq" in txt_c1
+            ok_c2, txt_c2 = await db.open_case(10, "olmos")
+            assert ok_c2 is True and "Olmos sandig'i" in txt_c2
+
+            # 6. Group Settings, Maintenance & Audit Log
+            gs = await db.update_group_settings(-10055, mode="fast", night_silence=False, min_players=5)
+            assert gs.mode == "fast" and gs.night_silence is False and gs.min_players == 5
+
+            assert await db.is_maintenance() is False
+            await db.set_maintenance(True)
+            assert await db.is_maintenance() is True
+
+            await db.log_admin_action(1, "maintenance", details="ON")
+            logs = await db.get_audit_logs(limit=5)
+            assert len(logs) == 1 and logs[0].action == "maintenance"
+        finally:
+            await db.close()
+
+    _run(scenario())
+
+
+def test_new_roles_bodyguard_wizard_suicide_mafia_chat_and_single_game_per_player(tmp_path: Path):
+    async def scenario():
+        cfg = Config(bot_token="test", database_path=str(tmp_path / "roles3.db"))
+        db = Database(cfg.database_path, cfg)
+        await db.init()
+        try:
+            for uid, name in [(1, "Don"), (2, "Mafia2"), (3, "Wizard"), (4, "Bodyguard"), (5, "Civ"), (6, "Suicide")]:
+                await db.ensure_user(uid, name)
+
+            gm = GameManager(bot=None, db=db, config=cfg)
+
+            # Maintenance blocks new lobby
+            await db.set_maintenance(True)
+            ok_m, msg_m = await gm.create_lobby(-1001, 1, "Don")
+            assert ok_m is False and "texnik" in msg_m.lower()
+            await db.set_maintenance(False)
+
+            # 1 player cannot join 2 different active lobbies at once
+            await gm.create_lobby(-1001, 1, "Don")
+            await gm.create_lobby(-1002, 2, "Mafia2")
+            assert (await gm.join_lobby(-1001, 1, "Don"))[0] is True
+            ok_second, msg_second = await gm.join_lobby(-1002, 1, "Don")
+            assert ok_second is False and "boshqa guruh" in msg_second.lower()
+            await gm.stop_game(-1001)
+            await gm.stop_game(-1002)
+
+            # Night resolution: Bodyguard intercepts Don's attack on Civ; Wizard curses Civ
+            dm_received = []
+
+            async def fake_dm(uid, text, reply_markup=None):
+                dm_received.append((uid, text))
+                return True
+
+            gm._send_dm = fake_dm
+
+            game = GameState(chat_id=-1003, creator_id=1, phase=GamePhase.NIGHT, day_number=1)
+            gm.games[-1003] = game
+            game.players = {
+                1: PlayerState(user_id=1, full_name="Don", role_id=RoleId.DON),
+                2: PlayerState(user_id=2, full_name="Mafia2", role_id=RoleId.MAFIA),
+                3: PlayerState(user_id=3, full_name="Wizard", role_id=RoleId.WIZARD),
+                4: PlayerState(user_id=4, full_name="Bodyguard", role_id=RoleId.BODYGUARD),
+                5: PlayerState(
+                    user_id=5,
+                    full_name="Civ",
+                    role_id=RoleId.CIVILIAN,
+                    hero=get_hero("frost_shield"),
+                    hero_level=5,
+                ),
+                6: PlayerState(user_id=6, full_name="Suicide", role_id=RoleId.SUICIDE),
+            }
+
+            # Night Mafia Secret Chat relays from Don to Mafia2 and Wizard (NOT Civ)
+            assert await gm.relay_mafia_chat(1, "Bugun 5 ga hujum qilamiz!") is True
+            relayed_to = {uid for uid, txt in dm_received if "Mafiya chati" in txt}
+            assert relayed_to == {2, 3}
+
+            # Bodyguard guards Civ(5); Don attacks Civ(5) -> Bodyguard(4) takes the hit and dies, Civ(5) survives!
+            assert gm.submit_night_action(-1003, 4, "bodyguard", 5)[0] is True
+            assert gm.submit_night_action(-1003, 1, "mafia", 5)[0] is True
+            reports = await gm.resolve_night(game)
+            assert game.players[4].alive is False
+            assert game.players[5].alive is True
+            assert any("Qorovul" in r for r in reports)
+
+            # Next night: Wizard curses Hero-shielded Civ(5), disabling Civ's hero defense -> Don kills Civ!
+            game.day_number = 2
+            game.begin_phase(GamePhase.NIGHT)
+            assert gm.submit_night_action(-1003, 5, "shield", 0)[0] is True
+            assert gm.submit_night_action(-1003, 3, "wizard", 5)[0] is True
+            assert gm.submit_night_action(-1003, 1, "mafia", 5)[0] is True
+            await gm.resolve_night(game)
+            assert game.players[5].alive is False
+
+            # Suicide lynch wins solo!
+            game.suicide_winner_id = 6
+            assert game.check_winner() == "suicide"
+        finally:
+            await db.close()
+
+    _run(scenario())
+
+
+def test_chat_keeper_mute_duration_and_dot_commands():
+    from bot.handlers.chat_keeper import DOT_CMD_RE, parse_mute_args, parse_mute_duration
+
+    assert parse_mute_duration("10m") == (600, "10 daqiqa")
+    assert parse_mute_duration("2soat") == (7200, "2 soat")
+    assert parse_mute_duration("1k") == (86400, "1 kun")
+    assert parse_mute_duration("15") == (900, "15 daqiqa")
+    assert parse_mute_duration("20s") == (35, "20 soniya")
+    assert parse_mute_duration("abadiy") == (None, "Abadiy")
+    assert parse_mute_duration("spam") is None
+
+    assert parse_mute_args("30m reklama tashladi") == (1800, "30 daqiqa", "reklama tashladi")
+    assert parse_mute_args("2h") == (7200, "2 soat", "Ko'rsatilmagan")
+    assert parse_mute_args("haqorat qildi") == (3600, "1 soat", "haqorat qildi")
+    assert parse_mute_args("") == (3600, "1 soat", "Ko'rsatilmagan")
+    assert parse_mute_args("abadiy qoidabuzar") == (None, "Abadiy", "qoidabuzar")
+
+    assert DOT_CMD_RE.match(".mute 10m spam") is not None
+    assert DOT_CMD_RE.match(".ban qoidabuzar") is not None
+    assert DOT_CMD_RE.match(".del") is not None
+    assert DOT_CMD_RE.match(".unmute") is not None
+    assert DOT_CMD_RE.match(".unban 12345") is not None
+    assert DOT_CMD_RE.match("salom .del") is None

@@ -13,10 +13,12 @@ from bot.config import Config
 from bot.database import Database, UserProfile
 from bot.game.engine import GameManager
 from bot.keyboards.builders import (
+    admin_broadcast_confirm_kb,
     admin_cancel_input_kb,
     admin_channels_kb,
     admin_grant_hero_kb,
     admin_home_kb,
+    admin_promos_kb,
     admin_stars_kb,
     admin_user_manage_kb,
     admin_users_kb,
@@ -29,6 +31,7 @@ router = Router(name="admin")
 
 USERS_PER_PAGE = 8
 _pending_admin_action: Dict[int, str] = {}
+_pending_broadcast: Dict[int, Tuple[int, int]] = {}  # admin_id -> (source_chat_id, source_msg_id)
 
 
 def _is_admin_id(user_id: int, config: Config) -> bool:
@@ -74,15 +77,52 @@ async def _resolve_target_user(
 async def _build_admin_home_text(db: Database, game_manager: GameManager) -> str:
     stats = await db.get_bot_stats()
     w_coin, w_olmos = await db.get_welcome_bonus()
+    maint = await db.is_maintenance()
+    maint_str = "🔴 YONIQ" if maint else "🟢 O'chiq"
     return (
         "🛠️ <b>ADMIN PANEL</b>\n\n"
-        f"🗄️ Baza: <b>{db.backend_label}</b>\n"
-        f"👥 Foydalanuvchilar: <b>{stats['total_users']:,}</b> · 👑 VIP: <b>{stats['vip_users']}</b> · 🚫 {stats['banned_users']}\n"
+        f"🗄️ Baza: <b>{db.backend_label}</b> · Holat: {maint_str}\n"
+        f"👥 Userlar: <b>{stats['total_users']:,}</b> · 👑 VIP: <b>{stats['vip_users']}</b> · 🚫 {stats['banned_users']}\n"
         f"💵 Xon Coin: <b>{stats['total_coin']:,}</b> · 💎 Olmos: <b>{stats['total_olmos']:,}</b>\n"
-        f"⭐ Stars daromad: <b>{stats['total_stars_earned']:,} ⭐</b> ({stats['star_payments_count']} to'lov)\n"
+        f"⭐ Stars: <b>{stats['total_stars_earned']:,} ⭐</b> ({stats['star_payments_count']} to'lov)\n"
         f"🎁 Welcome: <b>{w_coin:,} 💵 + {w_olmos:,} 💎</b> · 📣 Kanallar: <b>{stats['required_channels_count']}</b>\n"
         f"🎮 Faol o'yinlar: <b>{len(game_manager.games)}</b>"
     )
+
+
+async def _build_promos_admin_text(db: Database) -> str:
+    promos = await db.list_promos()
+    lines = [f"🏷️ <b>PROMOKODLAR ({len(promos)} ta)</b>", ""]
+    if not promos:
+        lines.append("<i>Faol promokodlar yo'q.</i>")
+    else:
+        for p in promos[:8]:
+            lines.append(
+                f"• <code>{escape(p.code)}</code> — {p.coin:,}💵 · {p.olmos:,}💎 "
+                f"({p.used_count}/{p.max_uses})"
+            )
+    lines.extend(
+        [
+            "",
+            "O'chirish uchun ustiga bosing.",
+            "Buyruq: <code>/add_promo KOD coin olmos limit</code>",
+        ]
+    )
+    return "\n".join(lines)
+
+
+async def _build_audit_text(db: Database) -> str:
+    logs = await db.get_audit_logs(limit=12)
+    lines = ["🧾 <b>ADMIN AUDIT LOG</b>", ""]
+    if not logs:
+        lines.append("<i>Hozircha yozuvlar yo'q.</i>")
+    else:
+        for entry in logs:
+            ts = entry.created_at[5:16].replace("T", " ")
+            tgt = f" → <code>{escape(entry.target)}</code>" if entry.target else ""
+            det = f" ({escape(entry.details)})" if entry.details else ""
+            lines.append(f"• <code>{ts}</code> | <b>{escape(entry.action)}</b>{tgt}{det}")
+    return "\n".join(lines)
 
 
 async def _build_stars_admin_text(db: Database) -> str:
@@ -276,7 +316,8 @@ async def cmd_admin(
             )
         return
     text = await _build_admin_home_text(db, game_manager)
-    await message.answer(text, parse_mode="HTML", reply_markup=admin_home_kb())
+    maint = await db.is_maintenance()
+    await message.answer(text, parse_mode="HTML", reply_markup=admin_home_kb(maint))
 
 
 @router.message(Command("user"))
@@ -573,7 +614,8 @@ async def cb_admin_home(
         await cb.answer("❌ Faqat adminlar uchun!", show_alert=True)
         return
     text = await _build_admin_home_text(db, game_manager)
-    await _safe_edit(cb, text, reply_markup=admin_home_kb())
+    maint = await db.is_maintenance()
+    await _safe_edit(cb, text, reply_markup=admin_home_kb(maint))
     await cb.answer()
 
 
@@ -672,6 +714,7 @@ async def cb_admin_coin_delta(cb: CallbackQuery, db: Database, config: Config) -
     parts = (cb.data or "").split(":")
     uid, delta = int(parts[2]), int(parts[3])
     await db.add_balance(uid, coin=delta, reason=f"admin_panel:{cb.from_user.id}")
+    await db.log_admin_action(cb.from_user.id, "coin_delta", str(uid), f"{delta:+,}")
     await cb.answer(f"💵 {delta:+,} Xon Coin bajarildi!")
     await _render_admin_user_card(cb, db, uid)
 
@@ -684,6 +727,7 @@ async def cb_admin_olmos_delta(cb: CallbackQuery, db: Database, config: Config) 
     parts = (cb.data or "").split(":")
     uid, delta = int(parts[2]), int(parts[3])
     await db.add_balance(uid, olmos=delta, reason=f"admin_panel:{cb.from_user.id}")
+    await db.log_admin_action(cb.from_user.id, "olmos_delta", str(uid), f"{delta:+,}")
     await cb.answer(f"💎 {delta:+,} Olmos bajarildi!")
     await _render_admin_user_card(cb, db, uid)
 
@@ -738,6 +782,7 @@ async def cb_admin_reset_stats(cb: CallbackQuery, db: Database, config: Config) 
         return
     uid = int((cb.data or "adm:reset:0").split(":")[2])
     await db.reset_user_stats(uid)
+    await db.log_admin_action(cb.from_user.id, "reset_stats", str(uid))
     await cb.answer("🔄 Foydalanuvchi statistikasi tozalandi!", show_alert=True)
     await _render_admin_user_card(cb, db, uid)
 
@@ -757,6 +802,7 @@ async def cb_admin_toggle_ban(cb: CallbackQuery, db: Database, config: Config) -
         return
     new_state = not user.is_banned
     await db.set_banned(uid, new_state)
+    await db.log_admin_action(cb.from_user.id, "ban" if new_state else "unban", str(uid))
     await cb.answer("🚫 Bloklandi!" if new_state else "✅ Blokdan chiqarildi!", show_alert=True)
     await _render_admin_user_card(cb, db, uid)
 
@@ -1005,8 +1051,10 @@ async def cb_admin_cancel(
         await cb.answer("❌ Faqat adminlar uchun!", show_alert=True)
         return
     _pending_admin_action.pop(cb.from_user.id, None)
+    _pending_broadcast.pop(cb.from_user.id, None)
     await cb.answer("Bekor qilindi.")
-    await _safe_edit(cb, await _build_admin_home_text(db, game_manager), reply_markup=admin_home_kb())
+    maint = await db.is_maintenance()
+    await _safe_edit(cb, await _build_admin_home_text(db, game_manager), reply_markup=admin_home_kb(maint))
 
 
 @router.callback_query(F.data == "adm:broadcast")
@@ -1152,22 +1200,32 @@ async def on_admin_pending_input(message: Message, db: Database, config: Config)
     if action == "broadcast":
         if message.bot is None:
             return
-        status_msg = await message.answer("📢 Broadcast boshlandi...")
-        sent, failed = await _run_broadcast(
-            message.bot,
-            db,
-            source_chat_id=message.chat.id,
-            source_message_id=message.message_id,
-        )
-        await status_msg.edit_text(
-            f"✅ <b>Broadcast yakunlandi!</b>\n"
-            f"📨 Yuborildi: <b>{sent:,}</b>\n❌ Yetib bormadi: <b>{failed:,}</b>",
+        _pending_broadcast[message.from_user.id] = (message.chat.id, message.message_id)
+        total_targets = len(await db.get_all_user_ids())
+        await message.answer(
+            f"📢 <b>BROADCAST TASDIQLASH</b>\n\n"
+            f"Yuqoridagi xabar <b>{total_targets:,} ta</b> faol foydalanuvchiga yuborilsinmi?",
             parse_mode="HTML",
-            reply_markup=admin_home_kb(),
+            reply_markup=admin_broadcast_confirm_kb(),
         )
         return
 
     raw = (message.text or "").strip()
+
+    if action == "add_promo":
+        parts = raw.split()
+        if len(parts) != 4 or not all(p.isdigit() for p in parts[1:]):
+            await message.answer(
+                "❌ Format: <code>KOD coin olmos limit</code>\nMisol: <code>XON2026 300 3 50</code>",
+                parse_mode="HTML",
+            )
+            return
+        ok, msg = await db.create_promo(parts[0], int(parts[1]), int(parts[2]), int(parts[3]))
+        if ok:
+            await db.log_admin_action(message.from_user.id, "add_promo", parts[0].upper(), f"{parts[1]}c/{parts[2]}o/{parts[3]}")
+        promos = await db.list_promos()
+        await message.answer(msg, parse_mode="HTML", reply_markup=admin_promos_kb(promos))
+        return
 
     if action == "add_star":
         parts = raw.split()
@@ -1202,3 +1260,146 @@ async def on_admin_pending_input(message: Message, db: Database, config: Config)
         channels = await db.list_required_channels()
         await message.answer(msg, parse_mode="HTML", reply_markup=admin_channels_kb(channels))
         return
+
+
+# ---------------- MAINTENANCE, AUDIT LOG, PROMOS & BROADCAST CONFIRM ----------------
+
+@router.message(Command("maintenance"))
+async def cmd_maintenance(message: Message, db: Database, config: Config) -> None:
+    if not _is_admin(message, config):
+        return
+    cur = await db.is_maintenance()
+    new_val = await db.set_maintenance(not cur)
+    await db.log_admin_action(message.from_user.id, "maintenance", details="ON" if new_val else "OFF")
+    status = "🔴 Texnik ishlar rejimi YOQILDI (yangi o'yinlar to'xtatildi)." if new_val else "🟢 Texnik ishlar rejimi O'CHIRILDI."
+    await message.answer(status)
+
+
+@router.message(Command("add_promo"))
+async def cmd_add_promo(message: Message, command: CommandObject, db: Database, config: Config) -> None:
+    if not _is_admin(message, config):
+        return
+    parts = (command.args or "").split()
+    if len(parts) != 4 or not all(p.isdigit() for p in parts[1:]):
+        await message.answer(
+            "Format: <code>/add_promo KOD coin olmos limit</code>\n"
+            "Misol: <code>/add_promo XON2026 300 3 50</code>",
+            parse_mode="HTML",
+        )
+        return
+    ok, msg = await db.create_promo(parts[0], int(parts[1]), int(parts[2]), int(parts[3]))
+    if ok:
+        await db.log_admin_action(message.from_user.id, "add_promo", parts[0].upper(), f"{parts[1]}c/{parts[2]}o/{parts[3]}")
+    promos = await db.list_promos()
+    await message.answer(msg, parse_mode="HTML", reply_markup=admin_promos_kb(promos))
+
+
+@router.message(Command("del_promo"))
+async def cmd_del_promo(message: Message, command: CommandObject, db: Database, config: Config) -> None:
+    if not _is_admin(message, config):
+        return
+    code = (command.args or "").strip().upper()
+    if not code:
+        await message.answer("Format: <code>/del_promo KOD</code>", parse_mode="HTML")
+        return
+    removed = await db.delete_promo(code)
+    if removed:
+        await db.log_admin_action(message.from_user.id, "del_promo", code)
+    promos = await db.list_promos()
+    await message.answer(
+        "✅ Promokod o'chirildi." if removed else "❌ Topilmadi.",
+        reply_markup=admin_promos_kb(promos),
+    )
+
+
+@router.callback_query(F.data == "adm:bcast_go")
+async def cb_admin_broadcast_confirm(cb: CallbackQuery, db: Database, config: Config) -> None:
+    if not _is_admin_id(cb.from_user.id, config) or cb.bot is None:
+        await cb.answer("❌ Faqat adminlar uchun!", show_alert=True)
+        return
+    pending = _pending_broadcast.pop(cb.from_user.id, None)
+    if pending is None:
+        await cb.answer("⏳ Tasdiqlash muddati tugagan.", show_alert=True)
+        return
+    src_chat_id, src_msg_id = pending
+    await cb.answer("📢 Yuborilmoqda...")
+    await _safe_edit(cb, "📢 <b>Broadcast ketmoqda...</b>")
+    sent, failed = await _run_broadcast(
+        cb.bot,
+        db,
+        source_chat_id=src_chat_id,
+        source_message_id=src_msg_id,
+    )
+    await db.log_admin_action(cb.from_user.id, "broadcast", details=f"sent={sent}, failed={failed}")
+    maint = await db.is_maintenance()
+    await _safe_edit(
+        cb,
+        f"✅ <b>Broadcast yakunlandi!</b>\n📨 Yuborildi: <b>{sent:,}</b> · ❌ Xato: <b>{failed:,}</b>",
+        reply_markup=admin_home_kb(maint),
+    )
+
+
+@router.callback_query(F.data == "adm:maint")
+async def cb_admin_maintenance(
+    cb: CallbackQuery,
+    db: Database,
+    game_manager: GameManager,
+    config: Config,
+) -> None:
+    if not _is_admin_id(cb.from_user.id, config):
+        await cb.answer("❌ Faqat adminlar uchun!", show_alert=True)
+        return
+    cur = await db.is_maintenance()
+    new_val = await db.set_maintenance(not cur)
+    await db.log_admin_action(cb.from_user.id, "maintenance", details="ON" if new_val else "OFF")
+    await cb.answer("🔴 Texnik rejim YOQILDI" if new_val else "🟢 Texnik rejim O'CHIRILDI", show_alert=True)
+    await _safe_edit(cb, await _build_admin_home_text(db, game_manager), reply_markup=admin_home_kb(new_val))
+
+
+@router.callback_query(F.data == "adm:audit")
+async def cb_admin_audit(cb: CallbackQuery, db: Database, config: Config) -> None:
+    if not _is_admin_id(cb.from_user.id, config):
+        await cb.answer("❌ Faqat adminlar uchun!", show_alert=True)
+        return
+    maint = await db.is_maintenance()
+    await _safe_edit(cb, await _build_audit_text(db), reply_markup=admin_home_kb(maint))
+    await cb.answer()
+
+
+@router.callback_query(F.data == "adm:promos")
+async def cb_admin_promos(cb: CallbackQuery, db: Database, config: Config) -> None:
+    if not _is_admin_id(cb.from_user.id, config):
+        await cb.answer("❌ Faqat adminlar uchun!", show_alert=True)
+        return
+    promos = await db.list_promos()
+    await _safe_edit(cb, await _build_promos_admin_text(db), reply_markup=admin_promos_kb(promos))
+    await cb.answer()
+
+
+@router.callback_query(F.data == "adm:add_promo")
+async def cb_admin_add_promo(cb: CallbackQuery, config: Config) -> None:
+    if not _is_admin_id(cb.from_user.id, config):
+        await cb.answer("❌ Faqat adminlar uchun!", show_alert=True)
+        return
+    _pending_admin_action[cb.from_user.id] = "add_promo"
+    await _safe_edit(
+        cb,
+        "🏷️ <b>PROMOKOD YARATISH</b>\n\n"
+        "Format: <code>KOD coin olmos limit</code>\n"
+        "Misol: <code>XON2026 300 3 50</code>",
+        reply_markup=admin_cancel_input_kb(),
+    )
+    await cb.answer()
+
+
+@router.callback_query(F.data.startswith("adm:del_promo:"))
+async def cb_admin_del_promo(cb: CallbackQuery, db: Database, config: Config) -> None:
+    if not _is_admin_id(cb.from_user.id, config):
+        await cb.answer("❌ Faqat adminlar uchun!", show_alert=True)
+        return
+    code = (cb.data or "adm:del_promo:")[len("adm:del_promo:"):]
+    if await db.delete_promo(code):
+        await db.log_admin_action(cb.from_user.id, "del_promo", code)
+    promos = await db.list_promos()
+    await cb.answer("🗑️ Promokod o'chirildi.")
+    await _safe_edit(cb, await _build_promos_admin_text(db), reply_markup=admin_promos_kb(promos))

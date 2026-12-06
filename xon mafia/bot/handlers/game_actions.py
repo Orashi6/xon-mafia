@@ -2,7 +2,7 @@ from __future__ import annotations
 
 from aiogram import F, Router
 from aiogram.exceptions import TelegramAPIError
-from aiogram.types import CallbackQuery
+from aiogram.types import CallbackQuery, Message
 
 from bot.game.engine import GameManager
 from bot.game.state import GamePhase
@@ -184,5 +184,23 @@ async def cb_lynch_vote(cb: CallbackQuery, game_manager: GameManager) -> None:
             await cb.message.edit_reply_markup(
                 reply_markup=lynch_kb(chat_id, yes_c, no_c, day_number=cur_day)
             )
+        except TelegramAPIError:
+            pass
+
+
+# ---------------- NIGHT MAFIA SECRET CHAT ----------------
+
+@router.message(
+    F.chat.type == "private",
+    F.text,
+    ~F.text.startswith("/"),
+)
+async def on_mafia_night_chat(message: Message, game_manager: GameManager) -> None:
+    if message.from_user is None or not message.text:
+        return
+    relayed = await game_manager.relay_mafia_chat(message.from_user.id, message.text)
+    if relayed:
+        try:
+            await message.reply("📨 Mafiya sheriklaringizga yuborildi.")
         except TelegramAPIError:
             pass
