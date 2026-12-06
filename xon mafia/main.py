@@ -2,8 +2,11 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import os
 import sys
+from typing import Optional
 
+from aiohttp import web
 from aiogram import Bot, Dispatcher
 from aiogram.client.default import DefaultBotProperties
 from aiogram.enums import ParseMode
@@ -44,11 +47,32 @@ async def set_bot_commands(bot: Bot) -> None:
     await bot.set_my_commands(commands)
 
 
+async def start_health_server(port: int) -> web.AppRunner:
+    """Start a lightweight HTTP server on 0.0.0.0:$PORT for Render Web Service health checks."""
+    async def health(_request: web.Request) -> web.Response:
+        return web.Response(text="OK - Xon Mafia Bot is running")
+
+    app = web.Application()
+    app.router.add_get("/", health)
+    app.router.add_get("/health", health)
+    runner = web.AppRunner(app)
+    await runner.setup()
+    site = web.TCPSite(runner, host="0.0.0.0", port=port)
+    await site.start()
+    logging.info("Health-check HTTP server ishga tushdi: 0.0.0.0:%s", port)
+    return runner
+
+
 async def run() -> None:
     logging.basicConfig(
         level=logging.INFO,
         format="%(asctime)s | %(levelname)s | %(name)s | %(message)s",
     )
+
+    health_runner: Optional[web.AppRunner] = None
+    raw_port = os.getenv("PORT", "").strip()
+    if raw_port.isdigit():
+        health_runner = await start_health_server(int(raw_port))
 
     config = load_config()
     if not config.bot_token or "YOUR_TELEGRAM_BOT_TOKEN" in config.bot_token:
@@ -98,6 +122,8 @@ async def run() -> None:
             await game_manager.stop_game(chat_id)
         await db.close()
         await bot.session.close()
+        if health_runner is not None:
+            await health_runner.cleanup()
 
 
 if __name__ == "__main__":
