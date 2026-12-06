@@ -188,6 +188,12 @@ POSTGRES_SCHEMA_STATEMENTS = [
         created_at TEXT NOT NULL
     )
     """,
+    """
+    CREATE TABLE IF NOT EXISTS bot_settings (
+        key TEXT PRIMARY KEY,
+        value TEXT NOT NULL
+    )
+    """,
     "CREATE INDEX IF NOT EXISTS idx_users_username_lower ON users (LOWER(username))",
     "CREATE INDEX IF NOT EXISTS idx_transactions_user_id ON transactions (user_id)",
     "ALTER TABLE users ADD COLUMN IF NOT EXISTS is_banned INTEGER NOT NULL DEFAULT 0",
@@ -237,6 +243,11 @@ CREATE TABLE IF NOT EXISTS transactions (
     reason TEXT NOT NULL,
     created_at TEXT NOT NULL,
     FOREIGN KEY (user_id) REFERENCES users(user_id) ON DELETE CASCADE
+);
+
+CREATE TABLE IF NOT EXISTS bot_settings (
+    key TEXT PRIMARY KEY,
+    value TEXT NOT NULL
 );
 """
 
@@ -370,20 +381,68 @@ class Database:
             self._now_iso(),
         )
 
+    # ---------------- BOT SETTINGS (WELCOME BONUS) ----------------
+
+    async def _read_welcome_bonus(self, s: _Session) -> Tuple[int, int]:
+        rows = await s.fetchall(
+            "SELECT key, value FROM bot_settings WHERE key IN ('welcome_coin', 'welcome_olmos')"
+        )
+        mapping = {str(r["key"]): str(r["value"]) for r in rows}
+        coin = int(mapping["welcome_coin"]) if mapping.get("welcome_coin", "").isdigit() else self.config.starting_xon_coin
+        olmos = int(mapping["welcome_olmos"]) if mapping.get("welcome_olmos", "").isdigit() else self.config.starting_olmos
+        return coin, olmos
+
+    async def get_welcome_bonus(self) -> Tuple[int, int]:
+        async with self._session() as s:
+            return await self._read_welcome_bonus(s)
+
+    async def set_welcome_bonus(
+        self,
+        *,
+        coin: Optional[int] = None,
+        olmos: Optional[int] = None,
+    ) -> Tuple[int, int]:
+        async with self._session(write=True) as s:
+            cur_coin, cur_olmos = await self._read_welcome_bonus(s)
+            new_coin = max(0, coin) if coin is not None else cur_coin
+            new_olmos = max(0, olmos) if olmos is not None else cur_olmos
+            await s.execute(
+                """
+                INSERT INTO bot_settings (key, value) VALUES (?, ?)
+                ON CONFLICT(key) DO UPDATE SET value = EXCLUDED.value
+                """,
+                "welcome_coin",
+                str(new_coin),
+            )
+            await s.execute(
+                """
+                INSERT INTO bot_settings (key, value) VALUES (?, ?)
+                ON CONFLICT(key) DO UPDATE SET value = EXCLUDED.value
+                """,
+                "welcome_olmos",
+                str(new_olmos),
+            )
+            return new_coin, new_olmos
+
     # ---------------- USERS & ECONOMY ----------------
 
-    async def ensure_user(
+    async def ensure_user_with_status(
         self,
         user_id: int,
         full_name: str,
         username: Optional[str] = None,
-    ) -> UserProfile:
+    ) -> Tuple[UserProfile, bool, Tuple[int, int]]:
         clean_name = (full_name or f"Player {user_id}").strip()[:64]
         clean_user = username.lstrip("@") if username else None
+        is_new = False
+        welcome_granted = (0, 0)
 
         async with self._session(write=True) as s:
             row = await s.fetchone("SELECT * FROM users WHERE user_id = ?", user_id)
             if row is None:
+                is_new = True
+                w_coin, w_olmos = await self._read_welcome_bonus(s)
+                welcome_granted = (w_coin, w_olmos)
                 now = self._now_iso()
                 await s.execute(
                     """
@@ -393,12 +452,12 @@ class Database:
                     user_id,
                     clean_user,
                     clean_name,
-                    self.config.starting_xon_coin,
-                    self.config.starting_olmos,
+                    w_coin,
+                    w_olmos,
                     now,
                 )
-                await self._log_tx(s, user_id, "xon_coin", self.config.starting_xon_coin, "start_bonus")
-                await self._log_tx(s, user_id, "olmos", self.config.starting_olmos, "start_bonus")
+                await self._log_tx(s, user_id, "xon_coin", w_coin, "welcome_bonus")
+                await self._log_tx(s, user_id, "olmos", w_olmos, "welcome_bonus")
             elif row["full_name"] != clean_name or row["username"] != clean_user:
                 await s.execute(
                     "UPDATE users SET full_name = ?, username = ? WHERE user_id = ?",
@@ -408,7 +467,16 @@ class Database:
                 )
             fresh = await s.fetchone("SELECT * FROM users WHERE user_id = ?", user_id)
             assert fresh is not None
-            return self._row_to_profile(fresh)
+            return self._row_to_profile(fresh), is_new, welcome_granted
+
+    async def ensure_user(
+        self,
+        user_id: int,
+        full_name: str,
+        username: Optional[str] = None,
+    ) -> UserProfile:
+        profile, _, _ = await self.ensure_user_with_status(user_id, full_name, username)
+        return profile
 
     async def get_user(self, user_id: int) -> Optional[UserProfile]:
         async with self._session() as s:

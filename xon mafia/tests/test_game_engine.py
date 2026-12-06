@@ -102,3 +102,118 @@ def test_night_resolution_with_hero_combat_and_win_check(tmp_path: Path):
             await db.close()
 
     _run(scenario())
+
+
+def test_lobby_single_join_button_and_one_game_per_group(tmp_path: Path):
+    from bot.keyboards.builders import lobby_kb
+
+    async def scenario():
+        cfg = Config(bot_token="test", database_path=str(tmp_path / "lobby.db"))
+        db = Database(cfg.database_path, cfg)
+        await db.init()
+        try:
+            gm = GameManager(bot=None, db=db, config=cfg)
+            gm.bot_username = "xon_mafia_test_bot"
+
+            ok1, _ = await gm.create_lobby(-100777, 1, "Creator")
+            assert ok1 is True
+            # Second game in same group MUST be rejected
+            ok2, msg2 = await gm.create_lobby(-100777, 2, "Other")
+            assert ok2 is False
+            assert "allaqachon" in msg2
+
+            game = gm.get_game(-100777)
+            assert game is not None
+            lobby_txt = gm.format_lobby_text(game)
+            assert "Geroylar faol" not in lobby_txt
+
+            kb = lobby_kb(-100777, gm.bot_username)
+            assert len(kb.inline_keyboard) == 1
+            assert len(kb.inline_keyboard[0]) == 1
+            btn = kb.inline_keyboard[0][0]
+            assert btn.url == "https://t.me/xon_mafia_test_bot?start=join_-100777"
+
+            await gm.stop_game(-100777)
+        finally:
+            await db.close()
+
+    _run(scenario())
+
+
+def test_commissar_shoot_hero_only_hp_and_multiplayer_voting_lynch(tmp_path: Path):
+    async def scenario():
+        cfg = Config(bot_token="test", database_path=str(tmp_path / "vote.db"))
+        db = Database(cfg.database_path, cfg)
+        await db.init()
+        try:
+            for uid, name in [(1, "Don"), (2, "Comm"), (3, "Doc"), (4, "CivA"), (5, "CivB")]:
+                await db.ensure_user(uid, name)
+
+            gm = GameManager(bot=None, db=db, config=cfg)
+            game = GameState(chat_id=-100888, creator_id=1, phase=GamePhase.NIGHT, day_number=1)
+            gm.games[-100888] = game
+            game.players = {
+                1: PlayerState(user_id=1, full_name="Don", role_id=RoleId.DON),
+                2: PlayerState(user_id=2, full_name="Comm", role_id=RoleId.COMMISSAR),
+                3: PlayerState(user_id=3, full_name="Doc", role_id=RoleId.DOCTOR),
+                4: PlayerState(user_id=4, full_name="CivA", role_id=RoleId.CIVILIAN),
+                5: PlayerState(user_id=5, full_name="CivB", role_id=RoleId.CIVILIAN),
+            }
+
+            # Alive list must NOT show HP
+            alive_txt = gm.format_alive_list(game)
+            assert "HP" not in alive_txt
+
+            # Non-hero Commissar shoots Don -> lethal, no HP shown in report
+            ok_shoot, _ = gm.submit_night_action(-100888, 2, "comm_shoot", 1)
+            assert ok_shoot is True
+            reports = await gm.resolve_night(game)
+            assert len(reports) == 1
+            assert game.players[1].alive is False
+            assert "HP" not in reports[0]
+
+            # Multi-player voting: 4 alive players (2, 3, 4, 5)
+            vote_ev = game.begin_phase(GamePhase.VOTING)
+            ok1, _, gmsg1 = gm.submit_day_vote(-100888, 2, 4, day_number=1)
+            assert ok1 is True
+            assert gmsg1 is not None and "➜" in gmsg1
+            assert not vote_ev.is_set()
+            assert game.phase == GamePhase.VOTING
+
+            # Other players MUST still be able to vote!
+            ok2, _, _ = gm.submit_day_vote(-100888, 3, 4, day_number=1)
+            assert ok2 is True
+            assert not vote_ev.is_set()
+
+            ok3, _, _ = gm.submit_day_vote(-100888, 4, 3, day_number=1)
+            assert ok3 is True
+            assert not vote_ev.is_set()
+
+            ok4, _, _ = gm.submit_day_vote(-100888, 5, 4, day_number=1)
+            assert ok4 is True
+            assert vote_ev.is_set()
+
+            # Multi-player lynch: candidate=4, eligible voters=(2, 3, 5)
+            game.lynch_candidate_id = 4
+            game.lynch_votes.clear()
+            lynch_ev = game.begin_phase(GamePhase.LYNCH)
+
+            l1, _, y1, n1 = gm.submit_lynch_vote(-100888, 2, True, day_number=1)
+            assert l1 is True and y1 == 1 and n1 == 0
+            assert not lynch_ev.is_set()
+
+            l2, _, y2, n2 = gm.submit_lynch_vote(-100888, 3, False, day_number=1)
+            assert l2 is True and y2 == 1 and n2 == 1
+            assert not lynch_ev.is_set()
+
+            # Candidate cannot vote for themselves
+            l_self, _, _, _ = gm.submit_lynch_vote(-100888, 4, False, day_number=1)
+            assert l_self is False
+
+            l3, _, y3, n3 = gm.submit_lynch_vote(-100888, 5, True, day_number=1)
+            assert l3 is True and y3 == 2 and n3 == 1
+            assert lynch_ev.is_set()
+        finally:
+            await db.close()
+
+    _run(scenario())

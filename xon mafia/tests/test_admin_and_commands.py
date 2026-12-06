@@ -128,3 +128,34 @@ def test_admin_user_management_and_ban_enforcement(tmp_path: Path):
             await db.close()
 
     _run(scenario())
+
+
+def test_configurable_welcome_bonus_from_admin(tmp_path: Path):
+    async def scenario():
+        cfg = Config(bot_token="test", admin_ids={1}, database_path=str(tmp_path / "welcome.db"))
+        db = Database(cfg.database_path, cfg)
+        await db.init()
+        try:
+            # Default welcome bonus
+            assert await db.get_welcome_bonus() == (cfg.starting_xon_coin, cfg.starting_olmos)
+
+            # Admin changes welcome bonus
+            assert await db.set_welcome_bonus(coin=1250, olmos=12) == (1250, 12)
+
+            # New user receives custom welcome bonus
+            profile, is_new, granted = await db.ensure_user_with_status(501, "YangiUser", "yangi")
+            assert is_new is True
+            assert granted == (1250, 12)
+            assert profile.xon_coin == 1250
+            assert profile.olmos == 12
+
+            # Existing user does NOT receive welcome bonus again
+            profile2, is_new2, granted2 = await db.ensure_user_with_status(501, "YangiUser", "yangi")
+            assert is_new2 is False
+            assert granted2 == (0, 0)
+            assert profile2.xon_coin == 1250
+            assert profile2.olmos == 12
+        finally:
+            await db.close()
+
+    _run(scenario())

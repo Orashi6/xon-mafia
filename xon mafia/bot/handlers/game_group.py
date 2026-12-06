@@ -57,7 +57,7 @@ async def cmd_startgame(message: Message, game_manager: GameManager) -> None:
     if not _is_group(message):
         return
     ok, msg = await game_manager.force_start(message.chat.id)
-    await message.answer(msg)
+    await message.answer(msg, parse_mode="HTML")
 
 
 @router.message(Command("extend"))

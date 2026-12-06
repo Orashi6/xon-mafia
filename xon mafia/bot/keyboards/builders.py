@@ -212,20 +212,28 @@ def lobby_kb(chat_id: int, bot_username: Optional[str] = None) -> InlineKeyboard
     if bot_username:
         kb.row(
             InlineKeyboardButton(
-                text="🎮 O'yinga qo'shilish",
+                text="🎮 Qo'shilish",
                 url=f"https://t.me/{bot_username}?start=join_{chat_id}",
             )
         )
     else:
         kb.row(
             InlineKeyboardButton(
-                text="🎮 O'yinga qo'shilish",
+                text="🎮 Qo'shilish",
                 callback_data=f"game:join:{chat_id}",
             )
         )
+    return kb.as_markup()
+
+
+def commissar_mode_kb(chat_id: int) -> InlineKeyboardMarkup:
+    kb = InlineKeyboardBuilder()
     kb.row(
-        InlineKeyboardButton(text="🚪 Chiqish", callback_data=f"game:leave:{chat_id}"),
-        InlineKeyboardButton(text="▶️ Boshlash", callback_data=f"game:start:{chat_id}"),
+        InlineKeyboardButton(text="🔍 Tekshirish", callback_data=f"night:comm_mode:{chat_id}:0"),
+        InlineKeyboardButton(text="🔫 Otish", callback_data=f"night:comm_mode:{chat_id}:1"),
+    )
+    kb.row(
+        InlineKeyboardButton(text="⏭️ O'tkazib yuborish", callback_data=f"night:skip:{chat_id}:0"),
     )
     return kb.as_markup()
 
@@ -236,6 +244,7 @@ def night_targets_kb(
     targets: List[PlayerState],
     *,
     allow_skip: bool = False,
+    allow_back_comm: bool = False,
     show_hero_shield: bool = False,
     hero_shield_pct: int = 0,
     hero_shield_active: bool = False,
@@ -244,20 +253,27 @@ def night_targets_kb(
     for p in targets:
         kb.row(
             InlineKeyboardButton(
-                text=f"{p.full_name} ({p.hp} HP){p.hero_badge}",
+                text=p.full_name,
                 callback_data=f"night:{action}:{chat_id}:{p.user_id}",
             )
         )
     if show_hero_shield:
         shield_label = (
-            f"✅ Geroy himoyasi YOQILDI ({hero_shield_pct}%)"
+            f"✅ Geroy himoyasi faol ({hero_shield_pct}%)"
             if hero_shield_active
-            else f"🛡️ Geroy himoyasini yoqish ({hero_shield_pct}%)"
+            else f"🛡️ Geroy himoyasi ({hero_shield_pct}%)"
         )
         kb.row(
             InlineKeyboardButton(
                 text=shield_label,
                 callback_data=f"night:shield:{chat_id}:0",
+            )
+        )
+    if allow_back_comm:
+        kb.row(
+            InlineKeyboardButton(
+                text="⬅️ Orqaga",
+                callback_data=f"night:comm_back:{chat_id}:0",
             )
         )
     if allow_skip:
@@ -274,47 +290,52 @@ def night_shield_only_kb(chat_id: int, defense_pct: int) -> InlineKeyboardMarkup
     kb = InlineKeyboardBuilder()
     kb.row(
         InlineKeyboardButton(
-            text=f"🛡️ Geroy himoyasini yoqish ({defense_pct}%)",
+            text=f"🛡️ Geroy himoyasi ({defense_pct}%)",
             callback_data=f"night:shield:{chat_id}:0",
         )
     )
     kb.row(
         InlineKeyboardButton(
-            text="⏭️ Himoyasiz dam olish",
+            text="⏭️ O'tkazib yuborish",
             callback_data=f"night:skip:{chat_id}:0",
         )
     )
     return kb.as_markup()
 
 
-def vote_targets_kb(chat_id: int, targets: List[PlayerState]) -> InlineKeyboardMarkup:
+def vote_targets_kb(chat_id: int, targets: List[PlayerState], day_number: int = 1) -> InlineKeyboardMarkup:
     kb = InlineKeyboardBuilder()
     for p in targets:
         kb.row(
             InlineKeyboardButton(
-                text=f"🗳️ {p.full_name} ({p.hp} HP)",
-                callback_data=f"vote:{chat_id}:{p.user_id}",
+                text=f"🗳️ {p.full_name}",
+                callback_data=f"vote:{chat_id}:{day_number}:{p.user_id}",
             )
         )
     kb.row(
         InlineKeyboardButton(
             text="⏭️ Ovoz bermaslik",
-            callback_data=f"vote:{chat_id}:0",
+            callback_data=f"vote:{chat_id}:{day_number}:0",
         )
     )
     return kb.as_markup()
 
 
-def lynch_kb(chat_id: int, yes_count: int = 0, no_count: int = 0) -> InlineKeyboardMarkup:
+def lynch_kb(
+    chat_id: int,
+    yes_count: int = 0,
+    no_count: int = 0,
+    day_number: int = 1,
+) -> InlineKeyboardMarkup:
     kb = InlineKeyboardBuilder()
     kb.row(
         InlineKeyboardButton(
             text=f"👍 Osilsin ({yes_count})",
-            callback_data=f"lynch:{chat_id}:yes",
+            callback_data=f"lynch:{chat_id}:{day_number}:yes",
         ),
         InlineKeyboardButton(
             text=f"👎 Qolsin ({no_count})",
-            callback_data=f"lynch:{chat_id}:no",
+            callback_data=f"lynch:{chat_id}:{day_number}:no",
         ),
     )
     return kb.as_markup()
@@ -325,13 +346,32 @@ def lynch_kb(chat_id: int, yes_count: int = 0, no_count: int = 0) -> InlineKeybo
 def admin_home_kb() -> InlineKeyboardMarkup:
     kb = InlineKeyboardBuilder()
     kb.row(
-        InlineKeyboardButton(text="📊 Batafsil statistika", callback_data="adm:stats"),
+        InlineKeyboardButton(text="📊 Statistika", callback_data="adm:stats"),
         InlineKeyboardButton(text="👥 Foydalanuvchilar", callback_data="adm:users:0"),
     )
     kb.row(
+        InlineKeyboardButton(text="🎁 Welcome bonus", callback_data="adm:welcome"),
         InlineKeyboardButton(text="🎮 Faol o'yinlar", callback_data="adm:games"),
+    )
+    kb.row(
         InlineKeyboardButton(text="🔄 Yangilash", callback_data="adm:home"),
     )
+    return kb.as_markup()
+
+
+def admin_welcome_kb() -> InlineKeyboardMarkup:
+    kb = InlineKeyboardBuilder()
+    kb.row(
+        InlineKeyboardButton(text="➕ +100 💵", callback_data="adm:wcoin:100"),
+        InlineKeyboardButton(text="➕ +500 💵", callback_data="adm:wcoin:500"),
+        InlineKeyboardButton(text="➖ -100 💵", callback_data="adm:wcoin:-100"),
+    )
+    kb.row(
+        InlineKeyboardButton(text="➕ +1 💎", callback_data="adm:wolmos:1"),
+        InlineKeyboardButton(text="➕ +5 💎", callback_data="adm:wolmos:5"),
+        InlineKeyboardButton(text="➖ -1 💎", callback_data="adm:wolmos:-1"),
+    )
+    kb.row(InlineKeyboardButton(text="⬅️ Admin panel", callback_data="adm:home"))
     return kb.as_markup()
 
 

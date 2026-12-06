@@ -29,8 +29,8 @@ class Config:
     lobby_duration: int = 90
     night_duration: int = 40
     day_duration: int = 45
-    vote_duration: int = 35
-    lynch_duration: int = 20
+    vote_duration: int = 45
+    lynch_duration: int = 30
 
     # Player limits
     min_players: int = 4
@@ -70,8 +70,8 @@ def load_config() -> Config:
         lobby_duration=int(os.getenv("LOBBY_DURATION", "90")),
         night_duration=int(os.getenv("NIGHT_DURATION", "40")),
         day_duration=int(os.getenv("DAY_DURATION", "45")),
-        vote_duration=int(os.getenv("VOTE_DURATION", "35")),
-        lynch_duration=int(os.getenv("LYNCH_DURATION", "20")),
+        vote_duration=int(os.getenv("VOTE_DURATION", "45")),
+        lynch_duration=int(os.getenv("LYNCH_DURATION", "30")),
         min_players=int(os.getenv("MIN_PLAYERS", "4")),
         max_players=int(os.getenv("MAX_PLAYERS", "20")),
     )

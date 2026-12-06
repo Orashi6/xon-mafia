@@ -5,7 +5,9 @@ from aiogram.exceptions import TelegramAPIError
 from aiogram.types import CallbackQuery
 
 from bot.game.engine import GameManager
-from bot.keyboards.builders import lynch_kb
+from bot.game.state import GamePhase
+from bot.keyboards.builders import commissar_mode_kb, lynch_kb, night_targets_kb
+from bot.models.roles import RoleId
 
 router = Router(name="game_actions")
 
@@ -25,6 +27,55 @@ async def cb_night_action(cb: CallbackQuery, game_manager: GameManager) -> None:
         await cb.answer("Noto'g'ri ma'lumot.", show_alert=True)
         return
 
+    # Commissar mode selection (Check vs Shoot) and Back button
+    if action in ("comm_mode", "comm_back"):
+        game = game_manager.get_game(chat_id)
+        if game is None or game.phase != GamePhase.NIGHT:
+            await cb.answer("⏳ Hozir tun fazasi emas.", show_alert=True)
+            return
+        player = game.players.get(cb.from_user.id)
+        if player is None or not player.alive or player.role_id != RoleId.COMMISSAR:
+            await cb.answer("❌ Bu amal faqat tirik Komissar uchun.", show_alert=True)
+            return
+
+        if action == "comm_back":
+            if cb.message is not None:
+                try:
+                    await cb.message.edit_text(
+                        f"🌙 <b>{game.day_number}-tun · Komissar</b>\nHarakatni tanlang:",
+                        parse_mode="HTML",
+                        reply_markup=commissar_mode_kb(chat_id),
+                    )
+                except TelegramAPIError:
+                    pass
+            await cb.answer()
+            return
+
+        targets = [t for t in game.alive_players() if t.user_id != cb.from_user.id]
+        if target_id == 0:
+            sub_action = "comm_check"
+            prompt = f"🔍 <b>{game.day_number}-tun · Tekshirish</b>\nKimni tekshirasiz?"
+        else:
+            sub_action = "comm_shoot"
+            prompt = f"🔫 <b>{game.day_number}-tun · Otish</b>\nKimga o'q uzasiz?"
+
+        if cb.message is not None:
+            try:
+                await cb.message.edit_text(
+                    prompt,
+                    parse_mode="HTML",
+                    reply_markup=night_targets_kb(
+                        chat_id,
+                        sub_action,
+                        targets,
+                        allow_back_comm=True,
+                    ),
+                )
+            except TelegramAPIError:
+                pass
+        await cb.answer()
+        return
+
     ok, msg = game_manager.submit_night_action(chat_id, cb.from_user.id, action, target_id)
     await cb.answer(msg, show_alert=not ok)
 
@@ -35,11 +86,9 @@ async def cb_night_action(cb: CallbackQuery, game_manager: GameManager) -> None:
             except TelegramAPIError:
                 pass
         else:
-            # For civilians who only had shield button, mark message done;
-            # for roles with other night actions, update the shield button text to show active state.
             game = game_manager.get_game(chat_id)
             player = game.players.get(cb.from_user.id) if game else None
-            if player and player.role_id.value == "civilian":
+            if player and player.role_id == RoleId.CIVILIAN:
                 try:
                     await cb.message.edit_text(f"✅ {msg}", parse_mode="HTML")
                 except TelegramAPIError:
@@ -53,7 +102,7 @@ async def cb_night_action(cb: CallbackQuery, game_manager: GameManager) -> None:
                         if btn.callback_data and btn.callback_data.startswith("night:shield:"):
                             new_row.append(
                                 btn.model_copy(
-                                    update={"text": f"✅ Geroy himoyasi YOQILDI ({pct}%)"}
+                                    update={"text": f"✅ Geroy himoyasi faol ({pct}%)"}
                                 )
                             )
                         else:
@@ -72,17 +121,28 @@ async def cb_night_action(cb: CallbackQuery, game_manager: GameManager) -> None:
 @router.callback_query(F.data.startswith("vote:"))
 async def cb_day_vote(cb: CallbackQuery, game_manager: GameManager) -> None:
     parts = (cb.data or "").split(":")
-    if len(parts) != 3:
-        await cb.answer("Noto'g'ri ovoz.", show_alert=True)
-        return
+    day_number = None
     try:
-        chat_id = int(parts[1])
-        target_id = int(parts[2])
+        if len(parts) == 4:
+            chat_id = int(parts[1])
+            day_number = int(parts[2])
+            target_id = int(parts[3])
+        elif len(parts) == 3:
+            chat_id = int(parts[1])
+            target_id = int(parts[2])
+        else:
+            await cb.answer("Noto'g'ri ovoz.", show_alert=True)
+            return
     except ValueError:
         await cb.answer("Noto'g'ri ma'lumot.", show_alert=True)
         return
 
-    ok, msg = game_manager.submit_day_vote(chat_id, cb.from_user.id, target_id)
+    ok, msg = await game_manager.handle_day_vote(
+        chat_id,
+        cb.from_user.id,
+        target_id,
+        day_number=day_number,
+    )
     await cb.answer(msg, show_alert=not ok)
     if ok and cb.message is not None:
         try:
@@ -94,20 +154,35 @@ async def cb_day_vote(cb: CallbackQuery, game_manager: GameManager) -> None:
 @router.callback_query(F.data.startswith("lynch:"))
 async def cb_lynch_vote(cb: CallbackQuery, game_manager: GameManager) -> None:
     parts = (cb.data or "").split(":")
-    if len(parts) != 3:
-        await cb.answer("Noto'g'ri ovoz.", show_alert=True)
-        return
+    day_number = None
     try:
-        chat_id = int(parts[1])
+        if len(parts) == 4:
+            chat_id = int(parts[1])
+            day_number = int(parts[2])
+            hang = parts[3] == "yes"
+        elif len(parts) == 3:
+            chat_id = int(parts[1])
+            hang = parts[2] == "yes"
+        else:
+            await cb.answer("Noto'g'ri ovoz.", show_alert=True)
+            return
     except ValueError:
         await cb.answer("Noto'g'ri ma'lumot.", show_alert=True)
         return
-    hang = parts[2] == "yes"
 
-    ok, msg, yes_c, no_c = game_manager.submit_lynch_vote(chat_id, cb.from_user.id, hang)
+    ok, msg, yes_c, no_c = game_manager.submit_lynch_vote(
+        chat_id,
+        cb.from_user.id,
+        hang,
+        day_number=day_number,
+    )
     await cb.answer(msg, show_alert=not ok)
     if ok and cb.message is not None:
+        game = game_manager.get_game(chat_id)
+        cur_day = day_number if day_number is not None else (game.day_number if game else 1)
         try:
-            await cb.message.edit_reply_markup(reply_markup=lynch_kb(chat_id, yes_c, no_c))
+            await cb.message.edit_reply_markup(
+                reply_markup=lynch_kb(chat_id, yes_c, no_c, day_number=cur_day)
+            )
         except TelegramAPIError:
             pass

@@ -16,6 +16,7 @@ from bot.keyboards.builders import (
     admin_home_kb,
     admin_user_manage_kb,
     admin_users_kb,
+    admin_welcome_kb,
 )
 from bot.models.heroes import list_heroes
 from bot.models.items import get_item
@@ -67,22 +68,30 @@ async def _resolve_target_user(
 
 async def _build_admin_home_text(db: Database, game_manager: GameManager) -> str:
     stats = await db.get_bot_stats()
+    w_coin, w_olmos = await db.get_welcome_bonus()
     return (
-        "🛠️ <b>XON MAFIA — ADMIN PANEL</b>\n\n"
+        "🛠️ <b>ADMIN PANEL</b>\n\n"
         f"🗄️ Baza: <b>{db.backend_label}</b>\n"
-        f"👥 Foydalanuvchilar: <b>{stats['total_users']:,}</b> "
-        f"(🚫 bloklangan: {stats['banned_users']})\n"
-        f"💵 Jami Xon Coin: <b>{stats['total_coin']:,}</b>\n"
-        f"💎 Jami Olmos: <b>{stats['total_olmos']:,}</b>\n"
-        f"🦸 Egalik qilingan geroylar: <b>{stats['total_heroes_owned']:,}</b>\n"
-        f"🎮 Hozirgi faol o'yinlar: <b>{len(game_manager.games)}</b>\n\n"
-        "<b>Tezkor buyruqlar (yoki xabarga reply):</b>\n"
-        "• <code>/user &lt;id|@username&gt;</code> — Profilni boshqarish\n"
-        "• <code>/give_coin &lt;id|@user&gt; &lt;miqdor&gt;</code>\n"
-        "• <code>/give_olmos &lt;id|@user&gt; &lt;miqdor&gt;</code>\n"
-        "• <code>/set_coin &lt;id|@user&gt; &lt;miqdor&gt;</code> | <code>/set_olmos</code>\n"
-        "• <code>/give_hero &lt;id|@user&gt; &lt;hero_id&gt; [daraja]</code>\n"
-        "• <code>/ban &lt;id|@user&gt;</code> | <code>/unban &lt;id|@user&gt;</code>"
+        f"👥 Foydalanuvchilar: <b>{stats['total_users']:,}</b> (🚫 {stats['banned_users']})\n"
+        f"💵 Xon Coin: <b>{stats['total_coin']:,}</b> | 💎 Olmos: <b>{stats['total_olmos']:,}</b>\n"
+        f"🎁 Welcome bonus: <b>{w_coin:,} 💵</b> + <b>{w_olmos:,} 💎</b>\n"
+        f"🎮 Faol o'yinlar: <b>{len(game_manager.games)}</b>\n\n"
+        "<b>Buyruqlar:</b>\n"
+        "• <code>/user &lt;id|@user&gt;</code> — Profil boshqaruvi\n"
+        "• <code>/set_welcome &lt;coin&gt; &lt;olmos&gt;</code> — Welcome bonus\n"
+        "• <code>/give_coin</code> | <code>/give_olmos</code> | <code>/give_hero</code>\n"
+        "• <code>/ban</code> | <code>/unban</code>"
+    )
+
+
+async def _build_welcome_text(db: Database) -> str:
+    w_coin, w_olmos = await db.get_welcome_bonus()
+    return (
+        "🎁 <b>WELCOME BONUS SOZLAMALARI</b>\n\n"
+        "Botga ilk bor kirgan yangi foydalanuvchiga beriladi:\n\n"
+        f"💵 Xon Coin: <b>{w_coin:,}</b>\n"
+        f"💎 Olmos: <b>{w_olmos:,}</b>\n\n"
+        "Aniq qiymat berish: <code>/set_welcome &lt;coin&gt; &lt;olmos&gt;</code>"
     )
 
 
@@ -444,6 +453,32 @@ async def cmd_ban_unban(
     )
 
 
+@router.message(Command("set_welcome"))
+async def cmd_set_welcome(
+    message: Message,
+    command: CommandObject,
+    db: Database,
+    config: Config,
+) -> None:
+    if not _is_admin(message, config):
+        return
+    parts = (command.args or "").split()
+    if len(parts) != 2 or not parts[0].isdigit() or not parts[1].isdigit():
+        await message.answer(
+            "Format: <code>/set_welcome &lt;xon_coin&gt; &lt;olmos&gt;</code>\n"
+            "Misol: <code>/set_welcome 1000 10</code>",
+            parse_mode="HTML",
+        )
+        return
+    w_coin, w_olmos = await db.set_welcome_bonus(coin=int(parts[0]), olmos=int(parts[1]))
+    await message.answer(
+        f"✅ Welcome bonus yangilandi!\n"
+        f"💵 Xon Coin: <b>{w_coin:,}</b>\n💎 Olmos: <b>{w_olmos:,}</b>",
+        parse_mode="HTML",
+        reply_markup=admin_welcome_kb(),
+    )
+
+
 # ---------------- ADMIN CALLBACKS ----------------
 
 @router.callback_query(F.data == "adm:home")
@@ -643,3 +678,36 @@ async def cb_admin_toggle_ban(cb: CallbackQuery, db: Database, config: Config) -
     await db.set_banned(uid, new_state)
     await cb.answer("🚫 Bloklandi!" if new_state else "✅ Blokdan chiqarildi!", show_alert=True)
     await _render_admin_user_card(cb, db, uid)
+
+
+@router.callback_query(F.data == "adm:welcome")
+async def cb_admin_welcome(cb: CallbackQuery, db: Database, config: Config) -> None:
+    if not _is_admin_id(cb.from_user.id, config):
+        await cb.answer("❌ Faqat adminlar uchun!", show_alert=True)
+        return
+    await _safe_edit(cb, await _build_welcome_text(db), reply_markup=admin_welcome_kb())
+    await cb.answer()
+
+
+@router.callback_query(F.data.startswith("adm:wcoin:"))
+async def cb_admin_welcome_coin(cb: CallbackQuery, db: Database, config: Config) -> None:
+    if not _is_admin_id(cb.from_user.id, config):
+        await cb.answer("❌ Faqat adminlar uchun!", show_alert=True)
+        return
+    delta = int((cb.data or "adm:wcoin:0").split(":")[2])
+    cur_coin, _ = await db.get_welcome_bonus()
+    new_coin, _ = await db.set_welcome_bonus(coin=max(0, cur_coin + delta))
+    await cb.answer(f"💵 Welcome Xon Coin: {new_coin:,}")
+    await _safe_edit(cb, await _build_welcome_text(db), reply_markup=admin_welcome_kb())
+
+
+@router.callback_query(F.data.startswith("adm:wolmos:"))
+async def cb_admin_welcome_olmos(cb: CallbackQuery, db: Database, config: Config) -> None:
+    if not _is_admin_id(cb.from_user.id, config):
+        await cb.answer("❌ Faqat adminlar uchun!", show_alert=True)
+        return
+    delta = int((cb.data or "adm:wolmos:0").split(":")[2])
+    _, cur_olmos = await db.get_welcome_bonus()
+    _, new_olmos = await db.set_welcome_bonus(olmos=max(0, cur_olmos + delta))
+    await cb.answer(f"💎 Welcome Olmos: {new_olmos:,}")
+    await _safe_edit(cb, await _build_welcome_text(db), reply_markup=admin_welcome_kb())

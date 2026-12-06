@@ -83,6 +83,7 @@ class NightActions:
     sniper_target: Optional[int] = None
     doctor_target: Optional[int] = None
     commissar_target: Optional[int] = None
+    commissar_mode: Optional[str] = None  # "check" | "shoot"
     lover_target: Optional[int] = None
     lawyer_target: Optional[int] = None
     acted_users: Set[int] = field(default_factory=set)
@@ -93,6 +94,7 @@ class NightActions:
         self.sniper_target = None
         self.doctor_target = None
         self.commissar_target = None
+        self.commissar_mode = None
         self.lover_target = None
         self.lawyer_target = None
         self.acted_users.clear()
@@ -111,13 +113,22 @@ class GameState:
     day_votes: Dict[int, int] = field(default_factory=dict)      # voter_uid -> target_uid
     lynch_candidate_id: Optional[int] = None
     lynch_votes: Dict[int, bool] = field(default_factory=dict)   # voter_uid -> True(hang)/False(spare)
+    lynch_message_id: Optional[int] = None
 
     # Lobby & async coordination
     lobby_message_id: Optional[int] = None
     lobby_extra_seconds: int = 0
+    phase_seq: int = 0
     start_now_event: asyncio.Event = field(default_factory=asyncio.Event)
     phase_done_event: asyncio.Event = field(default_factory=asyncio.Event)
     task: Optional[asyncio.Task] = None
+
+    def begin_phase(self, phase: GamePhase) -> asyncio.Event:
+        """Atomically switch phase and create a brand-new Event for it."""
+        self.phase = phase
+        self.phase_seq += 1
+        self.phase_done_event = asyncio.Event()
+        return self.phase_done_event
 
     def alive_players(self) -> List[PlayerState]:
         return [p for p in self.players.values() if p.alive]

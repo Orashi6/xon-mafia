@@ -31,17 +31,14 @@ async def _safe_edit(cb: CallbackQuery, text: str, reply_markup=None) -> None:
         pass
 
 
-def _home_text(full_name: str, coin: int, olmos: int) -> str:
+def _home_text(full_name: str, coin: int, olmos: int, welcome_banner: str = "") -> str:
     return (
-        f"🎩 <b>XON MAFIA BOT</b>ga xush kelibsiz, <b>{escape(full_name)}</b>!\n\n"
+        f"🎩 <b>XON MAFIA</b>\n"
+        f"Salom, <b>{escape(full_name)}</b>!\n"
+        f"{welcome_banner}\n"
         f"💵 Xon Coin: <b>{coin:,}</b>\n"
         f"💎 Olmos: <b>{olmos:,}</b>\n\n"
-        "⚔️ <b>Geroylar tizimi:</b>\n"
-        "• Damage beruvchi rolda (Don, Mafiya, Manyak, Snayper, Kamikadze) — "
-        "Geroyingiz darajasiga qarab zarbangiz <b>+%</b> kuchayadi!\n"
-        "• Tinch/himoyaviy rolda (Tinch aholi, Doktor, Komissar, Mashuqa, Advokat) — "
-        "Geroyingiz sizni <b>🛡️ himoya qiladi</b>!\n\n"
-        "👇 Kerakli bo'limni tanlang:"
+        "Kerakli bo'limni tanlang:"
     )
 
 
@@ -95,27 +92,22 @@ async def _build_profile_text(db: Database, user_id: int) -> str:
 
 def _rules_text() -> str:
     return (
-        "📖 <b>XON MAFIA — O'YIN QOIDALARI</b>\n\n"
-        "<b>1. O'yinni boshlash:</b>\n"
-        "Botni guruhga qo'shing va <code>/game</code> buyrug'ini yozing (kamida 4 ta o'yinchi).\n\n"
-        "<b>2. Valyutalar:</b>\n"
-        "• 💵 <b>Xon Coin</b> — Botning asosiy puli. O'yinlar, kunlik bonus va almashish orqali topiladi.\n"
-        "• 💎 <b>Olmos</b> — Premium valyuta. G'alabalar, 7-kunlik bonus va almashish orqali topiladi.\n\n"
-        "<b>3. 🦸 Geroylar mexanikasi:</b>\n"
-        "Har bir o'yinchi <b>100 HP</b> bilan boshlaydi.\n"
-        "• Agar rolingiz <b>damage beradigan</b> bo'lsa (🎩 Don, 🔫 Mafiya, 🔪 Manyak, 🎯 Snayper, 💣 Kamikadze):\n"
-        "  Geroyingiz hujum rejimiga o'tadi va darajasiga (Lv.1–10) qarab zarbangizni <b>foizda (+%)</b> kuchaytiradi!\n"
-        "• Agar rolingiz <b>tinch / himoyaviy</b> bo'lsa (👤 Tinch aholi, 🩺 Doktor, 🕵️ Komissar, 💃 Mashuqa, ⚖️ Advokat):\n"
-        "  Geroyingiz himoya rejimiga o'tadi — kechasi <b>🛡️ Geroy himoyasini</b> yoqib hujum zarbasini foizda kamaytirasiz va tirik qolasiz!\n\n"
-        "<b>4. Foydali buyruqlar:</b>\n"
-        "• <code>/profile</code> — Profil\n"
-        "• <code>/characters</code> yoki <code>/roles</code> — Barcha rollar va geroylar ro'yxati\n"
-        "• <code>/shop</code> — Geroylar do'koni\n"
-        "• <code>/heroes</code> — Mening geroylarim\n"
-        "• <code>/bonus</code> — Kunlik bonus\n"
-        "• <code>/top</code> — Reyting\n"
-        "• <code>/money</code> — Balansni ko'rish (yoki reply qilib Xon Coin/Olmos berish)\n"
-        "• <code>/give</code> / <code>/send</code> — Guruhda Xon Coin yoki Olmos o'tkazish"
+        "📖 <b>XON MAFIA — QOIDALAR</b>\n\n"
+        "<b>1. O'yin boshlash</b>\n"
+        "Botni guruhga qo'shing va <code>/game</code> yozing (kamida 4 kishi).\n\n"
+        "<b>2. Valyutalar</b>\n"
+        "• 💵 <b>Xon Coin</b> — o'yinlar, kunlik bonus va almashish orqali topiladi.\n"
+        "• 💎 <b>Olmos</b> — g'alabalar, 7-kunlik bonus va almashish orqali olinadi.\n\n"
+        "<b>3. 🦸 Geroylar tizimi</b>\n"
+        "• Damage rollarda (Don, Mafiya, Manyak, Snayper, Komissar, Kamikadze): "
+        "Geroy darajasiga (Lv.1–10) qarab zarba <b>foizda (+%)</b> kuchayadi.\n"
+        "• Tinch rollarda (Tinch aholi, Doktor, Mashuqa, Advokat): "
+        "Geroy kechasi zarbani <b>foizda kamaytirib</b> sizni himoya qiladi.\n"
+        "• Jon (HP) faqat Geroy bilan hujum/himoya bo'lganda hisoblanadi.\n\n"
+        "<b>4. Buyruqlar</b>\n"
+        "<code>/profile</code> · <code>/characters</code> · <code>/shop</code> · "
+        "<code>/heroes</code> · <code>/bonus</code> · <code>/top</code> · "
+        "<code>/money</code> · <code>/give</code>"
     )
 
 
@@ -155,11 +147,20 @@ async def cmd_start(
 ) -> None:
     if message.from_user is None:
         return
-    user = await db.ensure_user(
+    user, is_new, (w_coin, w_olmos) = await db.ensure_user_with_status(
         message.from_user.id,
         message.from_user.full_name,
         message.from_user.username,
     )
+
+    welcome_note = ""
+    if is_new and (w_coin > 0 or w_olmos > 0):
+        bonus_parts = []
+        if w_coin > 0:
+            bonus_parts.append(f"+{w_coin:,} 💵")
+        if w_olmos > 0:
+            bonus_parts.append(f"+{w_olmos:,} 💎")
+        welcome_note = f"\n🎁 <b>Welcome bonus:</b> {' · '.join(bonus_parts)}\n"
 
     # Handle deep link from group lobby: /start join_<chat_id>
     args = (command.args or "").strip()
@@ -176,19 +177,20 @@ async def cmd_start(
                 message.from_user.full_name,
                 message.from_user.username,
             )
-            await message.answer(msg, parse_mode="HTML")
+            full_msg = f"{msg}{welcome_note}" if welcome_note else msg
+            await message.answer(full_msg, parse_mode="HTML")
             if ok:
                 return
 
     if message.chat.type != "private":
         await message.answer(
-            "🎩 Xon Mafia bot ishlamoqda! O'yin boshlash uchun <code>/game</code> yozing.",
+            "🎩 Xon Mafia tayyor! O'yin boshlash uchun <code>/game</code> yozing.",
             parse_mode="HTML",
         )
         return
 
     await message.answer(
-        _home_text(user.full_name, user.xon_coin, user.olmos),
+        _home_text(user.full_name, user.xon_coin, user.olmos, welcome_banner=welcome_note),
         parse_mode="HTML",
         reply_markup=main_menu_kb(game_manager.bot_username),
     )

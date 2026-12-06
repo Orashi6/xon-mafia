@@ -28,6 +28,7 @@ class CombatOutcome:
     used_hero_defense: bool = False
     hero_defense_active: bool = False
     used_medkit: bool = False
+    hero_involved: bool = False
     attacker_hero_name: Optional[str] = None
     attacker_hero_level: int = 0
     defender_hero_name: Optional[str] = None
@@ -130,8 +131,15 @@ def resolve_attack(
 
     # Hero defense (only for peaceful / non-damage characters)
     defense_pct, used_hero_def = calculate_defense_pct(defender)
-    effective_damage = int(round(raw_damage * (1.0 - defense_pct / 100.0)))
-    damage_blocked = max(0, raw_damage - effective_damage)
+    hero_involved = (bonus_pct > 0) or used_hero_def
+
+    if not hero_involved:
+        # Classic non-hero attack: lethal without HP display unless saved by Doctor or Shield item
+        effective_damage = max(raw_damage, defender.hp)
+        damage_blocked = 0
+    else:
+        effective_damage = int(round(raw_damage * (1.0 - defense_pct / 100.0)))
+        damage_blocked = max(0, raw_damage - effective_damage)
 
     attacker.damage_dealt += effective_damage
     defender.damage_blocked += damage_blocked
@@ -176,6 +184,7 @@ def resolve_attack(
         used_hero_defense=used_hero_def,
         hero_defense_active=defender.hero_shield_active,
         used_medkit=used_medkit,
+        hero_involved=hero_involved,
         attacker_hero_name=attacker_hero_name,
         attacker_hero_level=attacker.hero_level,
         defender_hero_name=defender_hero_name,

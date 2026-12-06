@@ -84,12 +84,12 @@ ROLES: Dict[RoleId, Role] = {
         name="Komissar",
         emoji="🕵️",
         faction=Faction.PEACEFUL,
-        can_deal_damage=False,
-        base_damage=0,
+        can_deal_damage=True,
+        base_damage=100,
         base_hp=100,
         description=(
-            "Har kecha bir o'yinchini tekshirib, uning Mafiya yoki Tinch ekanini bilib olasiz. "
-            "Geroyingiz bo'lsa, o'zingizni 🛡️ himoya qila olasiz!"
+            "Har kecha bir o'yinchini 🔍 tekshirish yoki 🔫 otish huquqiga egasiz. "
+            "O'q uzganingizda Geroyingiz darajasiga qarab ⚔️ zarbangiz foizda kuchayadi!"
         ),
     ),
     RoleId.LOVER: Role(
