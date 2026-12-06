@@ -37,8 +37,8 @@ class Config:
     starting_olmos: int = 5
 
     # Exchange rates
-    olmos_buy_price_coin: int = 250   # 250 Xon Coin -> 1 Olmos
-    olmos_sell_price_coin: int = 200  # 1 Olmos -> 200 Xon Coin
+    olmos_buy_price_coin: int = 400   # 400 Xon Coin -> 1 Olmos
+    olmos_sell_price_coin: int = 250  # 1 Olmos -> 250 Xon Coin
 
     # Game rewards
     win_coin_reward: int = 100

@@ -31,9 +31,11 @@ class PlayerState:
     # Equipped hero snapshot for this game
     hero: Optional[Hero] = None
     hero_level: int = 0
+    is_vip: bool = False
 
     # Per-game inventory snapshot (item_id -> count)
     items: Dict[str, int] = field(default_factory=dict)
+    super_shield_charges: int = 0
 
     # Role-specific & per-night state
     ammo: int = 0

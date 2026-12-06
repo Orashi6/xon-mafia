@@ -25,6 +25,7 @@ class CombatOutcome:
     killed: bool
     saved_by_doctor: bool = False
     saved_by_shield_item: bool = False
+    consumed_super_shield: bool = False
     used_hero_defense: bool = False
     hero_defense_active: bool = False
     used_medkit: bool = False
@@ -49,6 +50,8 @@ def calculate_attack_damage(attacker: PlayerState) -> Tuple[int, int]:
     base = attacker.role.base_damage
     if attacker.hero is not None and attacker.hero_level > 0:
         bonus_pct = attacker.hero.damage_bonus_pct(attacker.hero_level)
+        if attacker.is_vip:
+            bonus_pct += 5
         final_dmg = int(round(base * (1.0 + bonus_pct / 100.0)))
         return final_dmg, bonus_pct
 
@@ -72,6 +75,8 @@ def calculate_defense_pct(defender: PlayerState) -> Tuple[int, bool]:
             defender.hero_level,
             active=defender.hero_shield_active,
         )
+        if defender.is_vip:
+            pct = min(85, pct + 5)
         return pct, True
 
     return 0, False
@@ -146,11 +151,24 @@ def resolve_attack(
 
     new_hp = defender.hp - effective_damage
     saved_by_shield = False
+    saved_by_super_shield = False
     used_medkit = False
     killed = False
 
     if new_hp <= 0:
-        if defender.has_item("shield"):
+        if defender.super_shield_charges > 0:
+            defender.super_shield_charges -= 1
+            defender.hp = max(SHIELD_ITEM_SURVIVE_HP, min(defender.max_hp, hp_before))
+            saved_by_shield = True
+            killed = False
+        elif defender.has_item("super_shield"):
+            defender.use_item_local("super_shield")
+            defender.super_shield_charges = 1  # 1st charge blocks now, 1 charge remains
+            defender.hp = max(SHIELD_ITEM_SURVIVE_HP, min(defender.max_hp, hp_before))
+            saved_by_shield = True
+            saved_by_super_shield = True
+            killed = False
+        elif defender.has_item("shield"):
             defender.use_item_local("shield")
             defender.hp = max(SHIELD_ITEM_SURVIVE_HP, min(defender.max_hp, hp_before))
             saved_by_shield = True
@@ -181,6 +199,7 @@ def resolve_attack(
         killed=killed,
         saved_by_doctor=False,
         saved_by_shield_item=saved_by_shield,
+        consumed_super_shield=saved_by_super_shield,
         used_hero_defense=used_hero_def,
         hero_defense_active=defender.hero_shield_active,
         used_medkit=used_medkit,

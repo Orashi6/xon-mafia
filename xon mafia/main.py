@@ -21,9 +21,11 @@ from bot.handlers import (
     characters_router,
     game_actions_router,
     game_group_router,
+    payments_router,
     private_router,
     shop_router,
 )
+from bot.middlewares import ForceSubscribeMiddleware
 
 
 async def set_bot_commands(bot: Bot, admin_ids: set[int]) -> None:
@@ -41,6 +43,7 @@ async def set_bot_commands(bot: Bot, admin_ids: set[int]) -> None:
         BotCommand(command="roles", description="Mafia rollari ro'yxati"),
         BotCommand(command="shop", description="Geroylar do'koni"),
         BotCommand(command="heroes", description="Mening geroylarim"),
+        BotCommand(command="buy", description="Olmos / VIP sotib olish (Stars)"),
         BotCommand(command="bonus", description="Kunlik Xon Coin va Olmos bonusi"),
         BotCommand(command="top", description="Eng kuchli o'yinchilar reytingi"),
         BotCommand(command="rules", description="O'yin va geroy qoidalari"),
@@ -49,8 +52,11 @@ async def set_bot_commands(bot: Bot, admin_ids: set[int]) -> None:
 
     admin_commands = [
         BotCommand(command="admin", description="Admin panel"),
+        BotCommand(command="broadcast", description="Barchaga xabar yuborish"),
         BotCommand(command="user", description="User profilini boshqarish"),
         BotCommand(command="set_welcome", description="Welcome bonus sozlash"),
+        BotCommand(command="set_stars", description="Stars narxini sozlash"),
+        BotCommand(command="add_channel", description="Majburiy kanal qo'shish"),
     ] + commands
     for admin_id in admin_ids:
         try:
@@ -117,7 +123,12 @@ async def run() -> None:
     dp["db"] = db
     dp["game_manager"] = game_manager
 
+    force_sub = ForceSubscribeMiddleware()
+    dp.message.middleware(force_sub)
+    dp.callback_query.middleware(force_sub)
+
     dp.include_router(admin_router)
+    dp.include_router(payments_router)
     dp.include_router(characters_router)
     dp.include_router(private_router)
     dp.include_router(shop_router)

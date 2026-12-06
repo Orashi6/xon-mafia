@@ -5,7 +5,7 @@ from typing import Dict, List, Optional, Set
 from aiogram.types import InlineKeyboardButton, InlineKeyboardMarkup
 from aiogram.utils.keyboard import InlineKeyboardBuilder
 
-from bot.database import OwnedHero, UserProfile
+from bot.database import OwnedHero, RequiredChannel, StarPackage, UserProfile
 from bot.game.state import PlayerState
 from bot.models.heroes import Hero, get_upgrade_cost, list_heroes
 from bot.models.items import list_items
@@ -27,21 +27,20 @@ def main_menu_kb(
         InlineKeyboardButton(text="⚔️ Mening geroylarim", callback_data="menu:my_heroes"),
     )
     kb.row(
-        InlineKeyboardButton(text="🛒 Buyumlar do'koni", callback_data="menu:item_shop"),
+        InlineKeyboardButton(text="💎 Olmos / VIP (⭐)", callback_data="menu:buy_olmos"),
         InlineKeyboardButton(text="💱 Ayirboshlash", callback_data="menu:exchange"),
     )
     kb.row(
+        InlineKeyboardButton(text="🛒 Buyumlar do'koni", callback_data="menu:item_shop"),
         InlineKeyboardButton(text="🎭 Rollar va Geroylar", callback_data="chars:roles"),
+    )
+    kb.row(
         InlineKeyboardButton(text="🏆 Reyting", callback_data="menu:top:wins"),
+        InlineKeyboardButton(text="📖 Qoidalar", callback_data="menu:rules"),
     )
     if is_admin:
         kb.row(
-            InlineKeyboardButton(text="📖 Qoidalar", callback_data="menu:rules"),
             InlineKeyboardButton(text="🛠️ Admin panel", callback_data="adm:home"),
-        )
-    else:
-        kb.row(
-            InlineKeyboardButton(text="📖 Qoidalar", callback_data="menu:rules"),
         )
     if bot_username:
         kb.row(
@@ -360,11 +359,18 @@ def admin_home_kb() -> InlineKeyboardMarkup:
         InlineKeyboardButton(text="👥 Foydalanuvchilar", callback_data="adm:users:0"),
     )
     kb.row(
+        InlineKeyboardButton(text="📢 Broadcast", callback_data="adm:broadcast"),
         InlineKeyboardButton(text="🎁 Welcome bonus", callback_data="adm:welcome"),
-        InlineKeyboardButton(text="🎮 Faol o'yinlar", callback_data="adm:games"),
     )
     kb.row(
+        InlineKeyboardButton(text="⭐ Stars narxlari", callback_data="adm:stars"),
+        InlineKeyboardButton(text="📣 Majburiy obuna", callback_data="adm:channels"),
+    )
+    kb.row(
+        InlineKeyboardButton(text="🎮 Faol o'yinlar", callback_data="adm:games"),
         InlineKeyboardButton(text="🔄 Yangilash", callback_data="adm:home"),
+    )
+    kb.row(
         InlineKeyboardButton(text="🏠 Asosiy menyu", callback_data="menu:home"),
     )
     return kb.as_markup()
@@ -502,4 +508,78 @@ def role_detail_kb(show_home: bool = False) -> InlineKeyboardMarkup:
     )
     if show_home:
         kb.row(InlineKeyboardButton(text="🏠 Asosiy menyu", callback_data="menu:home"))
+    return kb.as_markup()
+
+
+# ---------------- STARS SHOP, FORCE SUB & NEWS KEYBOARDS ----------------
+
+def stars_shop_kb(packages: List[StarPackage], vip_price: int) -> InlineKeyboardMarkup:
+    kb = InlineKeyboardBuilder()
+    for pkg in packages:
+        kb.row(
+            InlineKeyboardButton(
+                text=f"💎 {pkg.olmos:,} Olmos — ⭐ {pkg.stars:,} Stars",
+                callback_data=f"stars:buy:{pkg.olmos}:{pkg.stars}",
+            )
+        )
+    kb.row(
+        InlineKeyboardButton(
+            text=f"👑 VIP (30 kun) — {vip_price:,} 💎 Olmos",
+            callback_data="vip:buy",
+        )
+    )
+    kb.row(InlineKeyboardButton(text="⬅️ Asosiy menyu", callback_data="menu:home"))
+    return kb.as_markup()
+
+
+def force_sub_kb(
+    channels: List[RequiredChannel],
+    pending_payload: str = "",
+) -> InlineKeyboardMarkup:
+    kb = InlineKeyboardBuilder()
+    for ch in channels:
+        kb.row(InlineKeyboardButton(text=f"📢 {ch.title}", url=ch.invite_url))
+    kb.row(
+        InlineKeyboardButton(
+            text="✅ Obunani tekshirish",
+            callback_data=f"sub:check:{pending_payload[:32]}",
+        )
+    )
+    return kb.as_markup()
+
+
+def admin_cancel_input_kb() -> InlineKeyboardMarkup:
+    kb = InlineKeyboardBuilder()
+    kb.row(InlineKeyboardButton(text="❌ Bekor qilish", callback_data="adm:cancel"))
+    return kb.as_markup()
+
+
+def admin_stars_kb(packages: List[StarPackage], vip_price: int) -> InlineKeyboardMarkup:
+    kb = InlineKeyboardBuilder()
+    for pkg in packages:
+        kb.row(
+            InlineKeyboardButton(
+                text=f"🗑️ {pkg.olmos:,} 💎 = {pkg.stars:,} ⭐",
+                callback_data=f"adm:del_star:{pkg.olmos}",
+            )
+        )
+    kb.row(
+        InlineKeyboardButton(text="➕ Paket qo'shish/tahrirlash", callback_data="adm:add_star"),
+        InlineKeyboardButton(text=f"👑 VIP narxi ({vip_price} 💎)", callback_data="adm:set_vip"),
+    )
+    kb.row(InlineKeyboardButton(text="⬅️ Admin panel", callback_data="adm:home"))
+    return kb.as_markup()
+
+
+def admin_channels_kb(channels: List[RequiredChannel]) -> InlineKeyboardMarkup:
+    kb = InlineKeyboardBuilder()
+    for ch in channels:
+        kb.row(
+            InlineKeyboardButton(
+                text=f"❌ {ch.title} ({ch.channel_id})",
+                callback_data=f"adm:del_ch:{ch.channel_id[:45]}",
+            )
+        )
+    kb.row(InlineKeyboardButton(text="➕ Kanal qo'shish", callback_data="adm:add_ch"))
+    kb.row(InlineKeyboardButton(text="⬅️ Admin panel", callback_data="adm:home"))
     return kb.as_markup()

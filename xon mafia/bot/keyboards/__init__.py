@@ -1,6 +1,9 @@
 from bot.keyboards.builders import (
+    admin_cancel_input_kb,
+    admin_channels_kb,
     admin_grant_hero_kb,
     admin_home_kb,
+    admin_stars_kb,
     admin_user_manage_kb,
     admin_users_kb,
     admin_welcome_kb,
@@ -8,6 +11,7 @@ from bot.keyboards.builders import (
     characters_tabs_kb,
     commissar_mode_kb,
     exchange_kb,
+    force_sub_kb,
     hero_detail_kb,
     hero_shop_kb,
     item_shop_kb,
@@ -20,12 +24,16 @@ from bot.keyboards.builders import (
     night_shield_only_kb,
     night_targets_kb,
     role_detail_kb,
+    stars_shop_kb,
     vote_targets_kb,
 )
 
 __all__ = [
+    "admin_cancel_input_kb",
+    "admin_channels_kb",
     "admin_grant_hero_kb",
     "admin_home_kb",
+    "admin_stars_kb",
     "admin_user_manage_kb",
     "admin_users_kb",
     "admin_welcome_kb",
@@ -33,6 +41,7 @@ __all__ = [
     "characters_tabs_kb",
     "commissar_mode_kb",
     "exchange_kb",
+    "force_sub_kb",
     "hero_detail_kb",
     "hero_shop_kb",
     "item_shop_kb",
@@ -45,5 +54,6 @@ __all__ = [
     "night_shield_only_kb",
     "night_targets_kb",
     "role_detail_kb",
+    "stars_shop_kb",
     "vote_targets_kb",
 ]

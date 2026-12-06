@@ -1,9 +1,10 @@
 from __future__ import annotations
 
+import asyncio
 from html import escape
-from typing import Optional
+from typing import Dict, Optional, Tuple
 
-from aiogram import F, Router
+from aiogram import Bot, F, Router
 from aiogram.exceptions import TelegramAPIError
 from aiogram.filters import Command, CommandObject
 from aiogram.types import CallbackQuery, Message
@@ -12,8 +13,11 @@ from bot.config import Config
 from bot.database import Database, UserProfile
 from bot.game.engine import GameManager
 from bot.keyboards.builders import (
+    admin_cancel_input_kb,
+    admin_channels_kb,
     admin_grant_hero_kb,
     admin_home_kb,
+    admin_stars_kb,
     admin_user_manage_kb,
     admin_users_kb,
     admin_welcome_kb,
@@ -24,6 +28,7 @@ from bot.models.items import get_item
 router = Router(name="admin")
 
 USERS_PER_PAGE = 8
+_pending_admin_action: Dict[int, str] = {}
 
 
 def _is_admin_id(user_id: int, config: Config) -> bool:
@@ -72,16 +77,80 @@ async def _build_admin_home_text(db: Database, game_manager: GameManager) -> str
     return (
         "🛠️ <b>ADMIN PANEL</b>\n\n"
         f"🗄️ Baza: <b>{db.backend_label}</b>\n"
-        f"👥 Foydalanuvchilar: <b>{stats['total_users']:,}</b> (🚫 {stats['banned_users']})\n"
-        f"💵 Xon Coin: <b>{stats['total_coin']:,}</b> | 💎 Olmos: <b>{stats['total_olmos']:,}</b>\n"
-        f"🎁 Welcome bonus: <b>{w_coin:,} 💵</b> + <b>{w_olmos:,} 💎</b>\n"
-        f"🎮 Faol o'yinlar: <b>{len(game_manager.games)}</b>\n\n"
-        "<b>Buyruqlar:</b>\n"
-        "• <code>/user &lt;id|@user&gt;</code> — Profil boshqaruvi\n"
-        "• <code>/set_welcome &lt;coin&gt; &lt;olmos&gt;</code> — Welcome bonus\n"
-        "• <code>/give_coin</code> | <code>/give_olmos</code> | <code>/give_hero</code>\n"
-        "• <code>/ban</code> | <code>/unban</code>"
+        f"👥 Foydalanuvchilar: <b>{stats['total_users']:,}</b> · 👑 VIP: <b>{stats['vip_users']}</b> · 🚫 {stats['banned_users']}\n"
+        f"💵 Xon Coin: <b>{stats['total_coin']:,}</b> · 💎 Olmos: <b>{stats['total_olmos']:,}</b>\n"
+        f"⭐ Stars daromad: <b>{stats['total_stars_earned']:,} ⭐</b> ({stats['star_payments_count']} to'lov)\n"
+        f"🎁 Welcome: <b>{w_coin:,} 💵 + {w_olmos:,} 💎</b> · 📣 Kanallar: <b>{stats['required_channels_count']}</b>\n"
+        f"🎮 Faol o'yinlar: <b>{len(game_manager.games)}</b>"
     )
+
+
+async def _build_stars_admin_text(db: Database) -> str:
+    packages = await db.get_star_packages()
+    vip_price = await db.get_vip_price()
+    lines = [
+        "⭐ <b>STARS NARXLARI VA VIP SOZLAMALARI</b>",
+        "",
+        "<b>Joriy Olmos paketlari:</b>",
+    ]
+    for p in packages:
+        lines.append(f"• 💎 <b>{p.olmos:,} Olmos</b> = ⭐ <b>{p.stars:,} Stars</b>")
+    lines.extend(
+        [
+            "",
+            f"👑 <b>VIP (30 kun):</b> <b>{vip_price:,} 💎 Olmos</b>",
+            "",
+            "Paketni o'chirish uchun ustiga bosing.",
+            "Buyruqlar: <code>/set_stars &lt;olmos&gt; &lt;stars&gt;</code> · <code>/set_vip_price &lt;olmos&gt;</code>",
+        ]
+    )
+    return "\n".join(lines)
+
+
+async def _build_channels_admin_text(db: Database) -> str:
+    channels = await db.list_required_channels()
+    lines = ["📣 <b>MAJBURIY OBUNA KANALLARI</b>", ""]
+    if not channels:
+        lines.append("<i>Hozircha majburiy kanal qo'shilmagan.</i>")
+    else:
+        for idx, ch in enumerate(channels, start=1):
+            lines.append(f"{idx}. <b>{escape(ch.title)}</b> (<code>{escape(ch.channel_id)}</code>)")
+    lines.extend(
+        [
+            "",
+            "⚠️ Botni kanalga <b>admin</b> qilib qo'shishni unutmang!",
+            "Buyruq: <code>/add_channel @kanal_username</code>",
+        ]
+    )
+    return "\n".join(lines)
+
+
+async def _run_broadcast(
+    bot: Bot,
+    db: Database,
+    *,
+    source_chat_id: Optional[int] = None,
+    source_message_id: Optional[int] = None,
+    text: Optional[str] = None,
+) -> Tuple[int, int]:
+    user_ids = await db.get_all_user_ids()
+    sent = 0
+    failed = 0
+    for uid in user_ids:
+        try:
+            if source_chat_id is not None and source_message_id is not None:
+                await bot.copy_message(
+                    chat_id=uid,
+                    from_chat_id=source_chat_id,
+                    message_id=source_message_id,
+                )
+            elif text is not None:
+                await bot.send_message(chat_id=uid, text=text, parse_mode="HTML")
+            sent += 1
+        except TelegramAPIError:
+            failed += 1
+        await asyncio.sleep(0.05)
+    return sent, failed
 
 
 async def _build_welcome_text(db: Database) -> str:
@@ -113,11 +182,13 @@ async def _build_admin_stats_text(db: Database, game_manager: GameManager) -> st
         "📊 <b>BOTNING BATAFSIL STATISTIKASI</b>\n\n"
         f"🗄️ Baza: <b>{db.backend_label}</b>\n"
         f"👥 Jami foydalanuvchilar: <b>{stats['total_users']:,}</b>\n"
+        f"👑 VIP foydalanuvchilar: <b>{stats['vip_users']:,}</b>\n"
         f"🚫 Bloklanganlar: <b>{stats['banned_users']:,}</b>\n"
         f"🎮 Hozir faol o'yinlar: <b>{len(game_manager.games)}</b>\n\n"
         f"💰 <b>Iqtisodiyot:</b>\n"
         f"• Jami 💵 Xon Coin: <b>{stats['total_coin']:,}</b>\n"
         f"• Jami 💎 Olmos: <b>{stats['total_olmos']:,}</b>\n"
+        f"• ⭐ Stars tushumi: <b>{stats['total_stars_earned']:,} ⭐</b> ({stats['star_payments_count']} to'lov)\n"
         f"• Jami geroylar: <b>{stats['total_heroes_owned']:,}</b>\n"
         f"• Jami buyumlar: <b>{stats['total_items_owned']:,}</b>\n"
         f"• Tranzaksiyalar soni: <b>{stats['total_transactions']:,}</b>\n\n"
@@ -721,3 +792,413 @@ async def cb_admin_welcome_olmos(cb: CallbackQuery, db: Database, config: Config
     _, new_olmos = await db.set_welcome_bonus(olmos=max(0, cur_olmos + delta))
     await cb.answer(f"💎 Welcome Olmos: {new_olmos:,}")
     await _safe_edit(cb, await _build_welcome_text(db), reply_markup=admin_welcome_kb())
+
+
+# ---------------- BROADCAST, STARS, CHANNELS & NEWS COMMANDS ----------------
+
+async def _save_channel_from_args(bot: Optional[Bot], db: Database, args_text: str) -> Tuple[bool, str]:
+    parts = args_text.strip().split()
+    if not parts:
+        return False, "Format: <code>@kanal_username</code> yoki <code>-1001234567890 https://t.me/+havola</code>"
+
+    raw_id = parts[0].strip()
+    custom_url = parts[1].strip() if len(parts) >= 2 else ""
+
+    if raw_id.startswith("https://t.me/") or raw_id.startswith("t.me/"):
+        slug = raw_id.rstrip("/").split("/")[-1]
+        raw_id = f"@{slug}" if not slug.startswith("+") else raw_id
+
+    if not raw_id.startswith("@") and not raw_id.lstrip("-").isdigit():
+        raw_id = f"@{raw_id}"
+
+    title = raw_id
+    invite_url = custom_url
+    if not invite_url and raw_id.startswith("@"):
+        invite_url = f"https://t.me/{raw_id.lstrip('@')}"
+
+    if bot is not None:
+        chat_ref = int(raw_id) if raw_id.lstrip("-").isdigit() else raw_id
+        try:
+            chat = await bot.get_chat(chat_ref)
+            if getattr(chat, "title", None):
+                title = str(chat.title)
+            if not invite_url and getattr(chat, "username", None):
+                invite_url = f"https://t.me/{chat.username}"
+            if not invite_url and getattr(chat, "invite_link", None):
+                invite_url = str(chat.invite_link)
+        except TelegramAPIError:
+            pass
+
+    if not invite_url:
+        return (
+            False,
+            "❌ Yopiq kanal uchun taklif havolasini ham kiriting:\n"
+            "<code>-1001234567890 https://t.me/+...</code>",
+        )
+
+    await db.add_required_channel(raw_id, title, invite_url)
+    return True, f"✅ Majburiy kanal qo'shildi: <b>{escape(title)}</b> ({escape(raw_id)})"
+
+
+@router.message(Command("broadcast"))
+async def cmd_broadcast(
+    message: Message,
+    command: CommandObject,
+    db: Database,
+    config: Config,
+) -> None:
+    if not _is_admin(message, config) or message.bot is None:
+        return
+
+    text_arg = (command.args or "").strip()
+    if message.reply_to_message is not None:
+        status_msg = await message.answer("📢 Broadcast boshlandi...")
+        sent, failed = await _run_broadcast(
+            message.bot,
+            db,
+            source_chat_id=message.chat.id,
+            source_message_id=message.reply_to_message.message_id,
+        )
+        await status_msg.edit_text(
+            f"✅ <b>Broadcast yakunlandi!</b>\n"
+            f"📨 Yuborildi: <b>{sent:,}</b>\n❌ Yetib bormadi: <b>{failed:,}</b>",
+            parse_mode="HTML",
+        )
+        return
+
+    if text_arg:
+        status_msg = await message.answer("📢 Broadcast boshlandi...")
+        sent, failed = await _run_broadcast(message.bot, db, text=text_arg)
+        await status_msg.edit_text(
+            f"✅ <b>Broadcast yakunlandi!</b>\n"
+            f"📨 Yuborildi: <b>{sent:,}</b>\n❌ Yetib bormadi: <b>{failed:,}</b>",
+            parse_mode="HTML",
+        )
+        return
+
+    await message.answer(
+        "📢 <b>Broadcast formati:</b>\n"
+        "• <code>/broadcast Xabar matni</code>\n"
+        "• Yoki istalgan xabarga (rasm/video/matn) reply qilib <code>/broadcast</code> yozing\n"
+        "• Yoki <code>/admin</code> → <b>📢 Broadcast</b> tugmasini bosing.",
+        parse_mode="HTML",
+    )
+
+
+@router.message(Command("set_stars"))
+async def cmd_set_stars(
+    message: Message,
+    command: CommandObject,
+    db: Database,
+    config: Config,
+) -> None:
+    if not _is_admin(message, config):
+        return
+    parts = (command.args or "").split()
+    if len(parts) != 2 or not parts[0].isdigit() or not parts[1].isdigit():
+        await message.answer(
+            "Format: <code>/set_stars &lt;olmos&gt; &lt;stars&gt;</code>\n"
+            "Misol: <code>/set_stars 100 120</code>",
+            parse_mode="HTML",
+        )
+        return
+    olmos, stars = int(parts[0]), int(parts[1])
+    if olmos <= 0 or stars <= 0:
+        await message.answer("❌ Ikkala qiymat ham 0 dan katta bo'lishi kerak.")
+        return
+    packages = await db.set_star_package(olmos, stars)
+    vip_price = await db.get_vip_price()
+    await message.answer(
+        f"✅ Paket saqlandi: <b>{olmos:,} 💎 = {stars:,} ⭐</b>\n\n" + await _build_stars_admin_text(db),
+        parse_mode="HTML",
+        reply_markup=admin_stars_kb(packages, vip_price),
+    )
+
+
+@router.message(Command("del_stars"))
+async def cmd_del_stars(
+    message: Message,
+    command: CommandObject,
+    db: Database,
+    config: Config,
+) -> None:
+    if not _is_admin(message, config):
+        return
+    raw = (command.args or "").strip()
+    if not raw.isdigit():
+        await message.answer("Format: <code>/del_stars &lt;olmos_miqdori&gt;</code>", parse_mode="HTML")
+        return
+    packages = await db.delete_star_package(int(raw))
+    vip_price = await db.get_vip_price()
+    await message.answer(
+        await _build_stars_admin_text(db),
+        parse_mode="HTML",
+        reply_markup=admin_stars_kb(packages, vip_price),
+    )
+
+
+@router.message(Command("set_vip_price"))
+async def cmd_set_vip_price(
+    message: Message,
+    command: CommandObject,
+    db: Database,
+    config: Config,
+) -> None:
+    if not _is_admin(message, config):
+        return
+    raw = (command.args or "").strip()
+    if not raw.isdigit() or int(raw) <= 0:
+        await message.answer("Format: <code>/set_vip_price &lt;olmos&gt;</code>", parse_mode="HTML")
+        return
+    new_price = await db.set_vip_price(int(raw))
+    packages = await db.get_star_packages()
+    await message.answer(
+        f"✅ VIP (30 kun) narxi <b>{new_price:,} 💎 Olmos</b> etib belgilandi!",
+        parse_mode="HTML",
+        reply_markup=admin_stars_kb(packages, new_price),
+    )
+
+
+@router.message(Command("add_channel"))
+async def cmd_add_channel(
+    message: Message,
+    command: CommandObject,
+    db: Database,
+    config: Config,
+) -> None:
+    if not _is_admin(message, config):
+        return
+    ok, msg = await _save_channel_from_args(message.bot, db, command.args or "")
+    channels = await db.list_required_channels()
+    await message.answer(msg, parse_mode="HTML", reply_markup=admin_channels_kb(channels) if ok else None)
+
+
+@router.message(Command("del_channel"))
+async def cmd_del_channel(
+    message: Message,
+    command: CommandObject,
+    db: Database,
+    config: Config,
+) -> None:
+    if not _is_admin(message, config):
+        return
+    raw = (command.args or "").strip()
+    if not raw:
+        await message.answer("Format: <code>/del_channel @kanal_username</code>", parse_mode="HTML")
+        return
+    removed = await db.remove_required_channel(raw)
+    channels = await db.list_required_channels()
+    msg = "✅ Kanal o'chirildi." if removed else "❌ Bunday kanal topilmadi."
+    await message.answer(msg, reply_markup=admin_channels_kb(channels))
+
+
+# ---------------- ADMIN CALLBACKS: BROADCAST / STARS / CHANNELS ----------------
+
+@router.callback_query(F.data == "adm:cancel")
+async def cb_admin_cancel(
+    cb: CallbackQuery,
+    db: Database,
+    game_manager: GameManager,
+    config: Config,
+) -> None:
+    if not _is_admin_id(cb.from_user.id, config):
+        await cb.answer("❌ Faqat adminlar uchun!", show_alert=True)
+        return
+    _pending_admin_action.pop(cb.from_user.id, None)
+    await cb.answer("Bekor qilindi.")
+    await _safe_edit(cb, await _build_admin_home_text(db, game_manager), reply_markup=admin_home_kb())
+
+
+@router.callback_query(F.data == "adm:broadcast")
+async def cb_admin_broadcast(cb: CallbackQuery, config: Config) -> None:
+    if not _is_admin_id(cb.from_user.id, config):
+        await cb.answer("❌ Faqat adminlar uchun!", show_alert=True)
+        return
+    _pending_admin_action[cb.from_user.id] = "broadcast"
+    await _safe_edit(
+        cb,
+        "📢 <b>BROADCAST</b>\n\n"
+        "Barcha foydalanuvchilarga yubormoqchi bo'lgan xabaringizni shu yerga yuboring "
+        "(matn, rasm, video yoki boshqa media bo'lishi mumkin):",
+        reply_markup=admin_cancel_input_kb(),
+    )
+    await cb.answer()
+
+
+@router.callback_query(F.data == "adm:stars")
+async def cb_admin_stars(cb: CallbackQuery, db: Database, config: Config) -> None:
+    if not _is_admin_id(cb.from_user.id, config):
+        await cb.answer("❌ Faqat adminlar uchun!", show_alert=True)
+        return
+    packages = await db.get_star_packages()
+    vip_price = await db.get_vip_price()
+    await _safe_edit(
+        cb,
+        await _build_stars_admin_text(db),
+        reply_markup=admin_stars_kb(packages, vip_price),
+    )
+    await cb.answer()
+
+
+@router.callback_query(F.data == "adm:add_star")
+async def cb_admin_add_star(cb: CallbackQuery, config: Config) -> None:
+    if not _is_admin_id(cb.from_user.id, config):
+        await cb.answer("❌ Faqat adminlar uchun!", show_alert=True)
+        return
+    _pending_admin_action[cb.from_user.id] = "add_star"
+    await _safe_edit(
+        cb,
+        "⭐ <b>YANGI PAKET QO'SHISH / TAHRIRLASH</b>\n\n"
+        "Format: <code>olmos stars</code>\n"
+        "Misol: <code>100 120</code> (100 💎 Olmos = 120 ⭐ Stars)",
+        reply_markup=admin_cancel_input_kb(),
+    )
+    await cb.answer()
+
+
+@router.callback_query(F.data.startswith("adm:del_star:"))
+async def cb_admin_del_star(cb: CallbackQuery, db: Database, config: Config) -> None:
+    if not _is_admin_id(cb.from_user.id, config):
+        await cb.answer("❌ Faqat adminlar uchun!", show_alert=True)
+        return
+    raw = (cb.data or "adm:del_star:0").split(":")[2]
+    if raw.isdigit():
+        await db.delete_star_package(int(raw))
+    packages = await db.get_star_packages()
+    vip_price = await db.get_vip_price()
+    await cb.answer("🗑️ Paket o'chirildi (kamida 1 ta paket qoladi).")
+    await _safe_edit(
+        cb,
+        await _build_stars_admin_text(db),
+        reply_markup=admin_stars_kb(packages, vip_price),
+    )
+
+
+@router.callback_query(F.data == "adm:set_vip")
+async def cb_admin_set_vip(cb: CallbackQuery, config: Config) -> None:
+    if not _is_admin_id(cb.from_user.id, config):
+        await cb.answer("❌ Faqat adminlar uchun!", show_alert=True)
+        return
+    _pending_admin_action[cb.from_user.id] = "set_vip"
+    await _safe_edit(
+        cb,
+        "👑 <b>VIP (30 KUN) NARXINI BELGILASH</b>\n\n"
+        "Yangi narxni 💎 Olmos sonida yuboring (masalan: <code>60</code>):",
+        reply_markup=admin_cancel_input_kb(),
+    )
+    await cb.answer()
+
+
+@router.callback_query(F.data == "adm:channels")
+async def cb_admin_channels(cb: CallbackQuery, db: Database, config: Config) -> None:
+    if not _is_admin_id(cb.from_user.id, config):
+        await cb.answer("❌ Faqat adminlar uchun!", show_alert=True)
+        return
+    channels = await db.list_required_channels()
+    await _safe_edit(
+        cb,
+        await _build_channels_admin_text(db),
+        reply_markup=admin_channels_kb(channels),
+    )
+    await cb.answer()
+
+
+@router.callback_query(F.data == "adm:add_ch")
+async def cb_admin_add_ch(cb: CallbackQuery, config: Config) -> None:
+    if not _is_admin_id(cb.from_user.id, config):
+        await cb.answer("❌ Faqat adminlar uchun!", show_alert=True)
+        return
+    _pending_admin_action[cb.from_user.id] = "add_ch"
+    await _safe_edit(
+        cb,
+        "📣 <b>MAJBURIY KANAL QO'SHISH</b>\n\n"
+        "Kanal username ini yuboring: <code>@kanal_username</code>\n"
+        "Yoki yopiq kanal: <code>-1001234567890 https://t.me/+havola</code>\n\n"
+        "⚠️ Avval botni shu kanalga <b>admin</b> qilib qo'shing.",
+        reply_markup=admin_cancel_input_kb(),
+    )
+    await cb.answer()
+
+
+@router.callback_query(F.data.startswith("adm:del_ch:"))
+async def cb_admin_del_ch(cb: CallbackQuery, db: Database, config: Config) -> None:
+    if not _is_admin_id(cb.from_user.id, config):
+        await cb.answer("❌ Faqat adminlar uchun!", show_alert=True)
+        return
+    channel_id = (cb.data or "adm:del_ch:")[len("adm:del_ch:"):]
+    await db.remove_required_channel(channel_id)
+    channels = await db.list_required_channels()
+    await cb.answer("✅ Kanal o'chirildi.")
+    await _safe_edit(
+        cb,
+        await _build_channels_admin_text(db),
+        reply_markup=admin_channels_kb(channels),
+    )
+
+
+@router.message(
+    F.chat.type == "private",
+    lambda m: m.from_user is not None
+    and m.from_user.id in _pending_admin_action
+    and not (m.text or "").startswith("/"),
+)
+async def on_admin_pending_input(message: Message, db: Database, config: Config) -> None:
+    if message.from_user is None or not _is_admin(message, config):
+        return
+    action = _pending_admin_action.pop(message.from_user.id, None)
+    if action is None:
+        return
+
+    if action == "broadcast":
+        if message.bot is None:
+            return
+        status_msg = await message.answer("📢 Broadcast boshlandi...")
+        sent, failed = await _run_broadcast(
+            message.bot,
+            db,
+            source_chat_id=message.chat.id,
+            source_message_id=message.message_id,
+        )
+        await status_msg.edit_text(
+            f"✅ <b>Broadcast yakunlandi!</b>\n"
+            f"📨 Yuborildi: <b>{sent:,}</b>\n❌ Yetib bormadi: <b>{failed:,}</b>",
+            parse_mode="HTML",
+            reply_markup=admin_home_kb(),
+        )
+        return
+
+    raw = (message.text or "").strip()
+
+    if action == "add_star":
+        parts = raw.split()
+        if len(parts) != 2 or not parts[0].isdigit() or not parts[1].isdigit() or int(parts[0]) <= 0 or int(parts[1]) <= 0:
+            await message.answer("❌ Noto'g'ri format. Misol: <code>100 120</code>", parse_mode="HTML")
+            return
+        packages = await db.set_star_package(int(parts[0]), int(parts[1]))
+        vip_price = await db.get_vip_price()
+        await message.answer(
+            f"✅ Paket saqlandi: <b>{int(parts[0]):,} 💎 = {int(parts[1]):,} ⭐</b>\n\n"
+            + await _build_stars_admin_text(db),
+            parse_mode="HTML",
+            reply_markup=admin_stars_kb(packages, vip_price),
+        )
+        return
+
+    if action == "set_vip":
+        if not raw.isdigit() or int(raw) <= 0:
+            await message.answer("❌ Musbat son kiriting. Misol: <code>60</code>", parse_mode="HTML")
+            return
+        new_price = await db.set_vip_price(int(raw))
+        packages = await db.get_star_packages()
+        await message.answer(
+            f"✅ VIP (30 kun) narxi: <b>{new_price:,} 💎 Olmos</b>",
+            parse_mode="HTML",
+            reply_markup=admin_stars_kb(packages, new_price),
+        )
+        return
+
+    if action == "add_ch":
+        _, msg = await _save_channel_from_args(message.bot, db, raw)
+        channels = await db.list_required_channels()
+        await message.answer(msg, parse_mode="HTML", reply_markup=admin_channels_kb(channels))
+        return

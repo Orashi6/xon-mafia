@@ -204,6 +204,7 @@ class GameManager:
             username=username,
             hero=active_hero.hero if active_hero else None,
             hero_level=active_hero.level if active_hero else 0,
+            is_vip=profile.is_vip,
             items=dict(items),
         )
         game.players[user_id] = player
@@ -819,7 +820,9 @@ class GameManager:
                 defender,
                 is_healed_by_doctor=(defender.user_id == doctor_healed_id),
             )
-            if outcome.saved_by_shield_item:
+            if outcome.consumed_super_shield:
+                await self.db.consume_item(defender.user_id, "super_shield")
+            elif outcome.saved_by_shield_item and "shield" in defender.used_items:
                 await self.db.consume_item(defender.user_id, "shield")
             if outcome.used_medkit:
                 await self.db.consume_item(defender.user_id, "medkit")
@@ -921,7 +924,9 @@ class GameManager:
                 if alive_yes:
                     victim = random.choice(alive_yes)
                     outcome = resolve_attack(candidate, victim)
-                    if outcome.saved_by_shield_item:
+                    if outcome.consumed_super_shield:
+                        await self.db.consume_item(victim.user_id, "super_shield")
+                    elif outcome.saved_by_shield_item and "shield" in victim.used_items:
                         await self.db.consume_item(victim.user_id, "shield")
                     if outcome.used_medkit:
                         await self.db.consume_item(victim.user_id, "medkit")
@@ -964,6 +969,12 @@ class GameManager:
             coin_reward += p.kills * self.config.kill_coin_bonus
             if p.damage_blocked > 0:
                 coin_reward += self.config.hero_block_coin_bonus
+            if p.is_vip:
+                coin_reward = int(round(coin_reward * 1.5))
+            if p.has_item("double_reward"):
+                p.use_item_local("double_reward")
+                await self.db.consume_item(p.user_id, "double_reward")
+                coin_reward *= 2
 
             await self.db.record_game_result(
                 user_id=p.user_id,

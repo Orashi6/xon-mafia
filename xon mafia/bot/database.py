@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import datetime as dt
+import json
 import logging
 import ssl
 from contextlib import asynccontextmanager
@@ -95,6 +96,40 @@ class UserProfile:
     daily_streak: int
     last_daily_at: Optional[str]
     is_banned: bool = False
+    vip_until: Optional[str] = None
+
+    @property
+    def is_vip(self) -> bool:
+        if not self.vip_until:
+            return False
+        try:
+            expiry = dt.datetime.fromisoformat(self.vip_until)
+            return expiry > dt.datetime.now(dt.timezone.utc)
+        except ValueError:
+            return False
+
+
+@dataclass(frozen=True)
+class StarPackage:
+    olmos: int
+    stars: int
+
+
+@dataclass(frozen=True)
+class RequiredChannel:
+    channel_id: str
+    title: str
+    invite_url: str
+
+
+DEFAULT_STAR_PACKAGES: List[Tuple[int, int]] = [
+    (10, 15),
+    (30, 40),
+    (75, 90),
+    (200, 220),
+    (500, 500),
+]
+DEFAULT_VIP_PRICE_OLMOS = 60
 
 
 @dataclass
@@ -194,9 +229,28 @@ POSTGRES_SCHEMA_STATEMENTS = [
         value TEXT NOT NULL
     )
     """,
+    """
+    CREATE TABLE IF NOT EXISTS required_channels (
+        channel_id TEXT PRIMARY KEY,
+        title TEXT NOT NULL,
+        invite_url TEXT NOT NULL,
+        created_at TEXT NOT NULL
+    )
+    """,
+    """
+    CREATE TABLE IF NOT EXISTS star_payments (
+        id BIGSERIAL PRIMARY KEY,
+        user_id BIGINT NOT NULL REFERENCES users(user_id) ON DELETE CASCADE,
+        olmos INTEGER NOT NULL,
+        stars INTEGER NOT NULL,
+        charge_id TEXT,
+        created_at TEXT NOT NULL
+    )
+    """,
     "CREATE INDEX IF NOT EXISTS idx_users_username_lower ON users (LOWER(username))",
     "CREATE INDEX IF NOT EXISTS idx_transactions_user_id ON transactions (user_id)",
     "ALTER TABLE users ADD COLUMN IF NOT EXISTS is_banned INTEGER NOT NULL DEFAULT 0",
+    "ALTER TABLE users ADD COLUMN IF NOT EXISTS vip_until TEXT",
 ]
 
 SQLITE_SCHEMA_SCRIPT = """
@@ -249,6 +303,23 @@ CREATE TABLE IF NOT EXISTS bot_settings (
     key TEXT PRIMARY KEY,
     value TEXT NOT NULL
 );
+
+CREATE TABLE IF NOT EXISTS required_channels (
+    channel_id TEXT PRIMARY KEY,
+    title TEXT NOT NULL,
+    invite_url TEXT NOT NULL,
+    created_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS star_payments (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    user_id INTEGER NOT NULL,
+    olmos INTEGER NOT NULL,
+    stars INTEGER NOT NULL,
+    charge_id TEXT,
+    created_at TEXT NOT NULL,
+    FOREIGN KEY (user_id) REFERENCES users(user_id) ON DELETE CASCADE
+);
 """
 
 
@@ -300,6 +371,10 @@ class Database:
             if "is_banned" not in cols:
                 await self._sqlite_conn.execute(
                     "ALTER TABLE users ADD COLUMN is_banned INTEGER NOT NULL DEFAULT 0"
+                )
+            if "vip_until" not in cols:
+                await self._sqlite_conn.execute(
+                    "ALTER TABLE users ADD COLUMN vip_until TEXT"
                 )
             await self._sqlite_conn.commit()
             logger.info("Connected to local SQLite database: %s", self.target)
@@ -357,6 +432,7 @@ class Database:
             daily_streak=int(row["daily_streak"]),
             last_daily_at=row["last_daily_at"],
             is_banned=bool(row.get("is_banned", 0)),
+            vip_until=row.get("vip_until"),
         )
 
     async def _log_tx(
@@ -609,7 +685,7 @@ class Database:
         now = dt.datetime.now(dt.timezone.utc)
         async with self._session(write=True) as s:
             row = await s.fetchone(
-                "SELECT daily_streak, last_daily_at FROM users WHERE user_id = ?",
+                "SELECT daily_streak, last_daily_at, vip_until FROM users WHERE user_id = ?",
                 user_id,
             )
             if row is None:
@@ -634,6 +710,15 @@ class Database:
 
             coin_reward = self.config.daily_base_coin + (new_streak - 1) * self.config.daily_streak_step_coin
             olmos_reward = self.config.daily_7th_day_olmos if new_streak == 7 else 1
+
+            is_vip = False
+            if row["vip_until"]:
+                try:
+                    is_vip = dt.datetime.fromisoformat(row["vip_until"]) > now
+                except ValueError:
+                    is_vip = False
+            if is_vip:
+                coin_reward = int(round(coin_reward * 1.5))
 
             await s.execute(
                 """
@@ -1024,10 +1109,31 @@ class Database:
             row_h = await s.fetchone("SELECT COUNT(*) AS total_heroes FROM user_heroes")
             row_i = await s.fetchone("SELECT COALESCE(SUM(quantity), 0) AS total_items FROM user_items")
             row_t = await s.fetchone("SELECT COUNT(*) AS total_transactions FROM transactions")
-        assert row is not None and row_h is not None and row_i is not None and row_t is not None
+            row_s = await s.fetchone(
+                "SELECT COUNT(*) AS pay_cnt, COALESCE(SUM(stars), 0) AS total_stars FROM star_payments"
+            )
+            row_c = await s.fetchone("SELECT COUNT(*) AS channels_cnt FROM required_channels")
+            vip_rows = await s.fetchall("SELECT vip_until FROM users WHERE vip_until IS NOT NULL")
+        now_utc = dt.datetime.now(dt.timezone.utc)
+        vip_count = 0
+        for vr in vip_rows:
+            try:
+                if dt.datetime.fromisoformat(vr["vip_until"]) > now_utc:
+                    vip_count += 1
+            except (TypeError, ValueError):
+                pass
+        assert (
+            row is not None
+            and row_h is not None
+            and row_i is not None
+            and row_t is not None
+            and row_s is not None
+            and row_c is not None
+        )
         return {
             "total_users": int(row["total_users"]),
             "banned_users": int(row["banned_users"]),
+            "vip_users": vip_count,
             "total_coin": int(row["total_coin"]),
             "total_olmos": int(row["total_olmos"]),
             "total_player_games": int(row["total_player_games"]),
@@ -1037,6 +1143,9 @@ class Database:
             "total_heroes_owned": int(row_h["total_heroes"]),
             "total_items_owned": int(row_i["total_items"]),
             "total_transactions": int(row_t["total_transactions"]),
+            "star_payments_count": int(row_s["pay_cnt"]),
+            "total_stars_earned": int(row_s["total_stars"]),
+            "required_channels_count": int(row_c["channels_cnt"]),
         }
 
     # ---------------- ADMIN USER MANAGEMENT ----------------
@@ -1176,3 +1285,198 @@ class Database:
                 limit,
             )
         return [dict(r) for r in rows]
+
+
+    async def get_all_user_ids(self) -> List[int]:
+        async with self._session() as s:
+            rows = await s.fetchall("SELECT user_id FROM users WHERE is_banned = 0 ORDER BY user_id ASC")
+        return [int(r["user_id"]) for r in rows]
+
+    # ---------------- TELEGRAM STARS PACKAGES & PAYMENTS ----------------
+
+    async def _read_star_packages(self, s: _Session) -> List[StarPackage]:
+        row = await s.fetchone("SELECT value FROM bot_settings WHERE key = ?", "star_packages")
+        if row and row["value"]:
+            try:
+                raw = json.loads(row["value"])
+                pkgs = [
+                    StarPackage(olmos=int(item["olmos"]), stars=int(item["stars"]))
+                    for item in raw
+                    if int(item.get("olmos", 0)) > 0 and int(item.get("stars", 0)) > 0
+                ]
+                if pkgs:
+                    return sorted(pkgs, key=lambda p: p.olmos)
+            except (ValueError, TypeError, KeyError):
+                pass
+        return [StarPackage(olmos=o, stars=st) for o, st in DEFAULT_STAR_PACKAGES]
+
+    async def get_star_packages(self) -> List[StarPackage]:
+        async with self._session() as s:
+            return await self._read_star_packages(s)
+
+    async def set_star_package(self, olmos: int, stars: int) -> List[StarPackage]:
+        if olmos <= 0 or stars <= 0:
+            raise ValueError("Olmos va Stars soni 0 dan katta bo'lishi kerak.")
+        async with self._session(write=True) as s:
+            current = await self._read_star_packages(s)
+            by_olmos = {p.olmos: p.stars for p in current}
+            by_olmos[olmos] = stars
+            updated = [StarPackage(olmos=o, stars=st) for o, st in sorted(by_olmos.items())]
+            payload = json.dumps([{"olmos": p.olmos, "stars": p.stars} for p in updated])
+            await s.execute(
+                """
+                INSERT INTO bot_settings (key, value) VALUES (?, ?)
+                ON CONFLICT(key) DO UPDATE SET value = EXCLUDED.value
+                """,
+                "star_packages",
+                payload,
+            )
+            return updated
+
+    async def delete_star_package(self, olmos: int) -> List[StarPackage]:
+        async with self._session(write=True) as s:
+            current = await self._read_star_packages(s)
+            updated = [p for p in current if p.olmos != olmos]
+            if not updated:
+                return current
+            payload = json.dumps([{"olmos": p.olmos, "stars": p.stars} for p in updated])
+            await s.execute(
+                """
+                INSERT INTO bot_settings (key, value) VALUES (?, ?)
+                ON CONFLICT(key) DO UPDATE SET value = EXCLUDED.value
+                """,
+                "star_packages",
+                payload,
+            )
+            return updated
+
+    async def record_star_payment(
+        self,
+        user_id: int,
+        olmos: int,
+        stars: int,
+        charge_id: str = "",
+    ) -> Optional[UserProfile]:
+        async with self._session(write=True) as s:
+            row = await s.fetchone("SELECT user_id FROM users WHERE user_id = ?", user_id)
+            if row is None:
+                return None
+            await s.execute(
+                "UPDATE users SET olmos = olmos + ? WHERE user_id = ?",
+                olmos,
+                user_id,
+            )
+            await s.execute(
+                """
+                INSERT INTO star_payments (user_id, olmos, stars, charge_id, created_at)
+                VALUES (?, ?, ?, ?, ?)
+                """,
+                user_id,
+                olmos,
+                stars,
+                charge_id or "",
+                self._now_iso(),
+            )
+            await self._log_tx(s, user_id, "olmos", olmos, f"stars_buy:{stars}xtr")
+            fresh = await s.fetchone("SELECT * FROM users WHERE user_id = ?", user_id)
+            return self._row_to_profile(fresh) if fresh else None
+
+    # ---------------- VIP STATUS ----------------
+
+    async def get_vip_price(self) -> int:
+        async with self._session() as s:
+            row = await s.fetchone("SELECT value FROM bot_settings WHERE key = ?", "vip_price_olmos")
+        if row and str(row["value"]).isdigit():
+            return int(row["value"])
+        return DEFAULT_VIP_PRICE_OLMOS
+
+    async def set_vip_price(self, olmos: int) -> int:
+        price = max(1, olmos)
+        async with self._session(write=True) as s:
+            await s.execute(
+                """
+                INSERT INTO bot_settings (key, value) VALUES (?, ?)
+                ON CONFLICT(key) DO UPDATE SET value = EXCLUDED.value
+                """,
+                "vip_price_olmos",
+                str(price),
+            )
+        return price
+
+    async def buy_vip(self, user_id: int, days: int = 30) -> Tuple[bool, str]:
+        price = await self.get_vip_price()
+        now = dt.datetime.now(dt.timezone.utc)
+        async with self._session(write=True) as s:
+            row = await s.fetchone("SELECT olmos, vip_until FROM users WHERE user_id = ?", user_id)
+            if row is None:
+                return False, "Profil topilmadi."
+            bal = int(row["olmos"])
+            if bal < price:
+                return (
+                    False,
+                    f"Yetarli 💎 Olmos yo'q! VIP narxi: {price:,} 💎, sizda: {bal:,} 💎.\n"
+                    "⭐ Telegram Stars orqali Olmos sotib olishingiz mumkin.",
+                )
+
+            base_dt = now
+            if row["vip_until"]:
+                try:
+                    existing_dt = dt.datetime.fromisoformat(row["vip_until"])
+                    if existing_dt > now:
+                        base_dt = existing_dt
+                except ValueError:
+                    pass
+            new_until = base_dt + dt.timedelta(days=days)
+
+            await s.execute(
+                "UPDATE users SET olmos = olmos - ?, vip_until = ? WHERE user_id = ?",
+                price,
+                new_until.isoformat(),
+                user_id,
+            )
+            await self._log_tx(s, user_id, "olmos", -price, f"buy_vip:{days}d")
+            date_str = new_until.strftime("%Y-%m-%d")
+            return True, f"👑 VIP maqomi faollashtirildi! Amal qilish muddati: <b>{date_str}</b> gacha."
+
+    # ---------------- FORCE SUBSCRIBE CHANNELS ----------------
+
+    async def add_required_channel(self, channel_id: str, title: str, invite_url: str) -> None:
+        clean_id = channel_id.strip()
+        async with self._session(write=True) as s:
+            await s.execute(
+                """
+                INSERT INTO required_channels (channel_id, title, invite_url, created_at)
+                VALUES (?, ?, ?, ?)
+                ON CONFLICT(channel_id) DO UPDATE SET title = EXCLUDED.title, invite_url = EXCLUDED.invite_url
+                """,
+                clean_id,
+                title.strip()[:80] or clean_id,
+                invite_url.strip(),
+                self._now_iso(),
+            )
+
+    async def remove_required_channel(self, channel_id: str) -> bool:
+        clean_id = channel_id.strip()
+        async with self._session(write=True) as s:
+            existing = await s.fetchone(
+                "SELECT channel_id FROM required_channels WHERE channel_id = ?",
+                clean_id,
+            )
+            if existing is None:
+                return False
+            await s.execute("DELETE FROM required_channels WHERE channel_id = ?", clean_id)
+            return True
+
+    async def list_required_channels(self) -> List[RequiredChannel]:
+        async with self._session() as s:
+            rows = await s.fetchall(
+                "SELECT channel_id, title, invite_url FROM required_channels ORDER BY created_at ASC"
+            )
+        return [
+            RequiredChannel(
+                channel_id=str(r["channel_id"]),
+                title=str(r["title"]),
+                invite_url=str(r["invite_url"]),
+            )
+            for r in rows
+        ]

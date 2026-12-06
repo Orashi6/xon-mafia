@@ -76,10 +76,13 @@ async def _build_profile_text(db: Database, user_id: int) -> str:
         inv_line = "<i>Bo'sh</i>"
 
     winrate = (user.wins / user.games_played * 100) if user.games_played > 0 else 0.0
+    vip_badge = " 👑 VIP" if user.is_vip else ""
+    vip_line = f"👑 VIP: <b>Faol ({user.vip_until[:10]} gacha)</b>\n" if user.is_vip and user.vip_until else ""
 
     return (
-        f"👤 <b>PROFIL — {escape(user.full_name)}</b>\n"
-        f"🆔 ID: <code>{user.user_id}</code>\n\n"
+        f"👤 <b>PROFIL — {escape(user.full_name)}{vip_badge}</b>\n"
+        f"🆔 ID: <code>{user.user_id}</code>\n"
+        f"{vip_line}\n"
         f"💵 Xon Coin: <b>{user.xon_coin:,}</b>\n"
         f"💎 Olmos: <b>{user.olmos:,}</b>\n\n"
         f"{hero_line}\n"
@@ -562,3 +565,61 @@ async def cb_menu_top(cb: CallbackQuery, db: Database) -> None:
 async def cb_menu_rules(cb: CallbackQuery) -> None:
     await _safe_edit(cb, _rules_text(), reply_markup=back_home_kb())
     await cb.answer()
+
+
+@router.callback_query(F.data.startswith("sub:check:"))
+async def cb_check_subscription(
+    cb: CallbackQuery,
+    db: Database,
+    game_manager: GameManager,
+    config: Config,
+) -> None:
+    from bot.keyboards.builders import force_sub_kb
+    from bot.middlewares.force_sub import build_force_sub_text, get_missing_channels
+
+    if cb.bot is None:
+        await cb.answer()
+        return
+    missing = await get_missing_channels(cb.bot, db, cb.from_user.id)
+    pending = (cb.data or "sub:check:")[len("sub:check:"):]
+    if missing:
+        await cb.answer("❌ Hali barcha kanallarga obuna bo'lmadingiz!", show_alert=True)
+        await _safe_edit(
+            cb,
+            build_force_sub_text(),
+            reply_markup=force_sub_kb(missing, pending_payload=pending),
+        )
+        return
+
+    user, _, _ = await db.ensure_user_with_status(
+        cb.from_user.id,
+        cb.from_user.full_name,
+        cb.from_user.username,
+    )
+    await cb.answer("✅ Obuna tasdiqlandi!")
+
+    if pending.startswith("join_"):
+        raw_chat_id = pending[len("join_"):]
+        try:
+            target_chat_id = int(raw_chat_id)
+        except ValueError:
+            target_chat_id = None
+        if target_chat_id is not None:
+            ok, msg = await game_manager.join_lobby(
+                target_chat_id,
+                cb.from_user.id,
+                cb.from_user.full_name,
+                cb.from_user.username,
+            )
+            await _safe_edit(cb, msg)
+            if ok:
+                return
+
+    await _safe_edit(
+        cb,
+        _home_text(user.full_name, user.xon_coin, user.olmos),
+        reply_markup=main_menu_kb(
+            game_manager.bot_username,
+            is_admin=(cb.from_user.id in config.admin_ids),
+        ),
+    )

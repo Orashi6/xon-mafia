@@ -60,6 +60,22 @@ ITEMS: Dict[str, ShopItem] = {
         price_olmos=12,
         description="Keyingi o'yinda oddiy tinch aholi bo'lmasdan maxsus rol olish imkoniyati.",
     ),
+    "super_shield": ShopItem(
+        id="super_shield",
+        name="Super Himoya",
+        emoji="⚜️",
+        price_coin=0,
+        price_olmos=15,
+        description="O'yinda 2 marta o'limli zarbadan to'liq saqlab qoladi (Olmos eksluziv).",
+    ),
+    "double_reward": ShopItem(
+        id="double_reward",
+        name="2x Mukofot",
+        emoji="⚡",
+        price_coin=0,
+        price_olmos=10,
+        description="Keyingi o'yinda oladigan 💵 Xon Coin mukofotingizni 2 barobar ko'paytiradi.",
+    ),
 }
 
 
