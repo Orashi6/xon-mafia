@@ -1,0 +1,174 @@
+from __future__ import annotations
+
+import asyncio
+from dataclasses import dataclass, field
+from enum import Enum
+from typing import Dict, List, Optional, Set
+
+from bot.models.heroes import Hero
+from bot.models.roles import Faction, Role, RoleId, get_role
+
+
+class GamePhase(str, Enum):
+    LOBBY = "lobby"
+    NIGHT = "night"
+    DAY = "day"
+    VOTING = "voting"
+    LYNCH = "lynch"
+    FINISHED = "finished"
+
+
+@dataclass
+class PlayerState:
+    user_id: int
+    full_name: str
+    username: Optional[str] = None
+    role_id: RoleId = RoleId.CIVILIAN
+    hp: int = 100
+    max_hp: int = 100
+    alive: bool = True
+
+    # Equipped hero snapshot for this game
+    hero: Optional[Hero] = None
+    hero_level: int = 0
+
+    # Per-game inventory snapshot (item_id -> count)
+    items: Dict[str, int] = field(default_factory=dict)
+
+    # Role-specific & per-night state
+    ammo: int = 0
+    hero_shield_active: bool = False  # Activated by peaceful/non-damage hero owners at night
+    blocked_this_night: bool = False
+
+    # Game performance stats
+    kills: int = 0
+    damage_dealt: int = 0
+    damage_blocked: int = 0
+    used_items: List[str] = field(default_factory=list)
+
+    @property
+    def role(self) -> Role:
+        return get_role(self.role_id)
+
+    @property
+    def mention_html(self) -> str:
+        safe = (
+            self.full_name.replace("&", "&amp;")
+            .replace("<", "&lt;")
+            .replace(">", "&gt;")
+        )
+        return f'<a href="tg://user?id={self.user_id}">{safe}</a>'
+
+    @property
+    def hero_badge(self) -> str:
+        if self.hero is None:
+            return ""
+        return f" [{self.hero.emoji} Lv.{self.hero_level}]"
+
+    def has_item(self, item_id: str) -> bool:
+        return self.items.get(item_id, 0) > 0
+
+    def use_item_local(self, item_id: str) -> bool:
+        if self.items.get(item_id, 0) > 0:
+            self.items[item_id] -= 1
+            self.used_items.append(item_id)
+            return True
+        return False
+
+
+@dataclass
+class NightActions:
+    mafia_votes: Dict[int, int] = field(default_factory=dict)  # mafia_uid -> target_uid
+    maniac_target: Optional[int] = None
+    sniper_target: Optional[int] = None
+    doctor_target: Optional[int] = None
+    commissar_target: Optional[int] = None
+    lover_target: Optional[int] = None
+    lawyer_target: Optional[int] = None
+    acted_users: Set[int] = field(default_factory=set)
+
+    def clear(self) -> None:
+        self.mafia_votes.clear()
+        self.maniac_target = None
+        self.sniper_target = None
+        self.doctor_target = None
+        self.commissar_target = None
+        self.lover_target = None
+        self.lawyer_target = None
+        self.acted_users.clear()
+
+
+@dataclass
+class GameState:
+    chat_id: int
+    creator_id: int
+    phase: GamePhase = GamePhase.LOBBY
+    day_number: int = 0
+    players: Dict[int, PlayerState] = field(default_factory=dict)
+    night: NightActions = field(default_factory=NightActions)
+
+    # Day voting
+    day_votes: Dict[int, int] = field(default_factory=dict)      # voter_uid -> target_uid
+    lynch_candidate_id: Optional[int] = None
+    lynch_votes: Dict[int, bool] = field(default_factory=dict)   # voter_uid -> True(hang)/False(spare)
+
+    # Lobby & async coordination
+    lobby_message_id: Optional[int] = None
+    lobby_extra_seconds: int = 0
+    start_now_event: asyncio.Event = field(default_factory=asyncio.Event)
+    phase_done_event: asyncio.Event = field(default_factory=asyncio.Event)
+    task: Optional[asyncio.Task] = None
+
+    def alive_players(self) -> List[PlayerState]:
+        return [p for p in self.players.values() if p.alive]
+
+    def alive_by_role(self, role_id: RoleId) -> List[PlayerState]:
+        return [p for p in self.players.values() if p.alive and p.role_id == role_id]
+
+    def alive_by_faction(self, faction: Faction) -> List[PlayerState]:
+        return [p for p in self.players.values() if p.alive and p.role.faction == faction]
+
+    def expected_night_actors(self) -> Set[int]:
+        """Set of alive players who have an actionable night choice (role action or hero shield)."""
+        actors: Set[int] = set()
+        for p in self.alive_players():
+            if p.role_id in (
+                RoleId.DON,
+                RoleId.MAFIA,
+                RoleId.MANIAC,
+                RoleId.DOCTOR,
+                RoleId.COMMISSAR,
+                RoleId.LOVER,
+                RoleId.LAWYER,
+            ):
+                actors.add(p.user_id)
+            elif p.role_id == RoleId.SNIPER and p.ammo > 0:
+                actors.add(p.user_id)
+            elif not p.role.can_deal_damage and p.hero is not None:
+                # Peaceful/civilian player with Hero can activate hero shield
+                actors.add(p.user_id)
+        return actors
+
+    def check_winner(self) -> Optional[str]:
+        """Return winning side code ('peaceful', 'mafia', 'maniac', 'draw') or None."""
+        alive = self.alive_players()
+        if not alive:
+            return "draw"
+
+        mafia_alive = [p for p in alive if p.role.faction == Faction.MAFIA]
+        maniac_alive = [p for p in alive if p.role_id == RoleId.MANIAC]
+        peaceful_alive = [p for p in alive if p.role.faction == Faction.PEACEFUL]
+
+        # All threats eliminated -> Peaceful wins
+        if not mafia_alive and not maniac_alive:
+            return "peaceful"
+
+        # Maniac wins if only Maniac remains (or Maniac vs 1 non-mafia player)
+        if maniac_alive and not mafia_alive and len(peaceful_alive) <= 1:
+            return "maniac"
+
+        # Mafia wins when Mafia count >= all others and Maniac is dead
+        if mafia_alive and not maniac_alive and len(mafia_alive) >= len(peaceful_alive):
+            return "mafia"
+
+        return None

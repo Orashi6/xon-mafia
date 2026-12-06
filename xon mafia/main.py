@@ -1,0 +1,104 @@
+from __future__ import annotations
+
+import asyncio
+import logging
+import sys
+
+from aiogram import Bot, Dispatcher
+from aiogram.client.default import DefaultBotProperties
+from aiogram.enums import ParseMode
+from aiogram.types import BotCommand
+
+from bot.config import load_config
+from bot.database import Database
+from bot.game.engine import GameManager
+from bot.handlers import (
+    admin_router,
+    characters_router,
+    game_actions_router,
+    game_group_router,
+    private_router,
+    shop_router,
+)
+
+
+async def set_bot_commands(bot: Bot) -> None:
+    commands = [
+        BotCommand(command="start", description="Asosiy menyu"),
+        BotCommand(command="game", description="Guruhda Mafia o'yinini boshlash"),
+        BotCommand(command="startgame", description="O'yinni darhol boshlash"),
+        BotCommand(command="extend", description="Ro'yxat vaqtini +30s uzaytirish"),
+        BotCommand(command="players", description="Tirik o'yinchilar ro'yxati"),
+        BotCommand(command="stopgame", description="O'yinni to'xtatish"),
+        BotCommand(command="profile", description="Mening profilim va balansim"),
+        BotCommand(command="money", description="Balansni ko'rish / Xon Coin berish"),
+        BotCommand(command="give", description="Guruhda Xon Coin yoki Olmos berish"),
+        BotCommand(command="characters", description="Barcha rollar va geroylar ro'yxati"),
+        BotCommand(command="roles", description="Mafia rollari ro'yxati"),
+        BotCommand(command="shop", description="Geroylar do'koni"),
+        BotCommand(command="heroes", description="Mening geroylarim"),
+        BotCommand(command="bonus", description="Kunlik Xon Coin va Olmos bonusi"),
+        BotCommand(command="top", description="Eng kuchli o'yinchilar reytingi"),
+        BotCommand(command="rules", description="O'yin va geroy qoidalari"),
+    ]
+    await bot.set_my_commands(commands)
+
+
+async def run() -> None:
+    logging.basicConfig(
+        level=logging.INFO,
+        format="%(asctime)s | %(levelname)s | %(name)s | %(message)s",
+    )
+
+    config = load_config()
+    if not config.bot_token or "YOUR_TELEGRAM_BOT_TOKEN" in config.bot_token:
+        logging.error(
+            "BOT_TOKEN sozlanmagan! .env fayl yaratib, @BotFather dan olingan tokenni kiriting."
+        )
+        sys.exit(1)
+
+    db_target = config.database_url or config.database_path
+    if "USER:PASSWORD@HOST" in db_target:
+        logging.error(
+            "DATABASE_URL da namuna qiymat turibdi! Neon (https://console.neon.tech) "
+            "dan haqiqiy PostgreSQL connection string ni .env faylga kiriting."
+        )
+        sys.exit(1)
+
+    db = Database(db_target, config)
+    await db.init()
+    logging.info("Ma'lumotlar bazasi ulandi: %s", db.backend_label)
+
+    bot = Bot(
+        token=config.bot_token,
+        default=DefaultBotProperties(parse_mode=ParseMode.HTML),
+    )
+    game_manager = GameManager(bot=bot, db=db, config=config)
+    await game_manager.init_bot_info()
+
+    dp = Dispatcher()
+    dp["config"] = config
+    dp["db"] = db
+    dp["game_manager"] = game_manager
+
+    dp.include_router(admin_router)
+    dp.include_router(characters_router)
+    dp.include_router(private_router)
+    dp.include_router(shop_router)
+    dp.include_router(game_group_router)
+    dp.include_router(game_actions_router)
+
+    await set_bot_commands(bot)
+    logging.info("Xon Mafia bot ishga tushdi: @%s", game_manager.bot_username)
+
+    try:
+        await dp.start_polling(bot)
+    finally:
+        for chat_id in list(game_manager.games.keys()):
+            await game_manager.stop_game(chat_id)
+        await db.close()
+        await bot.session.close()
+
+
+if __name__ == "__main__":
+    asyncio.run(run())

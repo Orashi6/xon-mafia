@@ -1,0 +1,454 @@
+from __future__ import annotations
+
+from typing import Dict, List, Optional, Set
+
+from aiogram.types import InlineKeyboardButton, InlineKeyboardMarkup
+from aiogram.utils.keyboard import InlineKeyboardBuilder
+
+from bot.database import OwnedHero, UserProfile
+from bot.game.state import PlayerState
+from bot.models.heroes import Hero, get_upgrade_cost, list_heroes
+from bot.models.items import list_items
+from bot.models.roles import ROLES
+
+
+def main_menu_kb(bot_username: Optional[str] = None) -> InlineKeyboardMarkup:
+    kb = InlineKeyboardBuilder()
+    kb.row(
+        InlineKeyboardButton(text="👤 Profil", callback_data="menu:profile"),
+        InlineKeyboardButton(text="🎁 Kunlik bonus", callback_data="menu:daily"),
+    )
+    kb.row(
+        InlineKeyboardButton(text="🦸 Geroylar do'koni", callback_data="menu:hero_shop"),
+        InlineKeyboardButton(text="⚔️ Mening geroylarim", callback_data="menu:my_heroes"),
+    )
+    kb.row(
+        InlineKeyboardButton(text="🛒 Buyumlar do'koni", callback_data="menu:item_shop"),
+        InlineKeyboardButton(text="💱 Ayirboshlash", callback_data="menu:exchange"),
+    )
+    kb.row(
+        InlineKeyboardButton(text="🎭 Rollar va Geroylar", callback_data="chars:roles"),
+        InlineKeyboardButton(text="🏆 Reyting", callback_data="menu:top:wins"),
+    )
+    kb.row(
+        InlineKeyboardButton(text="📖 Qoidalar", callback_data="menu:rules"),
+    )
+    if bot_username:
+        kb.row(
+            InlineKeyboardButton(
+                text="➕ Guruhga qo'shish",
+                url=f"https://t.me/{bot_username}?startgroup=true",
+            )
+        )
+    return kb.as_markup()
+
+
+def back_home_kb() -> InlineKeyboardMarkup:
+    kb = InlineKeyboardBuilder()
+    kb.row(InlineKeyboardButton(text="⬅️ Asosiy menyu", callback_data="menu:home"))
+    return kb.as_markup()
+
+
+def hero_shop_kb(owned_ids: Set[str]) -> InlineKeyboardMarkup:
+    kb = InlineKeyboardBuilder()
+    for hero in list_heroes():
+        badge = "✅ " if hero.id in owned_ids else ""
+        price = f"{hero.price_coin:,}💵" if hero.price_coin > 0 else f"{hero.price_olmos:,}💎"
+        kb.row(
+            InlineKeyboardButton(
+                text=f"{badge}{hero.label} • {price}",
+                callback_data=f"hshop:view:{hero.id}",
+            )
+        )
+    kb.row(
+        InlineKeyboardButton(text="⚔️ Mening geroylarim", callback_data="menu:my_heroes"),
+        InlineKeyboardButton(text="⬅️ Menyu", callback_data="menu:home"),
+    )
+    return kb.as_markup()
+
+
+def hero_detail_kb(hero: Hero, is_owned: bool) -> InlineKeyboardMarkup:
+    kb = InlineKeyboardBuilder()
+    if is_owned:
+        kb.row(
+            InlineKeyboardButton(
+                text="⚙️ Geroyni boshqarish (Daraja / Tanlash)",
+                callback_data=f"myhero:view:{hero.id}",
+            )
+        )
+    else:
+        kb.row(
+            InlineKeyboardButton(
+                text=f"💳 Sotib olish ({hero.price_text})",
+                callback_data=f"hshop:buy:{hero.id}",
+            )
+        )
+    kb.row(
+        InlineKeyboardButton(text="⬅️ Do'konga qaytish", callback_data="menu:hero_shop"),
+        InlineKeyboardButton(text="🏠 Menyu", callback_data="menu:home"),
+    )
+    return kb.as_markup()
+
+
+def my_heroes_kb(owned_heroes: List[OwnedHero]) -> InlineKeyboardMarkup:
+    kb = InlineKeyboardBuilder()
+    for item in owned_heroes:
+        eq = "🟢 " if item.is_equipped else ""
+        kb.row(
+            InlineKeyboardButton(
+                text=(
+                    f"{eq}{item.hero.label} (Lv.{item.level}) "
+                    f"⚔️+{item.damage_bonus_pct}% | 🛡️{item.defense_pct(True)}%"
+                ),
+                callback_data=f"myhero:view:{item.hero.id}",
+            )
+        )
+    kb.row(
+        InlineKeyboardButton(text="🦸 Geroylar do'koni", callback_data="menu:hero_shop"),
+        InlineKeyboardButton(text="⬅️ Menyu", callback_data="menu:home"),
+    )
+    return kb.as_markup()
+
+
+def my_hero_detail_kb(owned: OwnedHero) -> InlineKeyboardMarkup:
+    kb = InlineKeyboardBuilder()
+    if owned.is_equipped:
+        kb.row(
+            InlineKeyboardButton(
+                text="🔴 Faol geroydan yechish",
+                callback_data="myhero:unequip",
+            )
+        )
+    else:
+        kb.row(
+            InlineKeyboardButton(
+                text="🟢 Faol geroy qilib tanlash",
+                callback_data=f"myhero:equip:{owned.hero.id}",
+            )
+        )
+
+    upgrade = get_upgrade_cost(owned.hero, owned.level)
+    if upgrade is not None:
+        c_cost, o_cost = upgrade
+        cost_parts = [f"{c_cost:,}💵"]
+        if o_cost > 0:
+            cost_parts.append(f"{o_cost:,}💎")
+        kb.row(
+            InlineKeyboardButton(
+                text=f"⬆️ Daraja oshirish -> Lv.{owned.level + 1} ({' + '.join(cost_parts)})",
+                callback_data=f"myhero:upgrade:{owned.hero.id}",
+            )
+        )
+
+    kb.row(
+        InlineKeyboardButton(text="⬅️ Mening geroylarim", callback_data="menu:my_heroes"),
+        InlineKeyboardButton(text="🏠 Menyu", callback_data="menu:home"),
+    )
+    return kb.as_markup()
+
+
+def item_shop_kb(user_items: Dict[str, int]) -> InlineKeyboardMarkup:
+    kb = InlineKeyboardBuilder()
+    for item in list_items():
+        qty = user_items.get(item.id, 0)
+        price = f"{item.price_coin:,}💵" if item.price_coin > 0 else f"{item.price_olmos:,}💎"
+        kb.row(
+            InlineKeyboardButton(
+                text=f"{item.label} (bor: {qty}) • {price}",
+                callback_data=f"ishop:buy:{item.id}",
+            )
+        )
+    kb.row(InlineKeyboardButton(text="⬅️ Asosiy menyu", callback_data="menu:home"))
+    return kb.as_markup()
+
+
+def exchange_kb(buy_price: int, sell_price: int) -> InlineKeyboardMarkup:
+    kb = InlineKeyboardBuilder()
+    kb.row(
+        InlineKeyboardButton(text=f"💵 {buy_price:,} -> 1 💎", callback_data="ex:c2o:1"),
+        InlineKeyboardButton(text=f"💵 {buy_price * 5:,} -> 5 💎", callback_data="ex:c2o:5"),
+    )
+    kb.row(
+        InlineKeyboardButton(text=f"💵 {buy_price * 10:,} -> 10 💎", callback_data="ex:c2o:10"),
+        InlineKeyboardButton(text=f"💵 {buy_price * 25:,} -> 25 💎", callback_data="ex:c2o:25"),
+    )
+    kb.row(
+        InlineKeyboardButton(text=f"1 💎 -> 💵 {sell_price:,}", callback_data="ex:o2c:1"),
+        InlineKeyboardButton(text=f"5 💎 -> 💵 {sell_price * 5:,}", callback_data="ex:o2c:5"),
+    )
+    kb.row(
+        InlineKeyboardButton(text=f"10 💎 -> 💵 {sell_price * 10:,}", callback_data="ex:o2c:10"),
+        InlineKeyboardButton(text=f"25 💎 -> 💵 {sell_price * 25:,}", callback_data="ex:o2c:25"),
+    )
+    kb.row(InlineKeyboardButton(text="⬅️ Asosiy menyu", callback_data="menu:home"))
+    return kb.as_markup()
+
+
+def leaderboard_kb(active_metric: str) -> InlineKeyboardMarkup:
+    kb = InlineKeyboardBuilder()
+    tabs = [
+        ("🏆 G'alabalar", "wins"),
+        ("💵 Xon Coin", "xon_coin"),
+        ("💎 Olmos", "olmos"),
+        ("⚔️ Damage", "damage"),
+    ]
+    buttons = [
+        InlineKeyboardButton(
+            text=(f"• {label} •" if key == active_metric else label),
+            callback_data=f"menu:top:{key}",
+        )
+        for label, key in tabs
+    ]
+    kb.row(buttons[0], buttons[1])
+    kb.row(buttons[2], buttons[3])
+    kb.row(InlineKeyboardButton(text="⬅️ Asosiy menyu", callback_data="menu:home"))
+    return kb.as_markup()
+
+
+# ---------------- GAME KEYBOARDS ----------------
+
+def lobby_kb(chat_id: int, bot_username: Optional[str] = None) -> InlineKeyboardMarkup:
+    kb = InlineKeyboardBuilder()
+    if bot_username:
+        kb.row(
+            InlineKeyboardButton(
+                text="🎮 O'yinga qo'shilish",
+                url=f"https://t.me/{bot_username}?start=join_{chat_id}",
+            )
+        )
+    else:
+        kb.row(
+            InlineKeyboardButton(
+                text="🎮 O'yinga qo'shilish",
+                callback_data=f"game:join:{chat_id}",
+            )
+        )
+    kb.row(
+        InlineKeyboardButton(text="🚪 Chiqish", callback_data=f"game:leave:{chat_id}"),
+        InlineKeyboardButton(text="▶️ Boshlash", callback_data=f"game:start:{chat_id}"),
+    )
+    return kb.as_markup()
+
+
+def night_targets_kb(
+    chat_id: int,
+    action: str,
+    targets: List[PlayerState],
+    *,
+    allow_skip: bool = False,
+    show_hero_shield: bool = False,
+    hero_shield_pct: int = 0,
+    hero_shield_active: bool = False,
+) -> InlineKeyboardMarkup:
+    kb = InlineKeyboardBuilder()
+    for p in targets:
+        kb.row(
+            InlineKeyboardButton(
+                text=f"{p.full_name} ({p.hp} HP){p.hero_badge}",
+                callback_data=f"night:{action}:{chat_id}:{p.user_id}",
+            )
+        )
+    if show_hero_shield:
+        shield_label = (
+            f"✅ Geroy himoyasi YOQILDI ({hero_shield_pct}%)"
+            if hero_shield_active
+            else f"🛡️ Geroy himoyasini yoqish ({hero_shield_pct}%)"
+        )
+        kb.row(
+            InlineKeyboardButton(
+                text=shield_label,
+                callback_data=f"night:shield:{chat_id}:0",
+            )
+        )
+    if allow_skip:
+        kb.row(
+            InlineKeyboardButton(
+                text="⏭️ O'tkazib yuborish",
+                callback_data=f"night:skip:{chat_id}:0",
+            )
+        )
+    return kb.as_markup()
+
+
+def night_shield_only_kb(chat_id: int, defense_pct: int) -> InlineKeyboardMarkup:
+    kb = InlineKeyboardBuilder()
+    kb.row(
+        InlineKeyboardButton(
+            text=f"🛡️ Geroy himoyasini yoqish ({defense_pct}%)",
+            callback_data=f"night:shield:{chat_id}:0",
+        )
+    )
+    kb.row(
+        InlineKeyboardButton(
+            text="⏭️ Himoyasiz dam olish",
+            callback_data=f"night:skip:{chat_id}:0",
+        )
+    )
+    return kb.as_markup()
+
+
+def vote_targets_kb(chat_id: int, targets: List[PlayerState]) -> InlineKeyboardMarkup:
+    kb = InlineKeyboardBuilder()
+    for p in targets:
+        kb.row(
+            InlineKeyboardButton(
+                text=f"🗳️ {p.full_name} ({p.hp} HP)",
+                callback_data=f"vote:{chat_id}:{p.user_id}",
+            )
+        )
+    kb.row(
+        InlineKeyboardButton(
+            text="⏭️ Ovoz bermaslik",
+            callback_data=f"vote:{chat_id}:0",
+        )
+    )
+    return kb.as_markup()
+
+
+def lynch_kb(chat_id: int, yes_count: int = 0, no_count: int = 0) -> InlineKeyboardMarkup:
+    kb = InlineKeyboardBuilder()
+    kb.row(
+        InlineKeyboardButton(
+            text=f"👍 Osilsin ({yes_count})",
+            callback_data=f"lynch:{chat_id}:yes",
+        ),
+        InlineKeyboardButton(
+            text=f"👎 Qolsin ({no_count})",
+            callback_data=f"lynch:{chat_id}:no",
+        ),
+    )
+    return kb.as_markup()
+
+
+# ---------------- ADMIN PANEL KEYBOARDS ----------------
+
+def admin_home_kb() -> InlineKeyboardMarkup:
+    kb = InlineKeyboardBuilder()
+    kb.row(
+        InlineKeyboardButton(text="📊 Batafsil statistika", callback_data="adm:stats"),
+        InlineKeyboardButton(text="👥 Foydalanuvchilar", callback_data="adm:users:0"),
+    )
+    kb.row(
+        InlineKeyboardButton(text="🎮 Faol o'yinlar", callback_data="adm:games"),
+        InlineKeyboardButton(text="🔄 Yangilash", callback_data="adm:home"),
+    )
+    return kb.as_markup()
+
+
+def admin_users_kb(
+    users: List[UserProfile],
+    page: int,
+    total: int,
+    per_page: int = 8,
+) -> InlineKeyboardMarkup:
+    kb = InlineKeyboardBuilder()
+    for u in users:
+        icon = "🚫" if u.is_banned else "👤"
+        kb.row(
+            InlineKeyboardButton(
+                text=f"{icon} {u.full_name} • {u.xon_coin:,}💵 {u.olmos:,}💎",
+                callback_data=f"adm:user:{u.user_id}",
+            )
+        )
+    nav_buttons: List[InlineKeyboardButton] = []
+    if page > 0:
+        nav_buttons.append(
+            InlineKeyboardButton(text="⬅️ Oldingi", callback_data=f"adm:users:{page - 1}")
+        )
+    if (page + 1) * per_page < total:
+        nav_buttons.append(
+            InlineKeyboardButton(text="Keyingi ➡️", callback_data=f"adm:users:{page + 1}")
+        )
+    if nav_buttons:
+        kb.row(*nav_buttons)
+    kb.row(InlineKeyboardButton(text="⬅️ Admin panel", callback_data="adm:home"))
+    return kb.as_markup()
+
+
+def admin_user_manage_kb(user: UserProfile, has_active_hero: bool) -> InlineKeyboardMarkup:
+    uid = user.user_id
+    kb = InlineKeyboardBuilder()
+    kb.row(
+        InlineKeyboardButton(text="➕ +500 💵", callback_data=f"adm:coin:{uid}:500"),
+        InlineKeyboardButton(text="➕ +5,000 💵", callback_data=f"adm:coin:{uid}:5000"),
+        InlineKeyboardButton(text="➖ -500 💵", callback_data=f"adm:coin:{uid}:-500"),
+    )
+    kb.row(
+        InlineKeyboardButton(text="➕ +10 💎", callback_data=f"adm:olmos:{uid}:10"),
+        InlineKeyboardButton(text="➕ +50 💎", callback_data=f"adm:olmos:{uid}:50"),
+        InlineKeyboardButton(text="➖ -10 💎", callback_data=f"adm:olmos:{uid}:-10"),
+    )
+    hero_row = [InlineKeyboardButton(text="🦸 Geroy berish", callback_data=f"adm:ghero:{uid}")]
+    if has_active_hero:
+        hero_row.append(
+            InlineKeyboardButton(text="⬆️ Faol geroy +1 Lv", callback_data=f"adm:boost:{uid}")
+        )
+    kb.row(*hero_row)
+
+    ban_text = "✅ Blokdan chiqarish" if user.is_banned else "🚫 Bloklash"
+    kb.row(
+        InlineKeyboardButton(text="🔄 Statni tozalash", callback_data=f"adm:reset:{uid}"),
+        InlineKeyboardButton(text=ban_text, callback_data=f"adm:ban:{uid}"),
+    )
+    kb.row(
+        InlineKeyboardButton(text="⬅️ Foydalanuvchilar", callback_data="adm:users:0"),
+        InlineKeyboardButton(text="🏠 Admin", callback_data="adm:home"),
+    )
+    return kb.as_markup()
+
+
+def admin_grant_hero_kb(user_id: int) -> InlineKeyboardMarkup:
+    kb = InlineKeyboardBuilder()
+    for hero in list_heroes():
+        kb.row(
+            InlineKeyboardButton(
+                text=f"{hero.label} ({hero.rarity.label})",
+                callback_data=f"adm:set_hero:{user_id}:{hero.id}",
+            )
+        )
+    kb.row(InlineKeyboardButton(text="⬅️ Profilga qaytish", callback_data=f"adm:user:{user_id}"))
+    return kb.as_markup()
+
+
+# ---------------- CHARACTERS & ROLES ENCYCLOPEDIA ----------------
+
+def characters_tabs_kb(active_tab: str = "roles", show_home: bool = False) -> InlineKeyboardMarkup:
+    kb = InlineKeyboardBuilder()
+    tabs = [
+        ("🎭 Rollar", "roles"),
+        ("🦸 Geroylar", "heroes"),
+        ("📋 Taqsimot", "dist"),
+    ]
+    kb.row(
+        *[
+            InlineKeyboardButton(
+                text=(f"• {label} •" if key == active_tab else label),
+                callback_data=f"chars:{key}",
+            )
+            for label, key in tabs
+        ]
+    )
+    if active_tab == "roles":
+        role_buttons = [
+            InlineKeyboardButton(
+                text=role.label,
+                callback_data=f"chars:role:{role.id.value}",
+            )
+            for role in ROLES.values()
+        ]
+        for idx in range(0, len(role_buttons), 2):
+            kb.row(*role_buttons[idx:idx + 2])
+    if show_home:
+        kb.row(InlineKeyboardButton(text="⬅️ Asosiy menyu", callback_data="menu:home"))
+    return kb.as_markup()
+
+
+def role_detail_kb(show_home: bool = False) -> InlineKeyboardMarkup:
+    kb = InlineKeyboardBuilder()
+    kb.row(
+        InlineKeyboardButton(text="⬅️ Barcha rollar", callback_data="chars:roles"),
+        InlineKeyboardButton(text="🦸 Geroylar", callback_data="chars:heroes"),
+    )
+    if show_home:
+        kb.row(InlineKeyboardButton(text="🏠 Asosiy menyu", callback_data="menu:home"))
+    return kb.as_markup()
