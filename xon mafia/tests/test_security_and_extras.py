@@ -195,7 +195,13 @@ def test_new_roles_bodyguard_wizard_suicide_mafia_chat_and_single_game_per_playe
 
 
 def test_chat_keeper_mute_duration_and_dot_commands():
-    from bot.handlers.chat_keeper import DOT_CMD_RE, parse_mute_args, parse_mute_duration
+    from bot.handlers.chat_keeper import (
+        DOT_CMD_RE,
+        _cancel_action_kb,
+        _reason_line,
+        parse_mute_args,
+        parse_mute_duration,
+    )
 
     assert parse_mute_duration("10m") == (600, "10 daqiqa")
     assert parse_mute_duration("2soat") == (7200, "2 soat")
@@ -206,10 +212,21 @@ def test_chat_keeper_mute_duration_and_dot_commands():
     assert parse_mute_duration("spam") is None
 
     assert parse_mute_args("30m reklama tashladi") == (1800, "30 daqiqa", "reklama tashladi")
-    assert parse_mute_args("2h") == (7200, "2 soat", "Ko'rsatilmagan")
+    assert parse_mute_args("2h") == (7200, "2 soat", "")
     assert parse_mute_args("haqorat qildi") == (3600, "1 soat", "haqorat qildi")
-    assert parse_mute_args("") == (3600, "1 soat", "Ko'rsatilmagan")
+    assert parse_mute_args("") == (3600, "1 soat", "")
     assert parse_mute_args("abadiy qoidabuzar") == (None, "Abadiy", "qoidabuzar")
+
+    # Reason line omitted when empty, rendered when present
+    assert _reason_line("") == ""
+    assert _reason_line("   ") == ""
+    assert "Sabab:" in _reason_line("reklama")
+
+    # Cancel inline buttons for mute & warn
+    kb_mute = _cancel_action_kb("unmute", -1001, 42)
+    assert kb_mute.inline_keyboard[0][0].callback_data == "ck:unmute:-1001:42"
+    kb_warn = _cancel_action_kb("unwarn", -1001, 42)
+    assert kb_warn.inline_keyboard[0][0].callback_data == "ck:unwarn:-1001:42"
 
     assert DOT_CMD_RE.match(".mute 10m spam") is not None
     assert DOT_CMD_RE.match(".ban qoidabuzar") is not None
@@ -434,6 +451,47 @@ def test_drop_last_will_45s_and_lock_unlock(tmp_path: Path):
             handled3, reply3 = await gm.submit_last_will(4, "Kech qoldim")
             assert handled3 is True and "tugagan" in reply3
             assert len(group_msgs) == before_cnt
+        finally:
+            await db.close()
+
+    _run(scenario())
+
+
+def test_group_moderators_permissions_and_db(tmp_path: Path):
+    from bot.handlers.chat_keeper import DOT_CMD_RE, MODER_ALLOWED_CMDS
+
+    assert DOT_CMD_RE.match(".moder") is not None
+    assert DOT_CMD_RE.match(".unmoder") is not None
+    assert DOT_CMD_RE.match(".unmoder 12345") is not None
+    assert DOT_CMD_RE.match(".moders") is not None
+
+    # Moderators can use up to mute (del, warn, unwarn, mute, unmute) — NO ban/unban/lock/unlock/moder
+    assert {"del", "warn", "unwarn", "mute", "unmute"} == set(MODER_ALLOWED_CMDS)
+    assert "ban" not in MODER_ALLOWED_CMDS
+    assert "unban" not in MODER_ALLOWED_CMDS
+    assert "lock" not in MODER_ALLOWED_CMDS
+    assert "moder" not in MODER_ALLOWED_CMDS
+
+    async def scenario():
+        cfg = Config(bot_token="test", database_path=str(tmp_path / "moders.db"))
+        db = Database(cfg.database_path, cfg)
+        await db.init()
+        try:
+            assert await db.is_group_moder(-10077, 50) is False
+            await db.add_group_moder(-10077, 50, "Aziz", added_by=1)
+            assert await db.is_group_moder(-10077, 50) is True
+            assert await db.is_group_moder(-10088, 50) is False  # isolated per group
+
+            moders = await db.list_group_moders(-10077)
+            assert moders == [(50, "Aziz")]
+
+            # Cache reload from DB
+            db._cache_group_moders.clear()
+            assert await db.is_group_moder(-10077, 50) is True
+
+            assert await db.remove_group_moder(-10077, 50) is True
+            assert await db.remove_group_moder(-10077, 50) is False
+            assert await db.is_group_moder(-10077, 50) is False
         finally:
             await db.close()
 

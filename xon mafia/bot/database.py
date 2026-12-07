@@ -356,6 +356,16 @@ POSTGRES_SCHEMA_STATEMENTS = [
         PRIMARY KEY (chat_id, user_id)
     )
     """,
+    """
+    CREATE TABLE IF NOT EXISTS group_moderators (
+        chat_id BIGINT NOT NULL,
+        user_id BIGINT NOT NULL,
+        full_name TEXT NOT NULL,
+        added_by BIGINT NOT NULL DEFAULT 0,
+        created_at TEXT NOT NULL,
+        PRIMARY KEY (chat_id, user_id)
+    )
+    """,
     "CREATE INDEX IF NOT EXISTS idx_group_members_chat_seen ON group_members (chat_id, last_seen_at DESC)",
     "CREATE INDEX IF NOT EXISTS idx_group_stats_rank ON group_stats (chat_id, wins DESC, games_played DESC)",
     "CREATE INDEX IF NOT EXISTS idx_users_username_lower ON users (LOWER(username))",
@@ -500,6 +510,15 @@ CREATE TABLE IF NOT EXISTS group_stats (
     PRIMARY KEY (chat_id, user_id)
 );
 
+CREATE TABLE IF NOT EXISTS group_moderators (
+    chat_id INTEGER NOT NULL,
+    user_id INTEGER NOT NULL,
+    full_name TEXT NOT NULL,
+    added_by INTEGER NOT NULL DEFAULT 0,
+    created_at TEXT NOT NULL,
+    PRIMARY KEY (chat_id, user_id)
+);
+
 CREATE INDEX IF NOT EXISTS idx_group_members_chat_seen ON group_members (chat_id, last_seen_at DESC);
 CREATE INDEX IF NOT EXISTS idx_group_stats_rank ON group_stats (chat_id, wins DESC, games_played DESC);
 
@@ -529,6 +548,7 @@ class Database:
         self._cache_vip_price: Optional[int] = None
         self._cache_exchange_rates: Optional[Tuple[int, int]] = None
         self._cache_group_settings: Dict[int, GroupSettings] = {}
+        self._cache_group_moders: Dict[int, set[int]] = {}
         self._seen_group_members: set[tuple[int, int]] = set()
 
     @property
@@ -2508,3 +2528,82 @@ class Database:
             }
             for r in rows
         ]
+
+    # ---------------- GROUP MODERATORS (.moder / .unmoder / .moders) ----------------
+
+    async def add_group_moder(
+        self,
+        chat_id: int,
+        user_id: int,
+        full_name: str,
+        added_by: int = 0,
+    ) -> None:
+        clean_name = (full_name or f"User {user_id}").strip()[:64]
+        async with self._session(write=True) as s:
+            await s.execute(
+                """
+                INSERT INTO group_moderators (chat_id, user_id, full_name, added_by, created_at)
+                VALUES (?, ?, ?, ?, ?)
+                ON CONFLICT(chat_id, user_id) DO UPDATE SET
+                    full_name = EXCLUDED.full_name,
+                    added_by = EXCLUDED.added_by
+                """,
+                chat_id,
+                user_id,
+                clean_name,
+                added_by,
+                self._now_iso(),
+            )
+        cached = self._cache_group_moders.get(chat_id)
+        if cached is not None:
+            cached.add(user_id)
+
+    async def remove_group_moder(self, chat_id: int, user_id: int) -> bool:
+        async with self._session(write=True) as s:
+            existing = await s.fetchone(
+                "SELECT user_id FROM group_moderators WHERE chat_id = ? AND user_id = ?",
+                chat_id,
+                user_id,
+            )
+            if existing is None:
+                return False
+            await s.execute(
+                "DELETE FROM group_moderators WHERE chat_id = ? AND user_id = ?",
+                chat_id,
+                user_id,
+            )
+        cached = self._cache_group_moders.get(chat_id)
+        if cached is not None:
+            cached.discard(user_id)
+        return True
+
+    async def get_group_moder_ids(self, chat_id: int) -> set[int]:
+        cached = self._cache_group_moders.get(chat_id)
+        if cached is not None:
+            return set(cached)
+        async with self._session() as s:
+            rows = await s.fetchall(
+                "SELECT user_id FROM group_moderators WHERE chat_id = ?",
+                chat_id,
+            )
+        ids = {int(r["user_id"]) for r in rows}
+        if len(self._cache_group_moders) > 500:
+            self._cache_group_moders.clear()
+        self._cache_group_moders[chat_id] = ids
+        return set(ids)
+
+    async def is_group_moder(self, chat_id: int, user_id: int) -> bool:
+        return user_id in await self.get_group_moder_ids(chat_id)
+
+    async def list_group_moders(self, chat_id: int) -> List[Tuple[int, str]]:
+        async with self._session() as s:
+            rows = await s.fetchall(
+                """
+                SELECT user_id, full_name
+                FROM group_moderators
+                WHERE chat_id = ?
+                ORDER BY created_at ASC
+                """,
+                chat_id,
+            )
+        return [(int(r["user_id"]), str(r["full_name"])) for r in rows]

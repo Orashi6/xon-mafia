@@ -8,7 +8,13 @@ from typing import Dict, Optional, Set, Tuple
 
 from aiogram import F, Router
 from aiogram.exceptions import TelegramAPIError
-from aiogram.types import ChatPermissions, Message
+from aiogram.types import (
+    CallbackQuery,
+    ChatPermissions,
+    InlineKeyboardButton,
+    InlineKeyboardMarkup,
+    Message,
+)
 
 from bot.config import Config
 from bot.database import Database
@@ -16,8 +22,9 @@ from bot.database import Database
 router = Router(name="chat_keeper")
 
 MAX_WARNS = 3
+MODER_ALLOWED_CMDS = frozenset({"del", "warn", "unwarn", "mute", "unmute"})
 DOT_CMD_RE = re.compile(
-    r"^\.(mute|unmute|ban|unban|del|warn|unwarn|warns|lock|unlock)(?:\s+(.*))?$",
+    r"^\.(mute|unmute|ban|unban|del|warn|unwarn|warns|lock|unlock|moder|unmoder|moders)(?:\s+(.*))?$",
     re.IGNORECASE | re.DOTALL,
 )
 DURATION_RE = re.compile(
@@ -54,6 +61,25 @@ UNMUTED_PERMISSIONS = ChatPermissions(
 
 def _profile_link(user_id: int, full_name: str) -> str:
     return f'<a href="tg://user?id={user_id}">{escape(full_name)}</a>'
+
+
+def _reason_line(reason: str) -> str:
+    clean = (reason or "").strip()
+    return f"\n📝 Sabab: <i>{escape(clean)}</i>" if clean else ""
+
+
+def _cancel_action_kb(action: str, chat_id: int, target_id: int) -> InlineKeyboardMarkup:
+    label = "🔊 Bekor qilish" if action == "unmute" else "↩️ Bekor qilish"
+    return InlineKeyboardMarkup(
+        inline_keyboard=[
+            [
+                InlineKeyboardButton(
+                    text=label,
+                    callback_data=f"ck:{action}:{chat_id}:{target_id}",
+                )
+            ]
+        ]
+    )
 
 
 def parse_mute_duration(token: str) -> Optional[Tuple[Optional[int], str]]:
@@ -100,17 +126,17 @@ def parse_mute_args(args_str: str) -> Tuple[Optional[int], str, str]:
     """Parse '.mute [vaqt] [sabab]' arguments.
 
     Returns (duration_seconds_or_None_for_forever, duration_label, reason).
-    Defaults to 1 hour if no duration token is given.
+    Defaults to 1 hour if no duration token is given; reason is '' when omitted.
     """
     text = (args_str or "").strip()
     if not text:
-        return 3600, "1 soat", "Ko'rsatilmagan"
+        return 3600, "1 soat", ""
 
     parts = text.split(maxsplit=1)
     parsed = parse_mute_duration(parts[0])
     if parsed is not None:
         seconds, label = parsed
-        reason = parts[1].strip() if len(parts) > 1 and parts[1].strip() else "Ko'rsatilmagan"
+        reason = parts[1].strip() if len(parts) > 1 and parts[1].strip() else ""
         return seconds, label, reason
 
     # First word wasn't a duration -> entire args is the reason, default 1 hour mute
@@ -122,22 +148,26 @@ _ADMIN_CACHE_TTL = 60.0
 _cached_bot_id: Optional[int] = None
 
 
-async def _get_group_admin_ids(message: Message) -> Set[int]:
-    if message.bot is None:
+async def _get_chat_admin_ids(bot, chat_id: int) -> Set[int]:
+    if bot is None:
         return set()
     now = time.monotonic()
-    cached = _group_admins_cache.get(message.chat.id)
+    cached = _group_admins_cache.get(chat_id)
     if cached is not None and cached[1] > now:
         return cached[0]
     try:
-        admins = await message.bot.get_chat_administrators(message.chat.id)
+        admins = await bot.get_chat_administrators(chat_id)
         admin_ids = {m.user.id for m in admins}
         if len(_group_admins_cache) > 500:
             _group_admins_cache.clear()
-        _group_admins_cache[message.chat.id] = (admin_ids, now + _ADMIN_CACHE_TTL)
+        _group_admins_cache[chat_id] = (admin_ids, now + _ADMIN_CACHE_TTL)
         return admin_ids
     except TelegramAPIError:
         return set()
+
+
+async def _get_group_admin_ids(message: Message) -> Set[int]:
+    return await _get_chat_admin_ids(message.bot, message.chat.id)
 
 
 async def _is_group_admin(message: Message, user_id: int, config: Config) -> bool:
@@ -193,8 +223,73 @@ async def on_chat_keeper_command(message: Message, config: Config, db: Database)
         )
         return
 
-    # Only group admins / creators / bot admins can use Chat Keeper moderation commands
-    if not await _is_group_admin(message, message.from_user.id, config):
+    # -------- .moders (available to any group member) --------
+    if cmd == "moders":
+        moders = await db.list_group_moders(message.chat.id)
+        if not moders:
+            await message.answer("🛡️ Bu guruhda hali moderatorlar tayinlanmagan.")
+            return
+        lines = ["🛡️ <b>GURUH MODERATORLARI</b>\n"]
+        for idx, (uid, uname) in enumerate(moders, start=1):
+            lines.append(f"{idx}. {_profile_link(uid, uname)}")
+        lines.append("\n<i>Huquqlar: .mute, .unmute, .warn, .unwarn, .del</i>")
+        await message.answer("\n".join(lines), parse_mode="HTML")
+        return
+
+    is_admin = await _is_group_admin(message, message.from_user.id, config)
+    is_moder = False if is_admin else await db.is_group_moder(message.chat.id, message.from_user.id)
+
+    if not is_admin and not is_moder:
+        return
+
+    if not is_admin and cmd not in MODER_ALLOWED_CMDS:
+        await message.answer(
+            "❌ Bu buyruq faqat <b>guruh adminlari</b> uchun.\n"
+            "<i>Moderator faqat .mute, .unmute, .warn, .unwarn, .del ishlata oladi.</i>",
+            parse_mode="HTML",
+        )
+        return
+
+    actor_role_label = "👮 Admin" if is_admin else "🛡️ Moder"
+
+    # -------- .moder (admin only, reply) --------
+    if cmd == "moder":
+        if message.reply_to_message is None or message.reply_to_message.from_user is None:
+            await message.answer("ℹ️ Moderator tayinlash uchun foydalanuvchi xabariga reply qilib <code>.moder</code> yozing.", parse_mode="HTML")
+            return
+        tu = message.reply_to_message.from_user
+        if tu.is_bot:
+            await message.answer("❌ Botni moderator qilib bo'lmaydi.")
+            return
+        await db.add_group_moder(message.chat.id, tu.id, tu.full_name, added_by=message.from_user.id)
+        await message.answer(
+            f"🛡️ {_profile_link(tu.id, tu.full_name)} <b>moderator</b> etib tayinlandi!\n\n"
+            "<i>Huquqlari: .mute, .unmute, .warn, .unwarn, .del (ban yo'q)</i>",
+            parse_mode="HTML",
+        )
+        return
+
+    # -------- .unmoder (admin only, reply or user_id) --------
+    if cmd == "unmoder":
+        target_id_m: Optional[int] = None
+        target_name_m = ""
+        if message.reply_to_message and message.reply_to_message.from_user:
+            tu = message.reply_to_message.from_user
+            target_id_m, target_name_m = tu.id, tu.full_name
+        elif args.isdigit():
+            target_id_m, target_name_m = int(args), args
+
+        if target_id_m is None:
+            await message.answer("ℹ️ Reply qilib <code>.unmoder</code> yoki <code>.unmoder &lt;user_id&gt;</code> yozing.", parse_mode="HTML")
+            return
+        removed = await db.remove_group_moder(message.chat.id, target_id_m)
+        if removed:
+            await message.answer(
+                f"✅ {_profile_link(target_id_m, target_name_m)} moderatorlikdan olindi.",
+                parse_mode="HTML",
+            )
+        else:
+            await message.answer("ℹ️ Bu foydalanuvchi moderator emas.")
         return
 
     # -------- .lock [sabab] --------
@@ -323,14 +418,17 @@ async def on_chat_keeper_command(message: Message, config: Config, db: Database)
         )
         return
 
-    # Prevent muting/banning/warning admins or the bot itself
+    # Prevent muting/banning/warning admins or the bot itself (and moders cannot punish other moders)
     if await _is_target_protected(message, target.id):
         await message.answer("❌ Guruh admini yoki botni cheklab bo'lmaydi.")
+        return
+    if not is_admin and await db.is_group_moder(message.chat.id, target.id):
+        await message.answer("❌ Moderator boshqa moderatorni cheklay olmaydi.")
         return
 
     # -------- .warn [sabab] --------
     if cmd == "warn":
-        reason = args if args else "Ko'rsatilmagan"
+        reason = args
         count = await db.add_warn(message.chat.id, target.id, reason)
         if count >= MAX_WARNS:
             await db.reset_warns(message.chat.id, target.id)
@@ -353,19 +451,21 @@ async def on_chat_keeper_command(message: Message, config: Config, db: Database)
             await message.answer(
                 f"⚠️ <b>{MAX_WARNS}/{MAX_WARNS} OGOHLANTIRISH — AUTO MUTE</b>\n\n"
                 f"👤 Foydalanuvchi: {target_link}\n"
-                f"⏱️ Muddat: <b>24 soat</b>\n"
-                f"📝 Sabab: <i>{escape(reason)}</i>\n"
-                f"👮 Admin: {admin_link}",
+                f"⏱️ Muddat: <b>24 soat</b>"
+                f"{_reason_line(reason)}\n"
+                f"{actor_role_label}: {admin_link}",
                 parse_mode="HTML",
+                reply_markup=_cancel_action_kb("unmute", message.chat.id, target.id),
             )
             return
 
         await message.answer(
             f"⚠️ <b>OGOHLANTIRISH ({count}/{MAX_WARNS})</b>\n\n"
-            f"👤 Foydalanuvchi: {target_link}\n"
-            f"📝 Sabab: <i>{escape(reason)}</i>\n"
-            f"👮 Admin: {admin_link}",
+            f"👤 Foydalanuvchi: {target_link}"
+            f"{_reason_line(reason)}\n"
+            f"{actor_role_label}: {admin_link}",
             parse_mode="HTML",
+            reply_markup=_cancel_action_kb("unwarn", message.chat.id, target.id),
         )
         return
 
@@ -391,16 +491,17 @@ async def on_chat_keeper_command(message: Message, config: Config, db: Database)
         await message.answer(
             "🔇 <b>MUTE</b>\n\n"
             f"👤 Foydalanuvchi: {target_link}\n"
-            f"⏱️ Muddat: <b>{duration_label}</b>\n"
-            f"📝 Sabab: <i>{escape(reason)}</i>\n"
-            f"👮 Admin: {admin_link}",
+            f"⏱️ Muddat: <b>{duration_label}</b>"
+            f"{_reason_line(reason)}\n"
+            f"{actor_role_label}: {admin_link}",
             parse_mode="HTML",
+            reply_markup=_cancel_action_kb("unmute", message.chat.id, target.id),
         )
         return
 
     # -------- .ban [sabab] --------
     if cmd == "ban":
-        reason = args if args else "Ko'rsatilmagan"
+        reason = args
         try:
             await message.bot.ban_chat_member(
                 chat_id=message.chat.id,
@@ -412,8 +513,76 @@ async def on_chat_keeper_command(message: Message, config: Config, db: Database)
 
         await message.answer(
             "🚫 <b>BAN</b>\n\n"
-            f"👤 Foydalanuvchi: {target_link}\n"
-            f"📝 Sabab: <i>{escape(reason)}</i>\n"
+            f"👤 Foydalanuvchi: {target_link}"
+            f"{_reason_line(reason)}\n"
             f"👮 Admin: {admin_link}",
             parse_mode="HTML",
         )
+
+
+@router.callback_query(F.data.startswith("ck:"))
+async def cb_chat_keeper_undo(cb: CallbackQuery, config: Config, db: Database) -> None:
+    parts = (cb.data or "").split(":")
+    if len(parts) != 4 or cb.bot is None:
+        await cb.answer()
+        return
+
+    _, action, raw_chat_id, raw_target_id = parts
+    try:
+        chat_id = int(raw_chat_id)
+        target_id = int(raw_target_id)
+    except ValueError:
+        await cb.answer()
+        return
+
+    is_admin = (
+        cb.from_user.id in config.admin_ids
+        or cb.from_user.id in await _get_chat_admin_ids(cb.bot, chat_id)
+    )
+    is_moder = False if is_admin else await db.is_group_moder(chat_id, cb.from_user.id)
+    if not is_admin and not is_moder:
+        await cb.answer("❌ Faqat guruh adminlari yoki moderatorlari bekor qila oladi!", show_alert=True)
+        return
+
+    admin_link = _profile_link(cb.from_user.id, cb.from_user.full_name)
+
+    if action == "unmute":
+        try:
+            await cb.bot.restrict_chat_member(
+                chat_id=chat_id,
+                user_id=target_id,
+                permissions=UNMUTED_PERMISSIONS,
+            )
+        except TelegramAPIError:
+            await cb.answer("❌ Mute ni bekor qilib bo'lmadi (admin huquqi yetarli emas).", show_alert=True)
+            return
+
+        if cb.message is not None:
+            base_text = cb.message.html_text or ""
+            try:
+                await cb.message.edit_text(
+                    f"{base_text}\n\n✅ <i>Mute bekor qilindi · {admin_link}</i>",
+                    parse_mode="HTML",
+                    reply_markup=None,
+                )
+            except TelegramAPIError:
+                pass
+        await cb.answer("✅ Mute bekor qilindi")
+        return
+
+    if action == "unwarn":
+        new_count = await db.remove_warn(chat_id, target_id)
+        if cb.message is not None:
+            base_text = cb.message.html_text or ""
+            try:
+                await cb.message.edit_text(
+                    f"{base_text}\n\n✅ <i>Ogohlantirish bekor qilindi ({new_count}/{MAX_WARNS}) · {admin_link}</i>",
+                    parse_mode="HTML",
+                    reply_markup=None,
+                )
+            except TelegramAPIError:
+                pass
+        await cb.answer(f"✅ Warn bekor qilindi ({new_count}/{MAX_WARNS})")
+        return
+
+    await cb.answer()
