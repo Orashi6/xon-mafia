@@ -211,11 +211,10 @@ async def cmd_mypara(message: Message, db: Database) -> None:
         return
     partner_id, partner_name, created_at = pair
     date_str = created_at[:10] if created_at else ""
+    me_link = _profile_link(message.from_user.id, message.from_user.full_name)
+    partner_link = _profile_link(partner_id, partner_name)
     await message.answer(
-        f"💍 <b>MENING PARAM</b>\n\n"
-        f"❤️ Juftingiz: {_profile_link(partner_id, partner_name)}\n"
-        f"📅 Sanadan beri: <b>{date_str}</b>\n\n"
-        "<i>Ajralish uchun: <code>/unpara</code></i>",
+        f"{me_link} ❤️ {partner_link}\n{date_str}",
         parse_mode="HTML",
     )
 
