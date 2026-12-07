@@ -25,6 +25,7 @@ from bot.keyboards.builders import (
     lynch_kb,
     night_shield_only_kb,
     night_targets_kb,
+    play_again_kb,
     vote_targets_kb,
 )
 from bot.models.roles import Faction, RoleId, distribute_roles, get_role
@@ -430,6 +431,32 @@ class GameManager:
             self._check_night_complete(game)
             return True, f"🧙🏼‍♂️ Sehrlanadi: <b>{target.full_name}</b>"
 
+        if action == "thief" and player.role_id == RoleId.THIEF:
+            if target_id == user_id or target.role.faction == Faction.MAFIA:
+                return False, "❌ Mafiya sheriklaringizni emas, boshqa o'yinchini tanlang."
+            game.night.thief_target = target_id
+            game.night.acted_users.add(user_id)
+            self._check_night_complete(game)
+            return True, f"🦊 Nishon tanlandi: <b>{target.full_name}</b>"
+
+        if action == "journ1" and player.role_id == RoleId.JOURNALIST:
+            if target_id == user_id:
+                return False, "❌ O'zingizdan boshqa o'yinchini tanlang."
+            game.night.journalist_first = target_id
+            return True, f"📰 1-o'yinchi: <b>{target.full_name}</b>. Endi 2-o'yinchini tanlang."
+
+        if action == "journ2" and player.role_id == RoleId.JOURNALIST:
+            if target_id == user_id or target_id == game.night.journalist_first:
+                return False, "❌ Boshqa 2-o'yinchini tanlang."
+            if game.night.journalist_first is None:
+                return False, "❌ Avval 1-o'yinchini tanlang."
+            first_p = game.players.get(game.night.journalist_first)
+            game.night.journalist_second = target_id
+            game.night.acted_users.add(user_id)
+            self._check_night_complete(game)
+            first_name = first_p.full_name if first_p else "?"
+            return True, f"📰 Solishtiriladi: <b>{first_name}</b> va <b>{target.full_name}</b>"
+
         return False, "❌ Bu harakat sizning rolingizga mos emas."
 
     async def relay_mafia_chat(self, user_id: int, text: str) -> bool:
@@ -812,6 +839,37 @@ class GameManager:
                         ),
                     )
                 )
+            elif p.role_id == RoleId.THIEF:
+                targets = [t for t in alive if t.role.faction != Faction.MAFIA]
+                tasks.append(
+                    self._send_dm(
+                        p.user_id,
+                        f"🌙 <b>{game.day_number}-tun · 🦊 Qaroqchi</b>\nKimning harakatini bloklab rolini bilasiz?",
+                        reply_markup=night_targets_kb(
+                            game.chat_id,
+                            "thief",
+                            targets,
+                            show_hero_shield=show_shield,
+                            hero_shield_pct=shield_pct,
+                        ),
+                    )
+                )
+            elif p.role_id == RoleId.JOURNALIST:
+                targets = [t for t in alive if t.user_id != p.user_id]
+                tasks.append(
+                    self._send_dm(
+                        p.user_id,
+                        f"🌙 <b>{game.day_number}-tun · 📰 Jurnalist</b>\nSolishtirish uchun <b>1-o'yinchini</b> tanlang:",
+                        reply_markup=night_targets_kb(
+                            game.chat_id,
+                            "journ1",
+                            targets,
+                            allow_skip=True,
+                            show_hero_shield=show_shield,
+                            hero_shield_pct=shield_pct,
+                        ),
+                    )
+                )
             elif show_shield and p.hero is not None:
                 tasks.append(
                     self._send_dm(
@@ -932,6 +990,23 @@ class GameManager:
                     "💃🏼 Bu kecha sizni Mashuqa chalg'itdi — harakatingiz amalga oshmadi.",
                 )
 
+        # 1a. Thief (Mafia scout) blocks target & reveals target's exact role
+        thieves = game.alive_by_role(RoleId.THIEF)
+        if thieves and not thieves[0].blocked_this_night and game.night.thief_target is not None:
+            thief = thieves[0]
+            t_target = game.players.get(game.night.thief_target)
+            if t_target and t_target.alive:
+                t_target.blocked_this_night = True
+                await self._send_dm(
+                    t_target.user_id,
+                    "🦊 Bu kecha Qaroqchi sizning harakatingizni to'xtatib qo'ydi!",
+                )
+                await self._send_dm(
+                    thief.user_id,
+                    f"🦊 <b>Qaroqchi razvedkasi:</b>\n"
+                    f"{t_target.full_name} — <b>{t_target.role.label}</b> ({t_target.role.faction_label})",
+                )
+
         # 1b. Wizard curses target (disables hero shield & fools Commissar into seeing Mafia)
         wizards = game.alive_by_role(RoleId.WIZARD)
         wizard_cursed_id: Optional[int] = None
@@ -956,6 +1031,32 @@ class GameManager:
         lawyers = game.alive_by_role(RoleId.LAWYER)
         if lawyers and not lawyers[0].blocked_this_night and game.night.lawyer_target is not None:
             lawyer_protected_id = game.night.lawyer_target
+
+        # 2b. Journalist compares two players' factions
+        journalists = game.alive_by_role(RoleId.JOURNALIST)
+        if (
+            journalists
+            and not journalists[0].blocked_this_night
+            and game.night.journalist_first is not None
+            and game.night.journalist_second is not None
+        ):
+            journ = journalists[0]
+            p1 = game.players.get(game.night.journalist_first)
+            p2 = game.players.get(game.night.journalist_second)
+            if p1 and p2 and p1.alive and p2.alive and p1.user_id != p2.user_id:
+                def _perceived_faction(pl: PlayerState) -> Faction:
+                    if pl.user_id == lawyer_protected_id:
+                        return Faction.PEACEFUL
+                    if pl.user_id == wizard_cursed_id:
+                        return Faction.MAFIA
+                    return pl.role.faction
+
+                same = _perceived_faction(p1) == _perceived_faction(p2)
+                verdict = "✅ <b>BIR JAMOADA!</b>" if same else "⚡ <b>HAR XIL JAMOADA!</b>"
+                await self._send_dm(
+                    journ.user_id,
+                    f"📰 <b>Jurnalist tekshiruvi:</b>\n{p1.full_name} va {p2.full_name} — {verdict}",
+                )
 
         # 3. Doctor heals
         doctor_healed_id: Optional[int] = None
@@ -1254,6 +1355,11 @@ class GameManager:
                 won=won,
                 kills=p.kills,
             )
+            await self.db.record_clan_game_result(
+                p.user_id,
+                won=won,
+                kills=p.kills,
+            )
             if ref_payout is not None:
                 ref_notifications.append((ref_payout[0], ref_payout[1], ref_payout[2], p.full_name))
 
@@ -1305,7 +1411,11 @@ class GameManager:
             group_lines.extend(losers_lines)
 
         await self._unpin_message(game.chat_id, game.lobby_message_id)
-        await self._send_group(game.chat_id, "\n".join(group_lines))
+        await self._send_group(
+            game.chat_id,
+            "\n".join(group_lines),
+            reply_markup=play_again_kb(game.chat_id),
+        )
 
         await asyncio.gather(
             *(self._send_dm(uid, dm_text) for uid, dm_text in dm_payloads),

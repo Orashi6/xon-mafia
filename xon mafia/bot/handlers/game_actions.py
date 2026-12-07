@@ -79,6 +79,27 @@ async def cb_night_action(cb: CallbackQuery, game_manager: GameManager) -> None:
     ok, msg = game_manager.submit_night_action(chat_id, cb.from_user.id, action, target_id)
     await cb.answer(msg, show_alert=not ok)
 
+    if ok and action == "journ1" and cb.message is not None:
+        game = game_manager.get_game(chat_id)
+        if game is not None:
+            first_p = game.players.get(target_id)
+            first_name = first_p.full_name if first_p else ""
+            targets2 = [
+                t for t in game.alive_players()
+                if t.user_id != cb.from_user.id and t.user_id != target_id
+            ]
+            try:
+                await cb.message.edit_text(
+                    f"🌙 <b>{game.day_number}-tun · 📰 Jurnalist</b>\n"
+                    f"1-o'yinchi: <b>{first_name}</b>\n"
+                    "Endi solishtirish uchun <b>2-o'yinchini</b> tanlang:",
+                    parse_mode="HTML",
+                    reply_markup=night_targets_kb(chat_id, "journ2", targets2, allow_skip=True),
+                )
+            except TelegramAPIError:
+                pass
+        return
+
     if ok and cb.message is not None:
         if action != "shield":
             try:

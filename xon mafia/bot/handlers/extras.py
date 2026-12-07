@@ -34,15 +34,16 @@ async def _safe_edit(cb: CallbackQuery, text: str, reply_markup=None) -> None:
 async def _cases_view(db: Database, user_id: int):
     user = await db.get_user(user_id)
     assert user is not None
+    normal_price, olmos_price = await db.get_case_prices()
     text = (
         "📦 <b>SANDIQLAR</b>\n\n"
         f"💳 Balansingiz: <b>{user.xon_coin:,} 💵</b> · <b>{user.olmos:,} 💎</b>\n\n"
-        f"📦 <b>Oddiy sandiq</b> — <b>{NORMAL_CASE_PRICE_COIN:,} 💵</b>\n"
+        f"📦 <b>Oddiy sandiq</b> — <b>{normal_price:,} 💵</b>\n"
         "<i>Xon Coin, buyumlar, Olmos yoki Oddiy/Noyob Geroy</i>\n\n"
-        f"💎 <b>Olmos sandig'i</b> — <b>{OLMOS_CASE_PRICE_OLMOS:,} 💎</b>\n"
+        f"💎 <b>Olmos sandig'i</b> — <b>{olmos_price:,} 💎</b>\n"
         "<i>Super Himoya, 2x Mukofot, 80 💎 gacha Jackpot yoki Epik/Mifik Geroy!</i>"
     )
-    return text, cases_kb(NORMAL_CASE_PRICE_COIN, OLMOS_CASE_PRICE_OLMOS)
+    return text, cases_kb(normal_price, olmos_price)
 
 
 @router.message(Command("case", "cases"))
@@ -80,11 +81,12 @@ async def cb_open_case(cb: CallbackQuery, db: Database) -> None:
         if user
         else ""
     )
+    normal_price, olmos_price = await db.get_case_prices()
     await cb.answer("🎉 Sandiq ochildi!")
     await _safe_edit(
         cb,
         result_msg + bal_line,
-        reply_markup=cases_kb(NORMAL_CASE_PRICE_COIN, OLMOS_CASE_PRICE_OLMOS),
+        reply_markup=cases_kb(normal_price, olmos_price),
     )
 
 

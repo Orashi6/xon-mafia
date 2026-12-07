@@ -92,6 +92,9 @@ class NightActions:
     lawyer_target: Optional[int] = None
     bodyguard_target: Optional[int] = None
     wizard_target: Optional[int] = None
+    thief_target: Optional[int] = None
+    journalist_first: Optional[int] = None
+    journalist_second: Optional[int] = None
     acted_users: Set[int] = field(default_factory=set)
 
     def clear(self) -> None:
@@ -105,6 +108,9 @@ class NightActions:
         self.lawyer_target = None
         self.bodyguard_target = None
         self.wizard_target = None
+        self.thief_target = None
+        self.journalist_first = None
+        self.journalist_second = None
         self.acted_users.clear()
 
 
@@ -170,6 +176,8 @@ class GameState:
                 RoleId.LAWYER,
                 RoleId.BODYGUARD,
                 RoleId.WIZARD,
+                RoleId.JOURNALIST,
+                RoleId.THIEF,
             ):
                 actors.add(p.user_id)
             elif p.role_id == RoleId.SNIPER and p.ammo > 0:

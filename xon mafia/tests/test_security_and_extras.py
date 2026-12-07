@@ -199,6 +199,7 @@ def test_chat_keeper_mute_duration_and_dot_commands():
         DOT_CMD_RE,
         _cancel_action_kb,
         _reason_line,
+        format_del_notice,
         parse_mute_args,
         parse_mute_duration,
     )
@@ -221,6 +222,14 @@ def test_chat_keeper_mute_duration_and_dot_commands():
     assert _reason_line("") == ""
     assert _reason_line("   ") == ""
     assert "Sabab:" in _reason_line("reklama")
+
+    # .del notice formatting (with profile link when reason given; None when no reason)
+    del_with = format_del_notice(42, "Ali", "reklama")
+    assert del_with is not None
+    assert 'tg://user?id=42' in del_with and "Ali" in del_with
+    assert "Hurmatli" in del_with and "sizning xabaringiz o'chirildi" in del_with and "Sababi:" in del_with and "reklama" in del_with
+    assert format_del_notice(42, "Ali", "") is None
+    assert format_del_notice(42, "Ali", "   ") is None
 
     # Cancel inline buttons for mute & warn
     kb_mute = _cancel_action_kb("unmute", -1001, 42)
@@ -492,6 +501,177 @@ def test_group_moderators_permissions_and_db(tmp_path: Path):
             assert await db.remove_group_moder(-10077, 50) is True
             assert await db.remove_group_moder(-10077, 50) is False
             assert await db.is_group_moder(-10077, 50) is False
+        finally:
+            await db.close()
+
+    _run(scenario())
+
+
+def test_journalist_thief_play_again_and_clans(tmp_path: Path):
+    from bot.database import CLAN_CREATE_PRICE_COIN
+    from bot.keyboards.builders import play_again_kb
+    from bot.models.roles import build_role_pool
+
+    # 1. Role pool for 16 players includes Journalist & Thief
+    pool16 = build_role_pool(16)
+    assert RoleId.JOURNALIST in pool16
+    assert RoleId.THIEF in pool16
+
+    # 2. Play again keyboard
+    kb = play_again_kb(-10055)
+    assert kb.inline_keyboard[0][0].callback_data == "game:again:-10055"
+
+    async def scenario():
+        cfg = Config(bot_token="test", database_path=str(tmp_path / "roles_clans.db"))
+        db = Database(cfg.database_path, cfg)
+        await db.init()
+        try:
+            for uid, name in [
+                (1, "Don"),
+                (2, "Thief"),
+                (3, "Journalist"),
+                (4, "Doctor"),
+                (5, "Civ"),
+            ]:
+                await db.ensure_user(uid, name)
+
+            gm = GameManager(bot=None, db=db, config=cfg)
+            dm_msgs = []
+            group_sent = []
+
+            async def fake_dm(uid, text, reply_markup=None):
+                dm_msgs.append((uid, text))
+                return True
+
+            async def fake_group(chat_id, text, reply_markup=None):
+                group_sent.append((chat_id, text, reply_markup))
+                return None
+
+            gm._send_dm = fake_dm
+            gm._send_group = fake_group
+
+            game = GameState(chat_id=-10066, creator_id=1, phase=GamePhase.NIGHT, day_number=1)
+            gm.games[-10066] = game
+            game.players = {
+                1: PlayerState(user_id=1, full_name="Don", role_id=RoleId.DON),
+                2: PlayerState(user_id=2, full_name="Thief", role_id=RoleId.THIEF),
+                3: PlayerState(user_id=3, full_name="Journalist", role_id=RoleId.JOURNALIST),
+                4: PlayerState(user_id=4, full_name="Doctor", role_id=RoleId.DOCTOR),
+                5: PlayerState(user_id=5, full_name="Civ", role_id=RoleId.CIVILIAN),
+            }
+
+            # Thief participates in Mafia Night Chat
+            assert await gm.relay_mafia_chat(1, "Salom Qaroqchi!") is True
+            assert any(uid == 2 and "Salom Qaroqchi" in txt for uid, txt in dm_msgs)
+
+            # Thief blocks Doctor(4) & learns Doctor's role; Don attacks Civ(5); Doctor tries to heal Civ(5) (blocked!)
+            # Journalist compares Don(1) and Thief(2) -> same team!
+            assert gm.submit_night_action(-10066, 2, "thief", 4)[0] is True
+            assert gm.submit_night_action(-10066, 4, "doctor", 5)[0] is True
+            assert gm.submit_night_action(-10066, 1, "mafia", 5)[0] is True
+            assert gm.submit_night_action(-10066, 3, "journ1", 1)[0] is True
+            assert gm.submit_night_action(-10066, 3, "journ2", 2)[0] is True
+
+            await gm.resolve_night(game)
+            assert game.players[5].alive is False  # Doctor was blocked by Thief!
+            assert any(uid == 2 and "Doktor" in txt for uid, txt in dm_msgs)
+            assert any(uid == 3 and "BIR JAMOADA" in txt for uid, txt in dm_msgs)
+
+            # Clans lifecycle
+            await db.add_balance(1, coin=CLAN_CREATE_PRICE_COIN)
+            ok_c, _ = await db.create_clan(1, "xon", "Buyuk Xonlar")
+            assert ok_c is True
+            ok_dup, _ = await db.create_clan(2, "XON", "Boshqa")
+            assert ok_dup is False
+
+            ok_j, _ = await db.join_clan(2, "XON")
+            assert ok_j is True
+            ok_j3, _ = await db.join_clan(3, "xon")
+            assert ok_j3 is True
+
+            clan1 = await db.get_user_clan(1)
+            assert clan1 is not None and clan1.tag == "XON" and clan1.member_count == 3
+
+            # Finish game -> attaches Play Again button AND credits Clan score automatically!
+            await gm._finish_game(game, "mafia")
+            assert any(
+                rm is not None and rm.inline_keyboard[0][0].callback_data == "game:again:-10066"
+                for _, _, rm in group_sent
+            )
+
+            top_clans = await db.get_clan_leaderboard(limit=5)
+            assert len(top_clans) == 1 and top_clans[0].tag == "XON"
+            assert top_clans[0].score > 0 and top_clans[0].wins >= 2
+
+            # Kick member & leader leave transfer & disband
+            assert (await db.kick_clan_member(1, 3))[0] is True
+            assert await db.get_user_clan(3) is None
+            assert (await db.leave_clan(1))[0] is True  # transfers leadership to 2
+            clan_after = await db.get_user_clan(2)
+            assert clan_after is not None and clan_after.leader_id == 2
+            assert (await db.leave_clan(2))[0] is True  # last member -> disbanded
+            assert await db.get_clan_leaderboard(limit=5) == []
+        finally:
+            await db.close()
+
+    _run(scenario())
+
+
+def test_admin_configurable_all_prices(tmp_path: Path):
+    from bot.handlers.admin import parse_price_input
+
+    # Parser tests
+    assert parse_price_input("1500", default_is_olmos=False) == (1500, 0)
+    assert parse_price_input("50", default_is_olmos=True) == (0, 50)
+    assert parse_price_input("2000 coin", default_is_olmos=True) == (2000, 0)
+    assert parse_price_input("25 olmos", default_is_olmos=False) == (0, 25)
+    assert parse_price_input("1000 5") == (1000, 5)
+    assert parse_price_input("0") is None
+    assert parse_price_input("abc") is None
+
+    async def scenario():
+        cfg = Config(bot_token="test", database_path=str(tmp_path / "prices.db"))
+        db = Database(cfg.database_path, cfg)
+        await db.init()
+        try:
+            await db.ensure_user(1, "Buyer")
+            await db.set_balance(1, coin=5000, olmos=100)
+
+            # 1. Custom hero price (switch iron_guard to 2000 coin)
+            await db.set_hero_price("iron_guard", coin=2000, olmos=0)
+            assert await db.get_hero_price("iron_guard") == (2000, 0)
+            ok_h, _ = await db.buy_hero(1, "iron_guard")
+            assert ok_h is True
+            assert (await db.get_user(1)).xon_coin == 3000
+
+            # 2. Custom item price (switch shield to 7 olmos!)
+            await db.set_item_price("shield", coin=0, olmos=7)
+            assert await db.get_item_price("shield") == (0, 7)
+            ok_i, _ = await db.buy_item(1, "shield", qty=2)
+            assert ok_i is True
+            assert (await db.get_user(1)).olmos == 86
+
+            # 3. Custom case prices & clan create price
+            await db.set_case_prices(normal_coin=250, olmos_case=12)
+            await db.set_clan_create_price(750)
+
+            # Reload from DB after cache clear to verify persistence
+            db._cache_custom_prices = None
+            assert await db.get_hero_price("iron_guard") == (2000, 0)
+            assert await db.get_item_price("shield") == (0, 7)
+            assert await db.get_case_prices() == (250, 12)
+            assert await db.get_clan_create_price() == 750
+
+            # create_clan uses custom 750 coin price
+            before_c = (await db.get_user(1)).xon_coin
+            ok_cl, _ = await db.create_clan(1, "PRC", "Price Clan")
+            assert ok_cl is True
+            assert (await db.get_user(1)).xon_coin == before_c - 750
+
+            # Reset restores all defaults
+            await db.reset_all_custom_prices()
+            assert await db.get_hero_price("iron_guard") == (1200, 0)
+            assert await db.get_case_prices() == (NORMAL_CASE_PRICE_COIN, OLMOS_CASE_PRICE_OLMOS)
         finally:
             await db.close()
 

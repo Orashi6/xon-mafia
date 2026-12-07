@@ -2,12 +2,15 @@ from __future__ import annotations
 
 from collections import Counter
 
+from typing import Dict, Optional, Tuple
+
 from aiogram import F, Router
 from aiogram.exceptions import TelegramAPIError
 from aiogram.filters import Command
 from aiogram.types import CallbackQuery, Message
 
-from bot.keyboards.builders import characters_tabs_kb, role_detail_kb
+from bot.database import Database
+from bot.keyboards.builders import characters_tabs_kb, format_price_pair, role_detail_kb
 from bot.models.heroes import MAX_HERO_LEVEL, list_heroes
 from bot.models.roles import ROLES, RoleId, build_role_pool
 
@@ -73,7 +76,9 @@ def build_role_detail_text(role_id: RoleId) -> str:
     )
 
 
-def build_heroes_catalog_text() -> str:
+def build_heroes_catalog_text(
+    hero_prices: Optional[Dict[str, Tuple[int, int]]] = None,
+) -> str:
     heroes = list_heroes()
     lines = [
         f"🦸 <b>GEROYLAR KATALOGI ({len(heroes)} ta)</b>",
@@ -83,8 +88,9 @@ def build_heroes_catalog_text() -> str:
     for h in heroes:
         d1, d10 = h.damage_bonus_pct(1), h.damage_bonus_pct(MAX_HERO_LEVEL)
         s1, s10 = h.defense_pct(1, active=True), h.defense_pct(MAX_HERO_LEVEL, active=True)
+        c, o = (hero_prices or {}).get(h.id, (h.price_coin, h.price_olmos))
         lines.append(
-            f"<b>{h.label}</b> ({h.rarity.label}) — {h.price_text}\n"
+            f"<b>{h.label}</b> ({h.rarity.label}) — {format_price_pair(c, o)}\n"
             f"   ⚔️ Damage: <b>+{d1}% ➜ +{d10}%</b> | 🛡️ Himoya: <b>{s1}% ➜ {s10}%</b>"
         )
     lines.append("\n🛒 Sotib olish uchun shaxsiy chatda <code>/shop</code> yozing.")
@@ -129,11 +135,12 @@ async def cb_chars_roles(cb: CallbackQuery) -> None:
 
 
 @router.callback_query(F.data == "chars:heroes")
-async def cb_chars_heroes(cb: CallbackQuery) -> None:
+async def cb_chars_heroes(cb: CallbackQuery, db: Database) -> None:
     is_private = cb.message is not None and cb.message.chat.type == "private"
+    hero_prices = await db.get_all_hero_prices()
     await _safe_edit(
         cb,
-        build_heroes_catalog_text(),
+        build_heroes_catalog_text(hero_prices),
         reply_markup=characters_tabs_kb("heroes", show_home=is_private),
     )
     await cb.answer()

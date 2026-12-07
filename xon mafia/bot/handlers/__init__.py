@@ -1,6 +1,7 @@
 from bot.handlers.admin import router as admin_router
 from bot.handlers.characters import router as characters_router
 from bot.handlers.chat_keeper import router as chat_keeper_router
+from bot.handlers.clans import router as clans_router
 from bot.handlers.extras import router as extras_router
 from bot.handlers.game_actions import router as game_actions_router
 from bot.handlers.game_group import router as game_group_router
@@ -12,6 +13,7 @@ __all__ = [
     "admin_router",
     "characters_router",
     "chat_keeper_router",
+    "clans_router",
     "extras_router",
     "game_actions_router",
     "game_group_router",

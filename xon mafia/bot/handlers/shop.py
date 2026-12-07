@@ -9,6 +9,7 @@ from aiogram.types import CallbackQuery, Message
 
 from bot.database import Database, OwnedHero
 from bot.keyboards.builders import (
+    format_price_pair,
     hero_detail_kb,
     hero_shop_kb,
     item_shop_kb,
@@ -30,7 +31,13 @@ async def _safe_edit(cb: CallbackQuery, text: str, reply_markup=None) -> None:
         pass
 
 
-def _hero_card_text(hero: Hero, owned: OwnedHero | None, coin: int, olmos: int) -> str:
+def _hero_card_text(
+    hero: Hero,
+    owned: OwnedHero | None,
+    coin: int,
+    olmos: int,
+    price_text: str | None = None,
+) -> str:
     lvl = owned.level if owned else 1
     dmg_now = hero.damage_bonus_pct(lvl)
     def_now = hero.defense_pct(lvl, active=True)
@@ -41,7 +48,7 @@ def _hero_card_text(hero: Hero, owned: OwnedHero | None, coin: int, olmos: int) 
         f"✅ <b>Sizda mavjud</b> — Daraja: <b>Lv.{lvl}/{MAX_HERO_LEVEL}</b>"
         + (" (🟢 Faol)" if owned and owned.is_equipped else "")
         if owned
-        else f"💰 Narxi: <b>{hero.price_text}</b>"
+        else f"💰 Narxi: <b>{price_text or hero.price_text}</b>"
     )
 
     extra_upgrade = ""
@@ -76,9 +83,10 @@ def _hero_card_text(hero: Hero, owned: OwnedHero | None, coin: int, olmos: int) 
 
 
 async def _hero_shop_view(db: Database, user_id: int):
-    user, owned = await asyncio.gather(
+    user, owned, hero_prices = await asyncio.gather(
         db.get_user(user_id),
         db.get_user_heroes(user_id),
+        db.get_all_hero_prices(),
     )
     assert user is not None
     owned_ids = {h.hero.id for h in owned}
@@ -89,7 +97,7 @@ async def _hero_shop_view(db: Database, user_id: int):
         "• <b>Tinch / oddiy rollar</b> bilan geroyingiz sizni <b>🛡️ himoya qiladi</b>!\n\n"
         "👇 Batafsil ko'rish uchun geroyni tanlang:"
     )
-    return text, hero_shop_kb(owned_ids)
+    return text, hero_shop_kb(owned_ids, hero_prices=hero_prices)
 
 
 async def _my_heroes_view(db: Database, user_id: int):
@@ -115,9 +123,10 @@ async def _my_heroes_view(db: Database, user_id: int):
 
 
 async def _item_shop_view(db: Database, user_id: int):
-    user, inv = await asyncio.gather(
+    user, inv, item_prices = await asyncio.gather(
         db.get_user(user_id),
         db.get_user_items(user_id),
+        db.get_all_item_prices(),
     )
     assert user is not None
     lines = [
@@ -127,9 +136,10 @@ async def _item_shop_view(db: Database, user_id: int):
         "",
     ]
     for item in list_items():
-        lines.append(f"• <b>{item.label}</b> ({item.price_text}) — {item.description}")
+        c, o = item_prices.get(item.id, (item.price_coin, item.price_olmos))
+        lines.append(f"• <b>{item.label}</b> ({format_price_pair(c, o)}) — {item.description}")
     lines.append("\n👇 Sotib olish uchun buyumni bosing:")
-    return "\n".join(lines), item_shop_kb(inv)
+    return "\n".join(lines), item_shop_kb(inv, item_prices=item_prices)
 
 
 @router.message(Command("shop"))
@@ -177,10 +187,12 @@ async def cb_hero_view(cb: CallbackQuery, db: Database) -> None:
         return
     user = await db.ensure_user(cb.from_user.id, cb.from_user.full_name, cb.from_user.username)
     owned = await db.get_owned_hero(cb.from_user.id, hero_id)
+    p_coin, p_olmos = await db.get_hero_price(hero_id)
+    p_txt = format_price_pair(p_coin, p_olmos)
     await _safe_edit(
         cb,
-        _hero_card_text(hero, owned, user.xon_coin, user.olmos),
-        reply_markup=hero_detail_kb(hero, owned is not None),
+        _hero_card_text(hero, owned, user.xon_coin, user.olmos, price_text=p_txt),
+        reply_markup=hero_detail_kb(hero, owned is not None, price_text=p_txt),
     )
     await cb.answer()
 

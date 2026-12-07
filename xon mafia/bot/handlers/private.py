@@ -48,11 +48,12 @@ def _home_text(full_name: str, coin: int, olmos: int, welcome_banner: str = "") 
 
 
 async def _build_profile_text(db: Database, user_id: int) -> str:
-    user, active_hero, owned_heroes, items = await asyncio.gather(
+    user, active_hero, owned_heroes, items, clan = await asyncio.gather(
         db.get_user(user_id),
         db.get_active_hero(user_id),
         db.get_user_heroes(user_id),
         db.get_user_items(user_id),
+        db.get_user_clan(user_id),
     )
     if user is None:
         return "❌ Profil topilmadi. /start bosing."
@@ -80,10 +81,12 @@ async def _build_profile_text(db: Database, user_id: int) -> str:
     winrate = (user.wins / user.games_played * 100) if user.games_played > 0 else 0.0
     vip_badge = " 👑 VIP" if user.is_vip else ""
     vip_line = f"👑 VIP: <b>Faol ({user.vip_until[:10]} gacha)</b>\n" if user.is_vip and user.vip_until else ""
+    clan_line = f"🏰 Klan: <b>[{escape(clan.tag)}] {escape(clan.name)}</b>\n" if clan else ""
 
     return (
         f"👤 <b>PROFIL — {escape(user.full_name)}{vip_badge}</b>\n"
         f"🆔 ID: <code>{user.user_id}</code>\n"
+        f"{clan_line}"
         f"{vip_line}\n"
         f"💵 Xon Coin: <b>{user.xon_coin:,}</b>\n"
         f"💎 Olmos: <b>{user.olmos:,}</b>\n\n"

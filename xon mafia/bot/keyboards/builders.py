@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from typing import Dict, List, Optional, Set
+from typing import Dict, List, Optional, Set, Tuple
 
 from aiogram.types import InlineKeyboardButton, InlineKeyboardMarkup
 from aiogram.utils.keyboard import InlineKeyboardBuilder
@@ -40,16 +40,15 @@ def main_menu_kb(
     )
     kb.row(
         InlineKeyboardButton(text="🎭 Rollar", callback_data="chars:roles"),
+        InlineKeyboardButton(text="🏰 Klan", callback_data="menu:clan"),
+    )
+    kb.row(
         InlineKeyboardButton(text="🏆 Reyting", callback_data="menu:top:wins"),
+        InlineKeyboardButton(text="📖 Qoidalar", callback_data="menu:rules"),
     )
     if is_admin:
         kb.row(
-            InlineKeyboardButton(text="📖 Qoidalar", callback_data="menu:rules"),
             InlineKeyboardButton(text="🛠️ Admin", callback_data="adm:home"),
-        )
-    else:
-        kb.row(
-            InlineKeyboardButton(text="📖 Qoidalar", callback_data="menu:rules"),
         )
     if bot_username:
         kb.row(
@@ -67,11 +66,24 @@ def back_home_kb() -> InlineKeyboardMarkup:
     return kb.as_markup()
 
 
-def hero_shop_kb(owned_ids: Set[str]) -> InlineKeyboardMarkup:
+def format_price_pair(coin: int, olmos: int, *, short: bool = False) -> str:
+    parts: List[str] = []
+    if coin > 0:
+        parts.append(f"{coin:,}💵" if short else f"{coin:,} 💵 Xon Coin")
+    if olmos > 0:
+        parts.append(f"{olmos:,}💎" if short else f"{olmos:,} 💎 Olmos")
+    return " + ".join(parts) if parts else "0"
+
+
+def hero_shop_kb(
+    owned_ids: Set[str],
+    hero_prices: Optional[Dict[str, Tuple[int, int]]] = None,
+) -> InlineKeyboardMarkup:
     kb = InlineKeyboardBuilder()
     for hero in list_heroes():
         badge = "✅ " if hero.id in owned_ids else ""
-        price = f"{hero.price_coin:,}💵" if hero.price_coin > 0 else f"{hero.price_olmos:,}💎"
+        c, o = (hero_prices or {}).get(hero.id, (hero.price_coin, hero.price_olmos))
+        price = format_price_pair(c, o, short=True)
         kb.row(
             InlineKeyboardButton(
                 text=f"{badge}{hero.label} • {price}",
@@ -85,7 +97,11 @@ def hero_shop_kb(owned_ids: Set[str]) -> InlineKeyboardMarkup:
     return kb.as_markup()
 
 
-def hero_detail_kb(hero: Hero, is_owned: bool) -> InlineKeyboardMarkup:
+def hero_detail_kb(
+    hero: Hero,
+    is_owned: bool,
+    price_text: Optional[str] = None,
+) -> InlineKeyboardMarkup:
     kb = InlineKeyboardBuilder()
     if is_owned:
         kb.row(
@@ -97,7 +113,7 @@ def hero_detail_kb(hero: Hero, is_owned: bool) -> InlineKeyboardMarkup:
     else:
         kb.row(
             InlineKeyboardButton(
-                text=f"💳 Sotib olish ({hero.price_text})",
+                text=f"💳 Sotib olish ({price_text or hero.price_text})",
                 callback_data=f"hshop:buy:{hero.id}",
             )
         )
@@ -165,11 +181,15 @@ def my_hero_detail_kb(owned: OwnedHero) -> InlineKeyboardMarkup:
     return kb.as_markup()
 
 
-def item_shop_kb(user_items: Dict[str, int]) -> InlineKeyboardMarkup:
+def item_shop_kb(
+    user_items: Dict[str, int],
+    item_prices: Optional[Dict[str, Tuple[int, int]]] = None,
+) -> InlineKeyboardMarkup:
     kb = InlineKeyboardBuilder()
     for item in list_items():
         qty = user_items.get(item.id, 0)
-        price = f"{item.price_coin:,}💵" if item.price_coin > 0 else f"{item.price_olmos:,}💎"
+        c, o = (item_prices or {}).get(item.id, (item.price_coin, item.price_olmos))
+        price = format_price_pair(c, o, short=True)
         kb.row(
             InlineKeyboardButton(
                 text=f"{item.label} (bor: {qty}) • {price}",
@@ -241,6 +261,17 @@ def lobby_kb(chat_id: int, bot_username: Optional[str] = None) -> InlineKeyboard
                 callback_data=f"game:join:{chat_id}",
             )
         )
+    return kb.as_markup()
+
+
+def play_again_kb(chat_id: int) -> InlineKeyboardMarkup:
+    kb = InlineKeyboardBuilder()
+    kb.row(
+        InlineKeyboardButton(
+            text="🔁 Yana o'ynash",
+            callback_data=f"game:again:{chat_id}",
+        )
+    )
     return kb.as_markup()
 
 
@@ -373,7 +404,7 @@ def admin_home_kb(maintenance: bool = False) -> InlineKeyboardMarkup:
         InlineKeyboardButton(text="🏷️ Promokodlar", callback_data="adm:promos"),
     )
     kb.row(
-        InlineKeyboardButton(text="⭐ Stars / VIP", callback_data="adm:stars"),
+        InlineKeyboardButton(text="💰 Barcha narxlar", callback_data="adm:prices"),
         InlineKeyboardButton(text="📣 Obuna kanallar", callback_data="adm:channels"),
     )
     kb.row(
@@ -689,4 +720,78 @@ def admin_rates_kb() -> InlineKeyboardMarkup:
     )
     kb.row(InlineKeyboardButton(text="✏️ Aniq kurs kiritish", callback_data="adm:set_rates"))
     kb.row(InlineKeyboardButton(text="⬅️ Admin panel", callback_data="adm:home"))
+    return kb.as_markup()
+
+
+def admin_prices_hub_kb() -> InlineKeyboardMarkup:
+    kb = InlineKeyboardBuilder()
+    kb.row(
+        InlineKeyboardButton(text="🦸 Geroylar narxi", callback_data="adm:prices:heroes"),
+        InlineKeyboardButton(text="🛒 Buyumlar narxi", callback_data="adm:prices:items"),
+    )
+    kb.row(
+        InlineKeyboardButton(text="📦 Sandiq & 🏰 Klan", callback_data="adm:prices:other"),
+        InlineKeyboardButton(text="⭐ Stars & 👑 VIP", callback_data="adm:stars"),
+    )
+    kb.row(
+        InlineKeyboardButton(text="💱 Almashish kursi", callback_data="adm:rates"),
+        InlineKeyboardButton(text="♻️ Asl narxlar", callback_data="adm:prices:reset"),
+    )
+    kb.row(InlineKeyboardButton(text="⬅️ Admin panel", callback_data="adm:home"))
+    return kb.as_markup()
+
+
+def admin_hero_prices_kb(hero_prices: Dict[str, Tuple[int, int]]) -> InlineKeyboardMarkup:
+    kb = InlineKeyboardBuilder()
+    for hero in list_heroes():
+        c, o = hero_prices.get(hero.id, (hero.price_coin, hero.price_olmos))
+        kb.row(
+            InlineKeyboardButton(
+                text=f"{hero.label} · {format_price_pair(c, o, short=True)}",
+                callback_data=f"adm:phero:{hero.id}",
+            )
+        )
+    kb.row(InlineKeyboardButton(text="⬅️ Narxlar menyusi", callback_data="adm:prices"))
+    return kb.as_markup()
+
+
+def admin_item_prices_kb(item_prices: Dict[str, Tuple[int, int]]) -> InlineKeyboardMarkup:
+    kb = InlineKeyboardBuilder()
+    for item in list_items():
+        c, o = item_prices.get(item.id, (item.price_coin, item.price_olmos))
+        kb.row(
+            InlineKeyboardButton(
+                text=f"{item.label} · {format_price_pair(c, o, short=True)}",
+                callback_data=f"adm:pitem:{item.id}",
+            )
+        )
+    kb.row(InlineKeyboardButton(text="⬅️ Narxlar menyusi", callback_data="adm:prices"))
+    return kb.as_markup()
+
+
+def admin_other_prices_kb(
+    normal_case_coin: int,
+    olmos_case: int,
+    clan_price_coin: int,
+) -> InlineKeyboardMarkup:
+    kb = InlineKeyboardBuilder()
+    kb.row(
+        InlineKeyboardButton(
+            text=f"📦 Oddiy sandiq · {normal_case_coin:,} 💵",
+            callback_data="adm:pcase:normal",
+        )
+    )
+    kb.row(
+        InlineKeyboardButton(
+            text=f"💎 Olmos sandig'i · {olmos_case:,} 💎",
+            callback_data="adm:pcase:olmos",
+        )
+    )
+    kb.row(
+        InlineKeyboardButton(
+            text=f"🏰 Klan ochish · {clan_price_coin:,} 💵",
+            callback_data="adm:pclan",
+        )
+    )
+    kb.row(InlineKeyboardButton(text="⬅️ Narxlar menyusi", callback_data="adm:prices"))
     return kb.as_markup()

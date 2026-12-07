@@ -381,6 +381,34 @@ async def cb_game_start(cb: CallbackQuery, game_manager: GameManager) -> None:
     await cb.answer(msg, show_alert=not ok)
 
 
+@router.callback_query(F.data.startswith("game:again:"))
+async def cb_game_again(cb: CallbackQuery, game_manager: GameManager) -> None:
+    parts = (cb.data or "").split(":")
+    if len(parts) != 3:
+        await cb.answer()
+        return
+    try:
+        chat_id = int(parts[2])
+    except ValueError:
+        await cb.answer()
+        return
+
+    ok, msg = await game_manager.create_lobby(
+        chat_id=chat_id,
+        creator_id=cb.from_user.id,
+        creator_name=cb.from_user.full_name,
+        creator_username=cb.from_user.username,
+    )
+    if ok and cb.message is not None:
+        try:
+            await cb.message.edit_reply_markup(reply_markup=None)
+        except TelegramAPIError:
+            pass
+        await cb.answer("🎮 Yangi lobbi ochildi!")
+        return
+    await cb.answer(msg, show_alert=True)
+
+
 # ---------------- GROUP TAG / CALL TO GAME (/tag, /call, /chaqir, @all) ----------------
 
 async def _run_group_tag(

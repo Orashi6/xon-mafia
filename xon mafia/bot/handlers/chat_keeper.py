@@ -68,6 +68,17 @@ def _reason_line(reason: str) -> str:
     return f"\n📝 Sabab: <i>{escape(clean)}</i>" if clean else ""
 
 
+def format_del_notice(target_id: Optional[int], target_name: str, reason: str = "") -> Optional[str]:
+    clean_reason = (reason or "").strip()
+    if not clean_reason:
+        return None
+    if target_id is not None:
+        header = f"🗑️ Hurmatli {_profile_link(target_id, target_name)}, sizning xabaringiz o'chirildi!"
+    else:
+        header = "🗑️ Xabar o'chirildi!"
+    return f"{header}\n📝 Sababi: <i>{escape(clean_reason)}</i>"
+
+
 def _cancel_action_kb(action: str, chat_id: int, target_id: int) -> InlineKeyboardMarkup:
     label = "🔊 Bekor qilish" if action == "unmute" else "↩️ Bekor qilish"
     return InlineKeyboardMarkup(
@@ -331,11 +342,15 @@ async def on_chat_keeper_command(message: Message, config: Config, db: Database)
         )
         return
 
-    # -------- .del --------
+    # -------- .del [sabab] --------
     if cmd == "del":
         if message.reply_to_message is None:
-            await message.answer("ℹ️ O'chirish uchun xabarga reply qilib <code>.del</code> yozing.", parse_mode="HTML")
+            await message.answer(
+                "ℹ️ O'chirish uchun xabarga reply qilib <code>.del [sabab]</code> yozing.",
+                parse_mode="HTML",
+            )
             return
+        replied_user = message.reply_to_message.from_user
         try:
             await message.reply_to_message.delete()
         except TelegramAPIError:
@@ -345,6 +360,17 @@ async def on_chat_keeper_command(message: Message, config: Config, db: Database)
             await message.delete()
         except TelegramAPIError:
             pass
+        notice = format_del_notice(
+            replied_user.id if replied_user else None,
+            replied_user.full_name if replied_user else "",
+            args,
+        )
+        if notice:
+            await message.bot.send_message(
+                chat_id=message.chat.id,
+                text=notice,
+                parse_mode="HTML",
+            )
         return
 
     # -------- .unban (supports reply OR numeric user_id) --------

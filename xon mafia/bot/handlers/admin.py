@@ -17,15 +17,20 @@ from bot.keyboards.builders import (
     admin_cancel_input_kb,
     admin_channels_kb,
     admin_grant_hero_kb,
+    admin_hero_prices_kb,
     admin_home_kb,
+    admin_item_prices_kb,
+    admin_other_prices_kb,
+    admin_prices_hub_kb,
     admin_promos_kb,
     admin_rates_kb,
     admin_stars_kb,
     admin_user_manage_kb,
     admin_users_kb,
     admin_welcome_kb,
+    format_price_pair,
 )
-from bot.models.heroes import list_heroes
+from bot.models.heroes import get_hero, list_heroes
 from bot.models.items import get_item
 
 router = Router(name="admin")
@@ -1286,6 +1291,82 @@ async def on_admin_pending_input(message: Message, db: Database, config: Config)
         )
         return
 
+    if action.startswith("phero:"):
+        hero_id = action.split(":", 1)[1]
+        hero = get_hero(hero_id)
+        if hero is None:
+            await message.answer("❌ Geroy topilmadi.")
+            return
+        cur_c, cur_o = await db.get_hero_price(hero_id)
+        parsed = parse_price_input(raw, default_is_olmos=(cur_o > 0 and cur_c == 0))
+        if parsed is None:
+            await message.answer(
+                "❌ Format: <code>1500</code>, <code>1500 coin</code>, <code>50 olmos</code> yoki <code>1000 10</code>",
+                parse_mode="HTML",
+            )
+            return
+        new_c, new_o = await db.set_hero_price(hero_id, coin=parsed[0], olmos=parsed[1])
+        await db.log_admin_action(message.from_user.id, "set_hero_price", hero_id, f"{new_c}c/{new_o}o")
+        hero_prices = await db.get_all_hero_prices()
+        await message.answer(
+            f"✅ <b>{hero.label}</b> yangi narxi: <b>{format_price_pair(new_c, new_o)}</b>",
+            parse_mode="HTML",
+            reply_markup=admin_hero_prices_kb(hero_prices),
+        )
+        return
+
+    if action.startswith("pitem:"):
+        item_id = action.split(":", 1)[1]
+        item = get_item(item_id)
+        if item is None:
+            await message.answer("❌ Buyum topilmadi.")
+            return
+        cur_c, cur_o = await db.get_item_price(item_id)
+        parsed = parse_price_input(raw, default_is_olmos=(cur_o > 0 and cur_c == 0))
+        if parsed is None:
+            await message.answer(
+                "❌ Format: <code>500</code>, <code>500 coin</code>, <code>12 olmos</code> yoki <code>300 5</code>",
+                parse_mode="HTML",
+            )
+            return
+        new_c, new_o = await db.set_item_price(item_id, coin=parsed[0], olmos=parsed[1])
+        await db.log_admin_action(message.from_user.id, "set_item_price", item_id, f"{new_c}c/{new_o}o")
+        item_prices = await db.get_all_item_prices()
+        await message.answer(
+            f"✅ <b>{item.label}</b> yangi narxi: <b>{format_price_pair(new_c, new_o)}</b>",
+            parse_mode="HTML",
+            reply_markup=admin_item_prices_kb(item_prices),
+        )
+        return
+
+    if action in ("pcase:normal", "pcase:olmos", "pclan"):
+        clean_num = raw.replace(",", "").replace("_", "")
+        if not clean_num.isdigit() or int(clean_num) <= 0:
+            await message.answer("❌ Musbat son kiriting (masalan: <code>500</code>).", parse_mode="HTML")
+            return
+        val = int(clean_num)
+        if action == "pcase:normal":
+            await db.set_case_prices(normal_coin=val)
+            await db.log_admin_action(message.from_user.id, "set_case_normal", details=f"{val} coin")
+            confirm = f"✅ Oddiy sandiq narxi: <b>{val:,} 💵 Xon Coin</b>"
+        elif action == "pcase:olmos":
+            await db.set_case_prices(olmos_case=val)
+            await db.log_admin_action(message.from_user.id, "set_case_olmos", details=f"{val} olmos")
+            confirm = f"✅ Olmos sandig'i narxi: <b>{val:,} 💎 Olmos</b>"
+        else:
+            await db.set_clan_create_price(val)
+            await db.log_admin_action(message.from_user.id, "set_clan_price", details=f"{val} coin")
+            confirm = f"✅ Klan ochish narxi: <b>{val:,} 💵 Xon Coin</b>"
+
+        nc, oc = await db.get_case_prices()
+        cp = await db.get_clan_create_price()
+        await message.answer(
+            confirm,
+            parse_mode="HTML",
+            reply_markup=admin_other_prices_kb(nc, oc, cp),
+        )
+        return
+
 
 # ---------------- MAINTENANCE, AUDIT LOG, PROMOS & BROADCAST CONFIRM ----------------
 
@@ -1506,4 +1587,184 @@ async def cb_admin_set_rates_prompt(cb: CallbackQuery, config: Config) -> None:
         "Misol: <code>450 300</code> (450 💵 = 1 💎 sotib olish, 1 💎 = 300 💵 sotish)",
         reply_markup=admin_cancel_input_kb(),
     )
+    await cb.answer()
+
+
+# ---------------- ADMIN UNIFIED PRICES MANAGER ----------------
+
+def parse_price_input(raw: str, *, default_is_olmos: bool = False) -> Optional[Tuple[int, int]]:
+    """Parse admin price input into (coin, olmos).
+
+    Supported formats:
+      - '1500' -> keeps item's current currency (coin or olmos)
+      - '1500 coin' / '1500 💵' -> (1500, 0)
+      - '50 olmos' / '50 💎' -> (0, 50)
+      - '1000 10' -> (1000, 10)
+    """
+    tokens = (raw or "").strip().split()
+    if not tokens or len(tokens) > 2:
+        return None
+    n1_str = tokens[0].replace(",", "").replace("_", "")
+    if not n1_str.isdigit():
+        return None
+    n1 = int(n1_str)
+
+    if len(tokens) == 1:
+        if n1 <= 0:
+            return None
+        return (0, n1) if default_is_olmos else (n1, 0)
+
+    t2 = tokens[1].lower()
+    if t2 in ("coin", "xon", "xon_coin", "pul", "💵"):
+        return (n1, 0) if n1 > 0 else None
+    if t2 in ("olmos", "diamond", "diamonds", "💎", "ol"):
+        return (0, n1) if n1 > 0 else None
+    n2_str = t2.replace(",", "").replace("_", "")
+    if n2_str.isdigit():
+        n2 = int(n2_str)
+        if n1 == 0 and n2 == 0:
+            return None
+        return (n1, n2)
+    return None
+
+
+@router.callback_query(F.data == "adm:prices")
+async def cb_admin_prices_hub(cb: CallbackQuery, db: Database, config: Config) -> None:
+    if not _is_admin_id(cb.from_user.id, config):
+        await cb.answer("❌ Faqat adminlar uchun!", show_alert=True)
+        return
+    nc, oc = await db.get_case_prices()
+    cp = await db.get_clan_create_price()
+    vip = await db.get_vip_price()
+    buy_r, sell_r = await db.get_exchange_rates()
+    text = (
+        "💰 <b>BARCHA NARXLAR BOSHQARUVI</b>\n\n"
+        f"• 📦 Oddiy sandiq: <b>{nc:,} 💵</b> · 💎 Olmos sandig'i: <b>{oc:,} 💎</b>\n"
+        f"• 🏰 Klan ochish: <b>{cp:,} 💵</b>\n"
+        f"• 👑 VIP (30 kun): <b>{vip:,} 💎</b>\n"
+        f"• 💱 Kurs: <b>{buy_r:,} 💵</b> sotib / <b>{sell_r:,} 💵</b> sotish\n\n"
+        "👇 Tahrirlash uchun bo'limni tanlang:"
+    )
+    await _safe_edit(cb, text, reply_markup=admin_prices_hub_kb())
+    await cb.answer()
+
+
+@router.callback_query(F.data == "adm:prices:heroes")
+async def cb_admin_prices_heroes(cb: CallbackQuery, db: Database, config: Config) -> None:
+    if not _is_admin_id(cb.from_user.id, config):
+        await cb.answer("❌ Faqat adminlar uchun!", show_alert=True)
+        return
+    hero_prices = await db.get_all_hero_prices()
+    await _safe_edit(
+        cb,
+        "🦸 <b>GEROYLAR NARXLARI</b>\n\nNarxini o'zgartirmoqchi bo'lgan geroyni bosing:",
+        reply_markup=admin_hero_prices_kb(hero_prices),
+    )
+    await cb.answer()
+
+
+@router.callback_query(F.data == "adm:prices:items")
+async def cb_admin_prices_items(cb: CallbackQuery, db: Database, config: Config) -> None:
+    if not _is_admin_id(cb.from_user.id, config):
+        await cb.answer("❌ Faqat adminlar uchun!", show_alert=True)
+        return
+    item_prices = await db.get_all_item_prices()
+    await _safe_edit(
+        cb,
+        "🛒 <b>BUYUMLAR NARXLARI</b>\n\nNarxini o'zgartirmoqchi bo'lgan buyumni bosing:",
+        reply_markup=admin_item_prices_kb(item_prices),
+    )
+    await cb.answer()
+
+
+@router.callback_query(F.data == "adm:prices:other")
+async def cb_admin_prices_other(cb: CallbackQuery, db: Database, config: Config) -> None:
+    if not _is_admin_id(cb.from_user.id, config):
+        await cb.answer("❌ Faqat adminlar uchun!", show_alert=True)
+        return
+    nc, oc = await db.get_case_prices()
+    cp = await db.get_clan_create_price()
+    await _safe_edit(
+        cb,
+        "📦 <b>SANDIQLAR VA KLAN NARXLARI</b>\n\nO'zgartirish uchun kerakli tugmani bosing:",
+        reply_markup=admin_other_prices_kb(nc, oc, cp),
+    )
+    await cb.answer()
+
+
+@router.callback_query(F.data == "adm:prices:reset")
+async def cb_admin_prices_reset(cb: CallbackQuery, db: Database, config: Config) -> None:
+    if not _is_admin_id(cb.from_user.id, config):
+        await cb.answer("❌ Faqat adminlar uchun!", show_alert=True)
+        return
+    await db.reset_all_custom_prices()
+    await db.log_admin_action(cb.from_user.id, "reset_prices")
+    await cb.answer("♻️ Barcha narxlar asl holatiga qaytarildi!", show_alert=True)
+    await cb_admin_prices_hub(cb, db, config)
+
+
+@router.callback_query(F.data.startswith("adm:phero:"))
+async def cb_admin_edit_hero_price(cb: CallbackQuery, db: Database, config: Config) -> None:
+    if not _is_admin_id(cb.from_user.id, config):
+        await cb.answer("❌ Faqat adminlar uchun!", show_alert=True)
+        return
+    hero_id = (cb.data or "").split(":")[2]
+    hero = get_hero(hero_id)
+    if hero is None:
+        await cb.answer("❌ Geroy topilmadi.", show_alert=True)
+        return
+    cur_c, cur_o = await db.get_hero_price(hero_id)
+    _pending_admin_action[cb.from_user.id] = f"phero:{hero_id}"
+    await _safe_edit(
+        cb,
+        f"🦸 <b>{hero.label}</b> — joriy narxi: <b>{format_price_pair(cur_c, cur_o)}</b>\n\n"
+        "Yangi narxni yuboring:\n"
+        "• <code>1500</code> — joriy valyutada\n"
+        "• <code>1500 coin</code> — faqat Xon Coin da\n"
+        "• <code>50 olmos</code> — faqat Olmos da",
+        reply_markup=admin_cancel_input_kb(),
+    )
+    await cb.answer()
+
+
+@router.callback_query(F.data.startswith("adm:pitem:"))
+async def cb_admin_edit_item_price(cb: CallbackQuery, db: Database, config: Config) -> None:
+    if not _is_admin_id(cb.from_user.id, config):
+        await cb.answer("❌ Faqat adminlar uchun!", show_alert=True)
+        return
+    item_id = (cb.data or "").split(":")[2]
+    item = get_item(item_id)
+    if item is None:
+        await cb.answer("❌ Buyum topilmadi.", show_alert=True)
+        return
+    cur_c, cur_o = await db.get_item_price(item_id)
+    _pending_admin_action[cb.from_user.id] = f"pitem:{item_id}"
+    await _safe_edit(
+        cb,
+        f"🛒 <b>{item.label}</b> — joriy narxi: <b>{format_price_pair(cur_c, cur_o)}</b>\n\n"
+        "Yangi narxni yuboring:\n"
+        "• <code>500</code> — joriy valyutada\n"
+        "• <code>500 coin</code> — faqat Xon Coin da\n"
+        "• <code>12 olmos</code> — faqat Olmos da",
+        reply_markup=admin_cancel_input_kb(),
+    )
+    await cb.answer()
+
+
+@router.callback_query(F.data.in_({"adm:pcase:normal", "adm:pcase:olmos", "adm:pclan"}))
+async def cb_admin_edit_other_price(cb: CallbackQuery, db: Database, config: Config) -> None:
+    if not _is_admin_id(cb.from_user.id, config):
+        await cb.answer("❌ Faqat adminlar uchun!", show_alert=True)
+        return
+    key = (cb.data or "")[len("adm:"):]
+    nc, oc = await db.get_case_prices()
+    cp = await db.get_clan_create_price()
+    _pending_admin_action[cb.from_user.id] = key
+    if key == "pcase:normal":
+        prompt = f"📦 <b>Oddiy sandiq</b> (hozir: {nc:,} 💵)\n\nYangi narxni 💵 Xon Coin da yuboring:"
+    elif key == "pcase:olmos":
+        prompt = f"💎 <b>Olmos sandig'i</b> (hozir: {oc:,} 💎)\n\nYangi narxni 💎 Olmos da yuboring:"
+    else:
+        prompt = f"🏰 <b>Klan ochish</b> (hozir: {cp:,} 💵)\n\nYangi narxni 💵 Xon Coin da yuboring:"
+    await _safe_edit(cb, prompt, reply_markup=admin_cancel_input_kb())
     await cb.answer()

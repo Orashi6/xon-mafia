@@ -26,6 +26,8 @@ class RoleId(str, Enum):
     SUICIDE = "suicide"
     BODYGUARD = "bodyguard"
     WIZARD = "wizard"
+    JOURNALIST = "journalist"
+    THIEF = "thief"
 
 
 @dataclass(frozen=True)
@@ -226,6 +228,32 @@ ROLES: Dict[RoleId, Role] = {
             "ishlamaydi va Komissar tekshiruvida Mafiya bo'lib ko'rinadi."
         ),
     ),
+    RoleId.JOURNALIST: Role(
+        id=RoleId.JOURNALIST,
+        name="Jurnalist",
+        emoji="📰",
+        faction=Faction.PEACEFUL,
+        can_deal_damage=False,
+        base_damage=0,
+        base_hp=100,
+        description=(
+            "Har kecha 2 ta o'yinchini solishtirasiz — ular bir jamoadami yoki har xil jamoadami "
+            "ekanini lichkada bilib olasiz! Geroyingiz bo'lsa, kechasi 🛡️ himoya olasiz."
+        ),
+    ),
+    RoleId.THIEF: Role(
+        id=RoleId.THIEF,
+        name="Qaroqchi",
+        emoji="🦊",
+        faction=Faction.MAFIA,
+        can_deal_damage=False,
+        base_damage=0,
+        base_hp=100,
+        description=(
+            "Mafiya razvedkachisi! Har kecha bir o'yinchining harakatini bloklaysiz va uning "
+            "aniq rolini bilib olasiz. Tungi Mafiya chatida ham qatnashasiz!"
+        ),
+    ),
 }
 
 
@@ -258,8 +286,10 @@ def build_role_pool(player_count: int) -> List[RoleId]:
         pool.append(RoleId.WIZARD)
     if player_count >= 13:
         pool.append(RoleId.KAMIKAZE)
+    if player_count >= 14:
+        pool.append(RoleId.JOURNALIST)
     if player_count >= 15:
-        pool.append(RoleId.MAFIA)
+        pool.append(RoleId.THIEF)
     if player_count >= 17:
         pool.append(RoleId.MAFIA)
 

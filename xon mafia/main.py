@@ -20,6 +20,7 @@ from bot.handlers import (
     admin_router,
     characters_router,
     chat_keeper_router,
+    clans_router,
     extras_router,
     game_actions_router,
     game_group_router,
@@ -54,6 +55,8 @@ async def set_bot_commands(bot: Bot, admin_ids: set[int]) -> None:
         BotCommand(command="bonus", description="Kunlik bonus"),
         BotCommand(command="top", description="Eng kuchli o'yinchilar"),
         BotCommand(command="gtop", description="Guruh reytingi (Top 10)"),
+        BotCommand(command="clan", description="Mening klanim / Klan yaratish"),
+        BotCommand(command="clantop", description="Eng kuchli klanlar (Top 10)"),
         BotCommand(command="rules", description="O'yin qoidalari"),
     ]
     await bot.set_my_commands(commands)
@@ -142,6 +145,7 @@ async def run() -> None:
 
     dp.include_router(admin_router)
     dp.include_router(payments_router)
+    dp.include_router(clans_router)
     dp.include_router(extras_router)
     dp.include_router(characters_router)
     dp.include_router(private_router)
