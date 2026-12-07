@@ -141,6 +141,8 @@ class GroupSettings:
     mode: str = "classic"  # "classic" | "fast"
     night_silence: bool = True
     dead_silence: bool = True
+    spectator_silence: bool = True
+    welcome_enabled: bool = True
     min_players: int = 4
 
 
@@ -323,6 +325,39 @@ POSTGRES_SCHEMA_STATEMENTS = [
         created_at TEXT NOT NULL
     )
     """,
+    """
+    CREATE TABLE IF NOT EXISTS group_members (
+        chat_id BIGINT NOT NULL,
+        user_id BIGINT NOT NULL,
+        full_name TEXT NOT NULL,
+        username TEXT,
+        last_seen_at TEXT NOT NULL,
+        PRIMARY KEY (chat_id, user_id)
+    )
+    """,
+    """
+    CREATE TABLE IF NOT EXISTS group_warns (
+        chat_id BIGINT NOT NULL,
+        user_id BIGINT NOT NULL,
+        count INTEGER NOT NULL DEFAULT 0,
+        last_reason TEXT NOT NULL DEFAULT '',
+        updated_at TEXT NOT NULL,
+        PRIMARY KEY (chat_id, user_id)
+    )
+    """,
+    """
+    CREATE TABLE IF NOT EXISTS group_stats (
+        chat_id BIGINT NOT NULL,
+        user_id BIGINT NOT NULL,
+        full_name TEXT NOT NULL,
+        games_played INTEGER NOT NULL DEFAULT 0,
+        wins INTEGER NOT NULL DEFAULT 0,
+        kills INTEGER NOT NULL DEFAULT 0,
+        PRIMARY KEY (chat_id, user_id)
+    )
+    """,
+    "CREATE INDEX IF NOT EXISTS idx_group_members_chat_seen ON group_members (chat_id, last_seen_at DESC)",
+    "CREATE INDEX IF NOT EXISTS idx_group_stats_rank ON group_stats (chat_id, wins DESC, games_played DESC)",
     "CREATE INDEX IF NOT EXISTS idx_users_username_lower ON users (LOWER(username))",
     "CREATE INDEX IF NOT EXISTS idx_transactions_user_id ON transactions (user_id)",
     "CREATE UNIQUE INDEX IF NOT EXISTS idx_star_payments_charge_id ON star_payments (charge_id) WHERE charge_id <> ''",
@@ -330,6 +365,8 @@ POSTGRES_SCHEMA_STATEMENTS = [
     "ALTER TABLE users ADD COLUMN IF NOT EXISTS vip_until TEXT",
     "ALTER TABLE users ADD COLUMN IF NOT EXISTS referred_by BIGINT",
     "ALTER TABLE users ADD COLUMN IF NOT EXISTS referral_rewarded INTEGER NOT NULL DEFAULT 0",
+    "ALTER TABLE group_settings ADD COLUMN IF NOT EXISTS spectator_silence INTEGER NOT NULL DEFAULT 1",
+    "ALTER TABLE group_settings ADD COLUMN IF NOT EXISTS welcome_enabled INTEGER NOT NULL DEFAULT 1",
 ]
 
 SQLITE_SCHEMA_SCRIPT = """
@@ -435,6 +472,37 @@ CREATE TABLE IF NOT EXISTS admin_audit_logs (
     created_at TEXT NOT NULL
 );
 
+CREATE TABLE IF NOT EXISTS group_members (
+    chat_id INTEGER NOT NULL,
+    user_id INTEGER NOT NULL,
+    full_name TEXT NOT NULL,
+    username TEXT,
+    last_seen_at TEXT NOT NULL,
+    PRIMARY KEY (chat_id, user_id)
+);
+
+CREATE TABLE IF NOT EXISTS group_warns (
+    chat_id INTEGER NOT NULL,
+    user_id INTEGER NOT NULL,
+    count INTEGER NOT NULL DEFAULT 0,
+    last_reason TEXT NOT NULL DEFAULT '',
+    updated_at TEXT NOT NULL,
+    PRIMARY KEY (chat_id, user_id)
+);
+
+CREATE TABLE IF NOT EXISTS group_stats (
+    chat_id INTEGER NOT NULL,
+    user_id INTEGER NOT NULL,
+    full_name TEXT NOT NULL,
+    games_played INTEGER NOT NULL DEFAULT 0,
+    wins INTEGER NOT NULL DEFAULT 0,
+    kills INTEGER NOT NULL DEFAULT 0,
+    PRIMARY KEY (chat_id, user_id)
+);
+
+CREATE INDEX IF NOT EXISTS idx_group_members_chat_seen ON group_members (chat_id, last_seen_at DESC);
+CREATE INDEX IF NOT EXISTS idx_group_stats_rank ON group_stats (chat_id, wins DESC, games_played DESC);
+
 CREATE UNIQUE INDEX IF NOT EXISTS idx_star_payments_charge_id ON star_payments (charge_id) WHERE charge_id <> '';
 """
 
@@ -461,6 +529,7 @@ class Database:
         self._cache_vip_price: Optional[int] = None
         self._cache_exchange_rates: Optional[Tuple[int, int]] = None
         self._cache_group_settings: Dict[int, GroupSettings] = {}
+        self._seen_group_members: set[tuple[int, int]] = set()
 
     @property
     def backend_label(self) -> str:
@@ -509,6 +578,16 @@ class Database:
             if "referral_rewarded" not in cols:
                 await self._sqlite_conn.execute(
                     "ALTER TABLE users ADD COLUMN referral_rewarded INTEGER NOT NULL DEFAULT 0"
+                )
+            cur_gs = await self._sqlite_conn.execute("PRAGMA table_info(group_settings)")
+            gs_cols = {r["name"] for r in await cur_gs.fetchall()}
+            if "spectator_silence" not in gs_cols:
+                await self._sqlite_conn.execute(
+                    "ALTER TABLE group_settings ADD COLUMN spectator_silence INTEGER NOT NULL DEFAULT 1"
+                )
+            if "welcome_enabled" not in gs_cols:
+                await self._sqlite_conn.execute(
+                    "ALTER TABLE group_settings ADD COLUMN welcome_enabled INTEGER NOT NULL DEFAULT 1"
                 )
             await self._sqlite_conn.commit()
             logger.info("Connected to local SQLite database: %s", self.target)
@@ -810,6 +889,34 @@ class Database:
             await self._log_tx(s, sender_id, currency, -amount, f"transfer_to:{receiver_id}")
             await self._log_tx(s, receiver_id, currency, amount, f"transfer_from:{sender_id}")
             return True, "O'tkazma muvaffaqiyatli amalga oshirildi!"
+
+    async def debit_balance(
+        self,
+        user_id: int,
+        currency: str,
+        amount: int,
+        reason: str = "debit",
+    ) -> Tuple[bool, str]:
+        """Atomically verify and deduct xon_coin or olmos without exposing balance."""
+        if currency not in ("xon_coin", "olmos") or amount <= 0:
+            return False, "Noto'g'ri miqdor yoki valyuta."
+        async with self._session(write=True) as s:
+            row = await s.fetchone(
+                "SELECT xon_coin, olmos FROM users WHERE user_id = ?",
+                user_id,
+            )
+            if row is None:
+                return False, "Profil topilmadi. Avval botda /start bosing."
+            bal = int(row[currency])
+            if bal < amount:
+                label = "💵 Xon Coin" if currency == "xon_coin" else "💎 Olmos"
+                return False, f"Hisobingizda yetarli {label} yo'q."
+            if currency == "xon_coin":
+                await s.execute("UPDATE users SET xon_coin = xon_coin - ? WHERE user_id = ?", amount, user_id)
+            else:
+                await s.execute("UPDATE users SET olmos = olmos - ? WHERE user_id = ?", amount, user_id)
+            await self._log_tx(s, user_id, currency, -amount, reason)
+            return True, "OK"
 
     async def get_exchange_rates(self) -> Tuple[int, int]:
         """Return (olmos_buy_price_coin, olmos_sell_price_coin)."""
@@ -1989,7 +2096,10 @@ class Database:
             return cached
         async with self._session() as s:
             row = await s.fetchone(
-                "SELECT chat_id, mode, night_silence, dead_silence, min_players FROM group_settings WHERE chat_id = ?",
+                """
+                SELECT chat_id, mode, night_silence, dead_silence, spectator_silence, welcome_enabled, min_players
+                FROM group_settings WHERE chat_id = ?
+                """,
                 chat_id,
             )
         if row is None:
@@ -2000,6 +2110,8 @@ class Database:
                 mode=str(row["mode"]),
                 night_silence=bool(int(row["night_silence"])),
                 dead_silence=bool(int(row["dead_silence"])),
+                spectator_silence=bool(int(row.get("spectator_silence", 1))),
+                welcome_enabled=bool(int(row.get("welcome_enabled", 1))),
                 min_players=max(4, min(10, int(row["min_players"]))),
             )
         self._cache_group_settings[chat_id] = gs
@@ -2012,29 +2124,39 @@ class Database:
         mode: Optional[str] = None,
         night_silence: Optional[bool] = None,
         dead_silence: Optional[bool] = None,
+        spectator_silence: Optional[bool] = None,
+        welcome_enabled: Optional[bool] = None,
         min_players: Optional[int] = None,
     ) -> GroupSettings:
         cur = await self.get_group_settings(chat_id)
         new_mode = mode if mode in ("classic", "fast") else cur.mode
         new_night = cur.night_silence if night_silence is None else night_silence
         new_dead = cur.dead_silence if dead_silence is None else dead_silence
+        new_spec = cur.spectator_silence if spectator_silence is None else spectator_silence
+        new_welc = cur.welcome_enabled if welcome_enabled is None else welcome_enabled
         new_min = max(4, min(10, min_players)) if min_players is not None else cur.min_players
 
         async with self._session(write=True) as s:
             await s.execute(
                 """
-                INSERT INTO group_settings (chat_id, mode, night_silence, dead_silence, min_players)
-                VALUES (?, ?, ?, ?, ?)
+                INSERT INTO group_settings (
+                    chat_id, mode, night_silence, dead_silence, spectator_silence, welcome_enabled, min_players
+                )
+                VALUES (?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT(chat_id) DO UPDATE SET
                     mode = EXCLUDED.mode,
                     night_silence = EXCLUDED.night_silence,
                     dead_silence = EXCLUDED.dead_silence,
+                    spectator_silence = EXCLUDED.spectator_silence,
+                    welcome_enabled = EXCLUDED.welcome_enabled,
                     min_players = EXCLUDED.min_players
                 """,
                 chat_id,
                 new_mode,
                 1 if new_night else 0,
                 1 if new_dead else 0,
+                1 if new_spec else 0,
+                1 if new_welc else 0,
                 new_min,
             )
         gs = GroupSettings(
@@ -2042,6 +2164,8 @@ class Database:
             mode=new_mode,
             night_silence=new_night,
             dead_silence=new_dead,
+            spectator_silence=new_spec,
+            welcome_enabled=new_welc,
             min_players=new_min,
         )
         self._cache_group_settings[chat_id] = gs
@@ -2210,3 +2334,177 @@ class Database:
             await s.execute("UPDATE users SET olmos = olmos + 45 WHERE user_id = ?", user_id)
             await self._log_tx(s, user_id, "olmos", 45, "case_prize:dup_epic_hero")
             return True, f"💎 <b>Olmos sandig'i ochildi!</b>\n\n💎 {hero.label} max darajada -> <b>+45 💎 Olmos</b>!"
+
+
+    # ---------------- GROUP MEMBERS (FOR /tag / @all) ----------------
+
+    async def record_group_member(
+        self,
+        chat_id: int,
+        user_id: int,
+        full_name: str,
+        username: Optional[str] = None,
+        *,
+        force: bool = False,
+    ) -> None:
+        key = (chat_id, user_id)
+        if not force and key in self._seen_group_members:
+            return
+        clean_name = (full_name or f"Player {user_id}").strip()[:64]
+        clean_user = username.lstrip("@") if username else None
+        async with self._session(write=True) as s:
+            await s.execute(
+                """
+                INSERT INTO group_members (chat_id, user_id, full_name, username, last_seen_at)
+                VALUES (?, ?, ?, ?, ?)
+                ON CONFLICT(chat_id, user_id) DO UPDATE SET
+                    full_name = EXCLUDED.full_name,
+                    username = EXCLUDED.username,
+                    last_seen_at = EXCLUDED.last_seen_at
+                """,
+                chat_id,
+                user_id,
+                clean_name,
+                clean_user,
+                self._now_iso(),
+            )
+        if len(self._seen_group_members) > 10000:
+            self._seen_group_members.clear()
+        self._seen_group_members.add(key)
+
+    async def get_group_members(self, chat_id: int, limit: int = 100) -> List[Tuple[int, str]]:
+        async with self._session() as s:
+            rows = await s.fetchall(
+                """
+                SELECT user_id, full_name
+                FROM group_members
+                WHERE chat_id = ?
+                ORDER BY last_seen_at DESC
+                LIMIT ?
+                """,
+                chat_id,
+                limit,
+            )
+        return [(int(r["user_id"]), str(r["full_name"])) for r in rows]
+
+    # ---------------- GROUP WARNS (.warn / .unwarn / .warns) ----------------
+
+    async def add_warn(self, chat_id: int, user_id: int, reason: str = "") -> int:
+        clean_reason = (reason or "").strip()[:160]
+        now_iso = self._now_iso()
+        async with self._session(write=True) as s:
+            await s.execute(
+                """
+                INSERT INTO group_warns (chat_id, user_id, count, last_reason, updated_at)
+                VALUES (?, ?, 1, ?, ?)
+                ON CONFLICT(chat_id, user_id) DO UPDATE SET
+                    count = group_warns.count + 1,
+                    last_reason = EXCLUDED.last_reason,
+                    updated_at = EXCLUDED.updated_at
+                """,
+                chat_id,
+                user_id,
+                clean_reason,
+                now_iso,
+            )
+            row = await s.fetchone(
+                "SELECT count FROM group_warns WHERE chat_id = ? AND user_id = ?",
+                chat_id,
+                user_id,
+            )
+        return int(row["count"]) if row else 1
+
+    async def remove_warn(self, chat_id: int, user_id: int) -> int:
+        now_iso = self._now_iso()
+        async with self._session(write=True) as s:
+            row = await s.fetchone(
+                "SELECT count FROM group_warns WHERE chat_id = ? AND user_id = ?",
+                chat_id,
+                user_id,
+            )
+            current = int(row["count"]) if row else 0
+            new_count = max(0, current - 1)
+            if row is not None:
+                await s.execute(
+                    "UPDATE group_warns SET count = ?, updated_at = ? WHERE chat_id = ? AND user_id = ?",
+                    new_count,
+                    now_iso,
+                    chat_id,
+                    user_id,
+                )
+        return new_count
+
+    async def reset_warns(self, chat_id: int, user_id: int) -> None:
+        now_iso = self._now_iso()
+        async with self._session(write=True) as s:
+            await s.execute(
+                "UPDATE group_warns SET count = 0, last_reason = '', updated_at = ? WHERE chat_id = ? AND user_id = ?",
+                now_iso,
+                chat_id,
+                user_id,
+            )
+
+    async def get_warns(self, chat_id: int, user_id: int) -> int:
+        async with self._session() as s:
+            row = await s.fetchone(
+                "SELECT count FROM group_warns WHERE chat_id = ? AND user_id = ?",
+                chat_id,
+                user_id,
+            )
+        return int(row["count"]) if row else 0
+
+    # ---------------- GROUP LEADERBOARD (/gtop) ----------------
+
+    async def record_group_game_result(
+        self,
+        chat_id: int,
+        user_id: int,
+        full_name: str,
+        *,
+        won: bool,
+        kills: int = 0,
+    ) -> None:
+        clean_name = (full_name or f"Player {user_id}").strip()[:64]
+        win_inc = 1 if won else 0
+        kill_inc = max(0, int(kills))
+        async with self._session(write=True) as s:
+            await s.execute(
+                """
+                INSERT INTO group_stats (chat_id, user_id, full_name, games_played, wins, kills)
+                VALUES (?, ?, ?, 1, ?, ?)
+                ON CONFLICT(chat_id, user_id) DO UPDATE SET
+                    full_name = EXCLUDED.full_name,
+                    games_played = group_stats.games_played + 1,
+                    wins = group_stats.wins + EXCLUDED.wins,
+                    kills = group_stats.kills + EXCLUDED.kills
+                """,
+                chat_id,
+                user_id,
+                clean_name,
+                win_inc,
+                kill_inc,
+            )
+
+    async def get_group_leaderboard(self, chat_id: int, limit: int = 10) -> List[Dict[str, Any]]:
+        async with self._session() as s:
+            rows = await s.fetchall(
+                """
+                SELECT user_id, full_name, games_played, wins, kills
+                FROM group_stats
+                WHERE chat_id = ?
+                ORDER BY wins DESC, games_played DESC, kills DESC
+                LIMIT ?
+                """,
+                chat_id,
+                limit,
+            )
+        return [
+            {
+                "user_id": int(r["user_id"]),
+                "full_name": str(r["full_name"]),
+                "games_played": int(r["games_played"]),
+                "wins": int(r["wins"]),
+                "kills": int(r["kills"]),
+            }
+            for r in rows
+        ]

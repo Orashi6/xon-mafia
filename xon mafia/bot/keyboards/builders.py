@@ -635,10 +635,14 @@ def group_settings_kb(gs: GroupSettings) -> InlineKeyboardMarkup:
     mode_lbl = "⚡ Rejim: Tezkor" if gs.mode == "fast" else "🎩 Rejim: Klassik"
     night_lbl = "🔇 Tungi sukunat: ON" if gs.night_silence else "🔊 Tungi sukunat: OFF"
     dead_lbl = "🔇 O'liklar sukuti: ON" if gs.dead_silence else "🔊 O'liklar sukuti: OFF"
+    spec_lbl = "🤐 Tomoshabin sukuti: ON" if gs.spectator_silence else "🗣️ Tomoshabin sukuti: OFF"
+    welc_lbl = "👋 Welcome: ON" if gs.welcome_enabled else "👋 Welcome: OFF"
     kb = InlineKeyboardBuilder()
     kb.row(InlineKeyboardButton(text=mode_lbl, callback_data=f"gset:{gs.chat_id}:mode"))
     kb.row(InlineKeyboardButton(text=night_lbl, callback_data=f"gset:{gs.chat_id}:night"))
     kb.row(InlineKeyboardButton(text=dead_lbl, callback_data=f"gset:{gs.chat_id}:dead"))
+    kb.row(InlineKeyboardButton(text=spec_lbl, callback_data=f"gset:{gs.chat_id}:spec"))
+    kb.row(InlineKeyboardButton(text=welc_lbl, callback_data=f"gset:{gs.chat_id}:welc"))
     kb.row(
         InlineKeyboardButton(
             text=f"👥 Min o'yinchilar: {gs.min_players} (o'zgartirish)",

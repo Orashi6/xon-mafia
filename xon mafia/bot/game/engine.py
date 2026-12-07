@@ -3,7 +3,9 @@ from __future__ import annotations
 import asyncio
 import logging
 import random
+import time
 from collections import Counter
+from html import escape
 from typing import Dict, List, Optional, Tuple
 
 from aiogram import Bot
@@ -28,6 +30,7 @@ from bot.keyboards.builders import (
 from bot.models.roles import Faction, RoleId, distribute_roles, get_role
 
 logger = logging.getLogger(__name__)
+LAST_WILL_DURATION = 45
 
 
 class GameManager:
@@ -206,6 +209,7 @@ class GameManager:
                 mode=gs.mode,
                 night_silence=gs.night_silence,
                 dead_silence=gs.dead_silence,
+                spectator_silence=gs.spectator_silence,
                 min_players=gs.min_players,
             )
             self.games[chat_id] = game
@@ -245,9 +249,10 @@ class GameManager:
         profile = await self.db.ensure_user(user_id, full_name, username)
         if profile.is_banned:
             return False, "🚫 Siz admin tomonidan bloklangansiz va o'yinlarga qo'shila olmaysiz."
-        active_hero, items = await asyncio.gather(
+        active_hero, items, _ = await asyncio.gather(
             self.db.get_active_hero(user_id),
             self.db.get_user_items(user_id),
+            self.db.record_group_member(chat_id, user_id, full_name, username),
         )
 
         player = PlayerState(
@@ -302,6 +307,7 @@ class GameManager:
         if game is None:
             return False, "❌ Bu guruhda faol o'yin yo'q."
         game.phase = GamePhase.FINISHED
+        game.last_will_deadlines.clear()
         await self._clear_reply_markup(chat_id, game.lobby_message_id)
         await self._unpin_message(chat_id, game.lobby_message_id)
         await self._clear_reply_markup(chat_id, game.lynch_message_id)
@@ -539,6 +545,48 @@ class GameManager:
 
         label = "👍 Osilsin" if hang else "👎 Qolsin"
         return True, f"Ovozingiz: {label}", yes_c, no_c
+
+    async def open_last_will(self, game: GameState, dead_players: List[PlayerState]) -> None:
+        """Give newly eliminated players a 45-second DM window to send one last word to the group."""
+        if not dead_players or game.phase == GamePhase.FINISHED or game.check_winner() is not None:
+            return
+        deadline = time.monotonic() + LAST_WILL_DURATION
+        prompt = (
+            "🪦 <b>Siz o'yindan chiqdingiz!</b>\n\n"
+            f"🗣️ <b>{LAST_WILL_DURATION} soniya</b> ichida shu yerga 1 ta qisqa "
+            "\"oxirgi so'z\" yozishingiz mumkin — u guruhda e'lon qilinadi."
+        )
+        tasks = []
+        for p in dead_players:
+            game.last_will_deadlines[p.user_id] = deadline
+            tasks.append(self._send_dm(p.user_id, prompt))
+        if tasks:
+            await asyncio.gather(*tasks)
+
+    async def submit_last_will(self, user_id: int, text: str) -> Tuple[bool, str]:
+        """Publish a dead player's last will to the group if within the 45-second window."""
+        now = time.monotonic()
+        clean = " ".join((text or "").strip().split())[:200]
+        if not clean:
+            return False, ""
+        for game in self.games.values():
+            if game.phase == GamePhase.FINISHED:
+                continue
+            deadline = game.last_will_deadlines.get(user_id)
+            if deadline is None:
+                continue
+            game.last_will_deadlines.pop(user_id, None)
+            if now > deadline:
+                return True, "⏳ Oxirgi so'z uchun 45 soniya muddat tugagan."
+            player = game.players.get(user_id)
+            if player is None:
+                return False, ""
+            await self._send_group(
+                game.chat_id,
+                f"🪦 <b>Oxirgi so'z</b> — {player.mention_html}:\n<i>«{escape(clean)}»</i>",
+            )
+            return True, "✅ Oxirgi so'zingiz guruhda e'lon qilindi."
+        return False, ""
 
     # ---------------- CORE GAME LOOP ----------------
 
@@ -1155,6 +1203,7 @@ class GameManager:
 
     async def _finish_game(self, game: GameState, winner_side: str) -> None:
         game.phase = GamePhase.FINISHED
+        game.last_will_deadlines.clear()
 
         banner_map = {
             "peaceful": "👨🏼 <b>Tinch aholi g'alaba qozondi!</b>",
@@ -1197,6 +1246,13 @@ class GameManager:
                 damage_blocked=p.damage_blocked,
                 reward_coin=coin_reward,
                 reward_olmos=olmos_reward,
+            )
+            await self.db.record_group_game_result(
+                game.chat_id,
+                p.user_id,
+                p.full_name,
+                won=won,
+                kills=p.kills,
             )
             if ref_payout is not None:
                 ref_notifications.append((ref_payout[0], ref_payout[1], ref_payout[2], p.full_name))
@@ -1307,6 +1363,7 @@ class GameManager:
                 await self._wait_event(night_event, night_dur)
 
                 # -------- MORNING (SEPARATE MESSAGES PER EVENT) --------
+                alive_before_night = {p.user_id for p in game.alive_players()}
                 morning_reports = await self.resolve_night(game)
                 await self._send_group(
                     game.chat_id,
@@ -1322,6 +1379,12 @@ class GameManager:
                     await self._finish_game(game, winner)
                     return
 
+                night_dead = [
+                    p for uid, p in game.players.items()
+                    if uid in alive_before_night and not p.alive
+                ]
+                await self.open_last_will(game, night_dead)
+
                 if self.bot is not None:
                     await asyncio.sleep(0.2)
                 await self._send_group(game.chat_id, self.format_alive_list(game))
@@ -1336,12 +1399,19 @@ class GameManager:
                 await asyncio.sleep(day_dur)
 
                 # -------- VOTING & LYNCH --------
+                alive_before_vote = {p.user_id for p in game.alive_players()}
                 await self._run_day_voting(game)
 
                 winner = game.check_winner()
                 if winner is not None:
                     await self._finish_game(game, winner)
                     return
+
+                day_dead = [
+                    p for uid, p in game.players.items()
+                    if uid in alive_before_vote and not p.alive
+                ]
+                await self.open_last_will(game, day_dead)
 
         except asyncio.CancelledError:
             logger.info("Game loop cancelled for chat %s", game.chat_id)

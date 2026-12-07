@@ -250,3 +250,191 @@ def test_admin_configurable_exchange_rates(tmp_path: Path):
             await db.close()
 
     _run(scenario())
+
+
+def test_group_member_tracking_and_tag_batches(tmp_path: Path):
+    from bot.handlers.game_group import TAG_ALL_RE, build_tag_batches
+
+    async def scenario():
+        cfg = Config(bot_token="test", database_path=str(tmp_path / "tag.db"))
+        db = Database(cfg.database_path, cfg)
+        await db.init()
+        try:
+            for uid in range(1, 9):
+                await db.record_group_member(-10077, uid, f"User{uid}", f"u{uid}")
+
+            # Duplicate call hits in-memory cache cleanly
+            await db.record_group_member(-10077, 1, "User1", "u1")
+
+            members = await db.get_group_members(-10077, limit=100)
+            assert len(members) == 8
+
+            # Exclude caller (1) and already-joined lobby player (2) -> 6 left -> batches of 5 + 1
+            batches = build_tag_batches(members, exclude_ids={1, 2}, batch_size=5)
+            assert len(batches) == 2
+            assert len(batches[0]) == 5
+            assert len(batches[1]) == 1
+            all_tagged = {uid for batch in batches for uid, _ in batch}
+            assert all_tagged == {3, 4, 5, 6, 7, 8}
+
+            assert TAG_ALL_RE.match("@all") is not None
+            assert TAG_ALL_RE.match("@all O'yinga kiringlar!") is not None
+            assert TAG_ALL_RE.match("salom @all") is None
+        finally:
+            await db.close()
+
+    _run(scenario())
+
+
+def test_warns_group_leaderboard_spectator_silence_and_welcome(tmp_path: Path):
+    from bot.handlers.chat_keeper import DOT_CMD_RE
+
+    async def scenario():
+        cfg = Config(bot_token="test", database_path=str(tmp_path / "grp_ext.db"))
+        db = Database(cfg.database_path, cfg)
+        await db.init()
+        try:
+            # 1. DOT_CMD_RE matches warn/unwarn/warns
+            assert DOT_CMD_RE.match(".warn spam tashladi") is not None
+            assert DOT_CMD_RE.match(".unwarn") is not None
+            assert DOT_CMD_RE.match(".warns") is not None
+
+            # 2. Warns lifecycle: 0 -> 1 -> 2 -> 3 -> reset -> 0, plus remove_warn
+            assert await db.get_warns(-10088, 50) == 0
+            assert await db.add_warn(-10088, 50, "Spam") == 1
+            assert await db.add_warn(-10088, 50, "Haqorat") == 2
+            assert await db.remove_warn(-10088, 50) == 1
+            assert await db.add_warn(-10088, 50, "Reklama") == 2
+            assert await db.add_warn(-10088, 50, "Yana reklama") == 3
+            await db.reset_warns(-10088, 50)
+            assert await db.get_warns(-10088, 50) == 0
+            assert await db.remove_warn(-10088, 50) == 0
+
+            # 3. Group leaderboard ordering & per-chat isolation
+            await db.record_group_game_result(-10088, 1, "Ali", won=True, kills=2)
+            await db.record_group_game_result(-10088, 1, "Ali", won=True, kills=1)
+            await db.record_group_game_result(-10088, 2, "Vali", won=True, kills=4)
+            await db.record_group_game_result(-10088, 3, "Soli", won=False, kills=0)
+            await db.record_group_game_result(-10099, 9, "OtherChat", won=True, kills=5)
+
+            top = await db.get_group_leaderboard(-10088, limit=10)
+            assert [r["user_id"] for r in top] == [1, 2, 3]
+            assert top[0]["wins"] == 2 and top[0]["games_played"] == 2 and top[0]["kills"] == 3
+            assert top[1]["wins"] == 1 and top[1]["kills"] == 4
+
+            # 4. GroupSettings spectator_silence & welcome_enabled defaults + persistence + GameState snapshot
+            gs_def = await db.get_group_settings(-10088)
+            assert gs_def.spectator_silence is True and gs_def.welcome_enabled is True
+
+            gs_upd = await db.update_group_settings(
+                -10088,
+                spectator_silence=False,
+                welcome_enabled=False,
+            )
+            assert gs_upd.spectator_silence is False and gs_upd.welcome_enabled is False
+
+            # Clear in-memory cache and re-read from DB to verify SQLite persistence
+            db._cache_group_settings.clear()
+            gs_reloaded = await db.get_group_settings(-10088)
+            assert gs_reloaded.spectator_silence is False and gs_reloaded.welcome_enabled is False
+
+            gm = GameManager(bot=None, db=db, config=cfg)
+            await db.ensure_user(1, "Ali")
+            ok_lob, _ = await gm.create_lobby(-10088, 1, "Ali")
+            assert ok_lob is True
+            assert gm.get_game(-10088).spectator_silence is False
+            await gm.stop_game(-10088)
+        finally:
+            await db.close()
+
+    _run(scenario())
+
+
+def test_drop_last_will_45s_and_lock_unlock(tmp_path: Path):
+    import time as _time
+    from bot.game.engine import LAST_WILL_DURATION
+    from bot.handlers.chat_keeper import DOT_CMD_RE
+    from bot.handlers.game_group import parse_drop_args, split_drop_shares
+
+    assert LAST_WILL_DURATION == 45
+    assert DOT_CMD_RE.match(".lock") is not None
+    assert DOT_CMD_RE.match(".lock 10 daqiqa tanaffus") is not None
+    assert DOT_CMD_RE.match(".unlock") is not None
+
+    # /drop parsing & fair share splitting
+    assert parse_drop_args("500")[0] == (500, "xon_coin", 5)
+    assert parse_drop_args("500 10")[0] == (500, "xon_coin", 10)
+    assert parse_drop_args("10 olmos 2")[0] == (10, "olmos", 2)
+    assert parse_drop_args("3 💎")[0] == (3, "olmos", 3)
+    assert parse_drop_args("5")[0] is None  # min 10 coin
+    assert parse_drop_args("50 30")[0] is None  # max 20 winners
+    assert parse_drop_args("10 15")[0] is None  # amount < winners
+
+    assert split_drop_shares(500, 5) == [100, 100, 100, 100, 100]
+    assert split_drop_shares(10, 3) == [4, 3, 3]
+    assert sum(split_drop_shares(97, 7)) == 97
+
+    async def scenario():
+        cfg = Config(bot_token="test", database_path=str(tmp_path / "drop_lw.db"))
+        db = Database(cfg.database_path, cfg)
+        await db.init()
+        try:
+            await db.ensure_user(1, "Rich")
+            await db.add_balance(1, coin=500, olmos=5)
+            before = await db.get_user(1)
+
+            ok1, _ = await db.debit_balance(1, "xon_coin", 300, reason="group_drop")
+            assert ok1 is True
+            assert (await db.get_user(1)).xon_coin == before.xon_coin - 300
+
+            ok_fail, err_msg = await db.debit_balance(1, "olmos", 999999, reason="group_drop")
+            assert ok_fail is False
+            assert str(before.olmos) not in err_msg  # privacy: never leak balance
+
+            # Last Will 45s flow
+            gm = GameManager(bot=None, db=db, config=cfg)
+            group_msgs = []
+            dm_msgs = []
+
+            async def fake_group(chat_id, text, reply_markup=None):
+                group_msgs.append((chat_id, text))
+                return None
+
+            async def fake_dm(uid, text, reply_markup=None):
+                dm_msgs.append((uid, text))
+                return True
+
+            gm._send_group = fake_group
+            gm._send_dm = fake_dm
+
+            game = GameState(chat_id=-10055, creator_id=1, phase=GamePhase.DAY, day_number=1)
+            game.players = {
+                1: PlayerState(user_id=1, full_name="Don", role_id=RoleId.DON, alive=True),
+                2: PlayerState(user_id=2, full_name="Civ1", role_id=RoleId.CIVILIAN, alive=True),
+                3: PlayerState(user_id=3, full_name="Civ2", role_id=RoleId.CIVILIAN, alive=True),
+                4: PlayerState(user_id=4, full_name="Victim", role_id=RoleId.COMMISSAR, alive=False),
+            }
+            gm.games[-10055] = game
+
+            await gm.open_last_will(game, [game.players[4]])
+            assert 4 in game.last_will_deadlines
+            assert any("45 soniya" in txt for uid, txt in dm_msgs if uid == 4)
+
+            handled, reply = await gm.submit_last_will(4, "1-raqam Don! Uni osinglar!")
+            assert handled is True and "e'lon qilindi" in reply
+            assert any("Oxirgi so'z" in txt and "1-raqam Don" in txt for _, txt in group_msgs)
+
+            # Second last will must be ignored
+            handled2, _ = await gm.submit_last_will(4, "Yana bir xabar")
+            assert handled2 is False
+
+            # Expired last will must not post to group
+            game.last_will_deadlines[4] = _time.monotonic() - 1.0
+            before_cnt = len(group_msgs)
+            handled3, reply3 = await gm.submit_last_will(4, "Kech qoldim")
+            assert handled3 is True and "tugagan" in reply3
+            assert len(group_msgs) == before_cnt
+        finally:
+            await db.close()
+
+    _run(scenario())

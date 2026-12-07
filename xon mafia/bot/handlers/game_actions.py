@@ -188,7 +188,7 @@ async def cb_lynch_vote(cb: CallbackQuery, game_manager: GameManager) -> None:
             pass
 
 
-# ---------------- NIGHT MAFIA SECRET CHAT ----------------
+# ---------------- LAST WILL (45s) & NIGHT MAFIA SECRET CHAT ----------------
 
 @router.message(
     F.chat.type == "private",
@@ -198,6 +198,15 @@ async def cb_lynch_vote(cb: CallbackQuery, game_manager: GameManager) -> None:
 async def on_mafia_night_chat(message: Message, game_manager: GameManager) -> None:
     if message.from_user is None or not message.text:
         return
+    lw_handled, lw_reply = await game_manager.submit_last_will(message.from_user.id, message.text)
+    if lw_handled:
+        if lw_reply:
+            try:
+                await message.reply(lw_reply)
+            except TelegramAPIError:
+                pass
+        return
+
     relayed = await game_manager.relay_mafia_chat(message.from_user.id, message.text)
     if relayed:
         try:

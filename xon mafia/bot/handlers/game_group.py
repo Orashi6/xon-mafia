@@ -1,17 +1,170 @@
 from __future__ import annotations
 
+import asyncio
+from dataclasses import dataclass, field
+import re
+import secrets
+import time
+from html import escape
+from typing import Dict, List, Optional, Set, Tuple
+
 from aiogram import F, Router
 from aiogram.exceptions import TelegramAPIError
-from aiogram.filters import Command
-from aiogram.types import CallbackQuery, Message
+from aiogram.filters import Command, CommandObject
+from aiogram.types import CallbackQuery, InlineKeyboardButton, InlineKeyboardMarkup, Message
 
 from bot.config import Config
 from bot.database import Database, GroupSettings
 from bot.game.engine import GameManager
 from bot.game.state import GamePhase
-from bot.keyboards.builders import group_settings_kb
+from bot.keyboards.builders import group_settings_kb, lobby_kb
 
 router = Router(name="game_group")
+
+TAG_ALL_RE = re.compile(r"^@all(?:\s+(.*))?$", re.IGNORECASE | re.DOTALL)
+TAG_COOLDOWN_SECONDS = 60.0
+TAG_BATCH_SIZE = 5
+WELCOME_AUTO_DELETE_SECONDS = 30
+DROP_EXPIRE_SECONDS = 300
+DROP_MAX_WINNERS = 20
+_tag_cooldowns: Dict[int, float] = {}
+_active_tag_tasks: Dict[int, asyncio.Task] = {}
+
+
+@dataclass
+class ActiveDrop:
+    drop_id: str
+    chat_id: int
+    creator_id: int
+    creator_name: str
+    currency: str  # "xon_coin" | "olmos"
+    total_amount: int
+    shares: List[int]
+    claimed: List[Tuple[int, str, int]] = field(default_factory=list)
+    claimed_ids: Set[int] = field(default_factory=set)
+    closed: bool = False
+    lock: asyncio.Lock = field(default_factory=asyncio.Lock)
+    message_id: Optional[int] = None
+    expire_task: Optional[asyncio.Task] = None
+
+
+_active_drops: Dict[str, ActiveDrop] = {}
+
+
+def parse_drop_args(args_str: str) -> Tuple[Optional[Tuple[int, str, int]], str]:
+    """Parse '/drop <amount> [olmos|coin] [winners]' arguments.
+
+    Returns ((amount, currency, winners), '') on success or (None, error_message).
+    """
+    tokens = (args_str or "").strip().split()
+    if not tokens:
+        return None, (
+            "🎁 <b>Sovg'a tarqatish</b>\n\n"
+            "• <code>/drop 500</code> — 500 💵 (5 kishiga)\n"
+            "• <code>/drop 500 10</code> — 500 💵 (10 kishiga)\n"
+            "• <code>/drop 10 olmos 2</code> — 10 💎 (2 kishiga)"
+        )
+
+    currency = "xon_coin"
+    currency_set = False
+    nums: List[int] = []
+    olmos_words = {"olmos", "diamond", "diamonds", "💎", "ol"}
+    coin_words = {"coin", "xon", "xon_coin", "pul", "💵"}
+
+    for tok in tokens:
+        low = tok.lower()
+        clean_num = low.replace(",", "").replace("_", "")
+        if clean_num.isdigit():
+            nums.append(int(clean_num))
+        elif low in olmos_words and not currency_set:
+            currency = "olmos"
+            currency_set = True
+        elif low in coin_words and not currency_set:
+            currency = "xon_coin"
+            currency_set = True
+        else:
+            return None, "❌ Noto'g'ri format. Masalan: <code>/drop 500</code> yoki <code>/drop 10 olmos 2</code>"
+
+    if not nums or len(nums) > 2:
+        return None, "❌ Miqdor kiriting. Masalan: <code>/drop 500</code> yoki <code>/drop 500 5</code>"
+
+    amount = nums[0]
+    min_amount = 1 if currency == "olmos" else 10
+    if amount < min_amount:
+        label = "💎 Olmos" if currency == "olmos" else "💵 Xon Coin"
+        return None, f"❌ Minimal tarqatish miqdori: <b>{min_amount} {label}</b>."
+
+    winners = nums[1] if len(nums) == 2 else min(5, amount)
+    if winners < 1 or winners > DROP_MAX_WINNERS:
+        return None, f"❌ O'rinlar soni 1 dan {DROP_MAX_WINNERS} gacha bo'lishi kerak."
+    if amount < winners:
+        return None, "❌ Miqdor g'oliblar sonidan kam bo'lmasligi kerak."
+
+    return (amount, currency, winners), ""
+
+
+def split_drop_shares(amount: int, winners: int) -> List[int]:
+    base, rem = divmod(amount, winners)
+    return [base + (1 if i < rem else 0) for i in range(winners)]
+
+
+def _drop_currency_meta(currency: str) -> Tuple[str, str]:
+    if currency == "olmos":
+        return "💎", "Olmos"
+    return "💵", "Xon Coin"
+
+
+def _render_drop_text(drop: ActiveDrop, *, expired: bool = False) -> str:
+    emoji, name = _drop_currency_meta(drop.currency)
+    creator_link = f'<a href="tg://user?id={drop.creator_id}">{escape(drop.creator_name)}</a>'
+    total_slots = len(drop.shares)
+    claimed_cnt = len(drop.claimed)
+
+    lines = [
+        "🎁 <b>SOVG'A TARQATISH!</b>\n",
+        f"👤 Kimdan: {creator_link}",
+        f"💰 Jami: <b>{drop.total_amount:,} {emoji} {name}</b>",
+        f"👥 O'rinlar: <b>{claimed_cnt} / {total_slots}</b>",
+    ]
+    if drop.claimed:
+        lines.append("")
+        lines.append("✅ <b>Olganlar:</b>")
+        for uid, uname, share in drop.claimed:
+            ulink = f'<a href="tg://user?id={uid}">{escape(uname)}</a>'
+            lines.append(f"• {ulink} (+{share:,} {emoji})")
+
+    if expired:
+        lines.append("\n⌛ <i>Muddat tugadi · Qoldiq egasiga qaytarildi.</i>")
+    elif drop.closed:
+        lines.append("\n🎉 <b>Barcha sovg'alar tarqatildi!</b>")
+    return "\n".join(lines)
+
+
+def _drop_claim_kb(drop: ActiveDrop) -> Optional[InlineKeyboardMarkup]:
+    remaining = len(drop.shares) - len(drop.claimed)
+    if drop.closed or remaining <= 0:
+        return None
+    return InlineKeyboardMarkup(
+        inline_keyboard=[
+            [
+                InlineKeyboardButton(
+                    text=f"🎁 Olish ({remaining} ta qoldi)",
+                    callback_data=f"drop:claim:{drop.drop_id}",
+                )
+            ]
+        ]
+    )
+
+
+def build_tag_batches(
+    members: List[Tuple[int, str]],
+    *,
+    exclude_ids: Set[int] | None = None,
+    batch_size: int = TAG_BATCH_SIZE,
+) -> List[List[Tuple[int, str]]]:
+    excluded = exclude_ids or set()
+    filtered = [(uid, name) for uid, name in members if uid not in excluded]
+    return [filtered[i:i + batch_size] for i in range(0, len(filtered), batch_size)]
 
 
 def _is_group(message: Message) -> bool:
@@ -63,6 +216,8 @@ def _settings_text(gs: GroupSettings) -> str:
         f"• Rejim: <b>{mode_desc}</b>\n"
         f"• Tungi sukunat: <b>{'Yoqilgan' if gs.night_silence else 'O`chirilgan'}</b>\n"
         f"• O'liklar sukuti: <b>{'Yoqilgan' if gs.dead_silence else 'O`chirilgan'}</b>\n"
+        f"• Tomoshabinlar sukuti: <b>{'Yoqilgan' if gs.spectator_silence else 'O`chirilgan'}</b>\n"
+        f"• Welcome xabari: <b>{'Yoqilgan' if gs.welcome_enabled else 'O`chirilgan'}</b>\n"
         f"• Minimal o'yinchilar: <b>{gs.min_players}</b>\n\n"
         "<i>Sukut ishlashi uchun bot guruhda admin bo'lishi kerak.</i>"
     )
@@ -178,6 +333,10 @@ async def cb_group_settings(cb: CallbackQuery, db: Database, config: Config) -> 
         gs = await db.update_group_settings(chat_id, night_silence=not gs.night_silence)
     elif field == "dead":
         gs = await db.update_group_settings(chat_id, dead_silence=not gs.dead_silence)
+    elif field == "spec":
+        gs = await db.update_group_settings(chat_id, spectator_silence=not gs.spectator_silence)
+    elif field == "welc":
+        gs = await db.update_group_settings(chat_id, welcome_enabled=not gs.welcome_enabled)
     elif field == "minp":
         next_min = {4: 5, 5: 6, 6: 4}.get(gs.min_players, 4)
         gs = await db.update_group_settings(chat_id, min_players=next_min)
@@ -222,13 +381,396 @@ async def cb_game_start(cb: CallbackQuery, game_manager: GameManager) -> None:
     await cb.answer(msg, show_alert=not ok)
 
 
-# ---------------- IN-GAME ANTI-CHEAT: NIGHT SILENCE & DEAD SILENCE ----------------
+# ---------------- GROUP TAG / CALL TO GAME (/tag, /call, /chaqir, @all) ----------------
+
+async def _run_group_tag(
+    message: Message,
+    db: Database,
+    game_manager: GameManager,
+    config: Config,
+    custom_note: str,
+) -> None:
+    if not _is_group(message) or message.from_user is None or message.bot is None:
+        return
+
+    chat_id = message.chat.id
+    game = game_manager.get_game(chat_id)
+    sender_chat_id = message.sender_chat.id if message.sender_chat else None
+
+    is_admin = await _is_group_admin(
+        message.bot,
+        chat_id,
+        message.from_user.id,
+        config,
+        sender_chat_id=sender_chat_id,
+    )
+    is_lobby_creator = (
+        game is not None
+        and game.phase == GamePhase.LOBBY
+        and message.from_user.id == game.creator_id
+    )
+    if not (is_admin or is_lobby_creator):
+        await message.answer("❌ Guruh a'zolarini faqat adminlar yoki o'yin yaratuvchisi chaqira oladi.")
+        return
+
+    existing_task = _active_tag_tasks.get(chat_id)
+    if existing_task is not None and not existing_task.done():
+        await message.answer("📣 Chaqiruv allaqachon davom etmoqda. To'xtatish: <code>/stoptag</code>", parse_mode="HTML")
+        return
+
+    now = time.monotonic()
+    last_tag = _tag_cooldowns.get(chat_id, 0.0)
+    if (now - last_tag) < TAG_COOLDOWN_SECONDS:
+        wait_s = int(TAG_COOLDOWN_SECONDS - (now - last_tag)) + 1
+        await message.answer(f"⏳ Qayta chaqirish uchun <b>{wait_s} soniya</b> kuting.", parse_mode="HTML")
+        return
+
+    # Seed group admins into group_members so tagging works even in freshly added groups
+    try:
+        admins = await message.bot.get_chat_administrators(chat_id)
+        for adm in admins:
+            if not adm.user.is_bot:
+                await db.record_group_member(chat_id, adm.user.id, adm.user.full_name, adm.user.username)
+    except TelegramAPIError:
+        pass
+
+    members = await db.get_group_members(chat_id, limit=100)
+    exclude_ids: Set[int] = {message.from_user.id}
+    if game is not None and game.phase == GamePhase.LOBBY:
+        exclude_ids.update(game.players.keys())
+
+    batches = build_tag_batches(members, exclude_ids=exclude_ids, batch_size=TAG_BATCH_SIZE)
+    if not batches:
+        await message.answer(
+            "👥 Chaqirish uchun hali faol a'zolar yig'ilmagan (yoki barcha faol a'zolar o'yinga qo'shilib bo'lgan)."
+        )
+        return
+
+    _tag_cooldowns[chat_id] = now
+    header_text = escape(custom_note.strip()) if custom_note.strip() else "🎭 <b>O'yinga qo'shiling!</b>"
+    lobby_open = game is not None and game.phase == GamePhase.LOBBY
+    join_markup = lobby_kb(chat_id, game_manager.bot_username) if lobby_open else None
+
+    async def _tag_worker() -> None:
+        try:
+            for idx, batch in enumerate(batches):
+                mentions = " · ".join(
+                    f'<a href="tg://user?id={uid}">{escape(name)}</a>'
+                    for uid, name in batch
+                )
+                is_last = idx == len(batches) - 1
+                prefix = f"📣 {header_text}\n\n" if idx == 0 else "📣 "
+                await message.bot.send_message(
+                    chat_id=chat_id,
+                    text=f"{prefix}{mentions}",
+                    parse_mode="HTML",
+                    reply_markup=(join_markup if is_last else None),
+                )
+                if not is_last:
+                    await asyncio.sleep(1.2)
+        except asyncio.CancelledError:
+            pass
+        except TelegramAPIError:
+            pass
+        finally:
+            _active_tag_tasks.pop(chat_id, None)
+
+    _active_tag_tasks[chat_id] = asyncio.create_task(_tag_worker())
+
+
+@router.message(Command("tag", "call", "chaqir"))
+async def cmd_tag_group(
+    message: Message,
+    command: CommandObject,
+    db: Database,
+    game_manager: GameManager,
+    config: Config,
+) -> None:
+    if not _is_group(message):
+        await message.answer("📣 Bu buyruq faqat guruh ichida ishlaydi.")
+        return
+    await _run_group_tag(message, db, game_manager, config, command.args or "")
+
+
+@router.message(Command("stoptag"))
+async def cmd_stop_tag(message: Message, config: Config) -> None:
+    if not _is_group(message) or message.from_user is None:
+        return
+    sender_chat_id = message.sender_chat.id if message.sender_chat else None
+    if not await _is_group_admin(
+        message.bot,
+        message.chat.id,
+        message.from_user.id,
+        config,
+        sender_chat_id=sender_chat_id,
+    ):
+        return
+    task = _active_tag_tasks.pop(message.chat.id, None)
+    if task is not None and not task.done():
+        task.cancel()
+        await message.answer("🛑 Chaqiruv to'xtatildi.")
+    else:
+        await message.answer("ℹ️ Hozir faol chaqiruv yo'q.")
+
+
+@router.message(
+    F.chat.type.in_({"group", "supergroup"}),
+    F.text.regexp(TAG_ALL_RE),
+)
+async def on_at_all_tag(
+    message: Message,
+    db: Database,
+    game_manager: GameManager,
+    config: Config,
+) -> None:
+    m = TAG_ALL_RE.match((message.text or "").strip())
+    note = (m.group(1) or "") if m else ""
+    await _run_group_tag(message, db, game_manager, config, note)
+
+
+# ---------------- GROUP GIVEAWAY (/drop) ----------------
+
+async def _expire_drop_later(bot, db: Database, drop: ActiveDrop) -> None:
+    try:
+        await asyncio.sleep(DROP_EXPIRE_SECONDS)
+    except asyncio.CancelledError:
+        return
+
+    async with drop.lock:
+        if drop.closed:
+            return
+        drop.closed = True
+        _active_drops.pop(drop.drop_id, None)
+        unclaimed = sum(drop.shares[len(drop.claimed):])
+
+    if unclaimed > 0:
+        if drop.currency == "olmos":
+            await db.add_balance(drop.creator_id, olmos=unclaimed, reason=f"drop_refund:{drop.drop_id}")
+        else:
+            await db.add_balance(drop.creator_id, coin=unclaimed, reason=f"drop_refund:{drop.drop_id}")
+
+    if bot is not None and drop.message_id is not None:
+        try:
+            await bot.edit_message_text(
+                chat_id=drop.chat_id,
+                message_id=drop.message_id,
+                text=_render_drop_text(drop, expired=True),
+                parse_mode="HTML",
+                reply_markup=None,
+            )
+        except TelegramAPIError:
+            pass
+
+
+@router.message(Command("drop"))
+async def cmd_group_drop(message: Message, command: CommandObject, db: Database) -> None:
+    if not _is_group(message) or message.from_user is None:
+        await message.answer("🎁 /drop buyrug'i faqat guruh ichida ishlaydi.")
+        return
+
+    parsed, err = parse_drop_args(command.args or "")
+    if parsed is None:
+        await message.answer(err, parse_mode="HTML")
+        return
+
+    amount, currency, winners = parsed
+    await db.ensure_user(
+        message.from_user.id,
+        message.from_user.full_name,
+        message.from_user.username,
+    )
+    ok, debit_err = await db.debit_balance(
+        message.from_user.id,
+        currency,
+        amount,
+        reason=f"group_drop:{message.chat.id}",
+    )
+    if not ok:
+        await message.answer(f"❌ {debit_err}")
+        return
+
+    drop_id = secrets.token_hex(4)
+    drop = ActiveDrop(
+        drop_id=drop_id,
+        chat_id=message.chat.id,
+        creator_id=message.from_user.id,
+        creator_name=message.from_user.full_name,
+        currency=currency,
+        total_amount=amount,
+        shares=split_drop_shares(amount, winners),
+    )
+    _active_drops[drop_id] = drop
+
+    try:
+        sent = await message.answer(
+            _render_drop_text(drop),
+            parse_mode="HTML",
+            reply_markup=_drop_claim_kb(drop),
+        )
+    except TelegramAPIError:
+        _active_drops.pop(drop_id, None)
+        if currency == "olmos":
+            await db.add_balance(message.from_user.id, olmos=amount, reason="drop_send_fail_refund")
+        else:
+            await db.add_balance(message.from_user.id, coin=amount, reason="drop_send_fail_refund")
+        return
+
+    drop.message_id = sent.message_id
+    drop.expire_task = asyncio.create_task(_expire_drop_later(message.bot, db, drop))
+
+
+@router.callback_query(F.data.startswith("drop:claim:"))
+async def cb_drop_claim(cb: CallbackQuery, db: Database) -> None:
+    parts = (cb.data or "").split(":")
+    if len(parts) != 3:
+        await cb.answer()
+        return
+    drop_id = parts[2]
+    drop = _active_drops.get(drop_id)
+    if drop is None:
+        await cb.answer("⏳ Bu tarqatish yakunlangan.", show_alert=True)
+        return
+
+    async with drop.lock:
+        if drop.closed or len(drop.claimed) >= len(drop.shares):
+            await cb.answer("⏳ Barcha sovg'alar allaqachon olingan.", show_alert=True)
+            return
+        if cb.from_user.id == drop.creator_id:
+            await cb.answer("❌ O'zingiz tashlagan sovg'ani ololmaysiz.", show_alert=True)
+            return
+        if cb.from_user.id in drop.claimed_ids:
+            await cb.answer("⚠️ Siz bu sovg'adan allaqachon olgansiz!", show_alert=True)
+            return
+
+        share = drop.shares[len(drop.claimed)]
+        drop.claimed_ids.add(cb.from_user.id)
+        drop.claimed.append((cb.from_user.id, cb.from_user.full_name, share))
+        finished_now = len(drop.claimed) >= len(drop.shares)
+        if finished_now:
+            drop.closed = True
+            _active_drops.pop(drop_id, None)
+            if drop.expire_task and not drop.expire_task.done():
+                drop.expire_task.cancel()
+
+    await db.ensure_user(cb.from_user.id, cb.from_user.full_name, cb.from_user.username)
+    if drop.currency == "olmos":
+        await db.add_balance(cb.from_user.id, olmos=share, reason=f"drop_claim:{drop_id}")
+    else:
+        await db.add_balance(cb.from_user.id, coin=share, reason=f"drop_claim:{drop_id}")
+
+    emoji, name = _drop_currency_meta(drop.currency)
+    await cb.answer(f"🎉 +{share:,} {emoji} {name} hisobingizga tushdi!", show_alert=True)
+
+    if cb.message is not None:
+        try:
+            await cb.message.edit_text(
+                _render_drop_text(drop),
+                parse_mode="HTML",
+                reply_markup=_drop_claim_kb(drop),
+            )
+        except TelegramAPIError:
+            pass
+
+
+# ---------------- GROUP LEADERBOARD (/gtop) ----------------
+
+@router.message(Command("gtop", "grouptop"))
+async def cmd_group_top(message: Message, db: Database) -> None:
+    if not _is_group(message):
+        await message.answer("🏆 Guruh reytingi faqat guruh ichida ishlaydi.")
+        return
+
+    rows = await db.get_group_leaderboard(message.chat.id, limit=10)
+    if not rows:
+        await message.answer(
+            "🏆 <b>GURUH REYTINGI</b>\n\n"
+            "<i>Bu guruhda hali yakunlangan o'yinlar yo'q.</i>\n"
+            "Boshlash uchun: <code>/game</code>",
+            parse_mode="HTML",
+        )
+        return
+
+    medals = {1: "🥇", 2: "🥈", 3: "🥉"}
+    title = escape(message.chat.title or "Guruh")
+    lines = [f"🏆 <b>{title} — TOP 10</b>\n"]
+    for idx, r in enumerate(rows, start=1):
+        prefix = medals.get(idx, f"{idx}.")
+        link = f'<a href="tg://user?id={r["user_id"]}">{escape(r["full_name"])}</a>'
+        lines.append(
+            f"{prefix} {link} — 🏆 <b>{r['wins']}</b> · 🎮 {r['games_played']} · 🔪 {r['kills']}"
+        )
+    await message.answer("\n".join(lines), parse_mode="HTML")
+
+
+# ---------------- AUTO-DELETE GROUP WELCOME ----------------
+
+async def _delete_message_later(msg: Message, delay: int) -> None:
+    try:
+        await asyncio.sleep(delay)
+        await msg.delete()
+    except (asyncio.CancelledError, TelegramAPIError):
+        pass
+
+
+@router.message(
+    F.chat.type.in_({"group", "supergroup"}),
+    F.new_chat_members,
+)
+async def on_new_chat_members(message: Message, db: Database) -> None:
+    if not message.new_chat_members:
+        return
+    humans = [m for m in message.new_chat_members if not m.is_bot]
+    if not humans:
+        return
+
+    for member in humans:
+        await db.record_group_member(
+            message.chat.id,
+            member.id,
+            member.full_name,
+            member.username,
+            force=True,
+        )
+
+    gs = await db.get_group_settings(message.chat.id)
+    if not gs.welcome_enabled:
+        return
+
+    mentions = ", ".join(
+        f'<a href="tg://user?id={m.id}">{escape(m.full_name)}</a>'
+        for m in humans
+    )
+    sent = await message.answer(
+        f"👋 Xush kelibsiz, {mentions}!\n"
+        "🎭 Mafia o'ynash uchun: <code>/game</code>",
+        parse_mode="HTML",
+    )
+    asyncio.create_task(_delete_message_later(sent, WELCOME_AUTO_DELETE_SECONDS))
+
+
+# ---------------- IN-GAME ANTI-CHEAT: NIGHT, DEAD & SPECTATOR SILENCE ----------------
 
 @router.message(F.chat.type.in_({"group", "supergroup"}))
-async def on_group_game_chat_guard(message: Message, game_manager: GameManager) -> None:
-    """Delete messages during Night or from dead players when an active game has silence enabled."""
+async def on_group_game_chat_guard(
+    message: Message,
+    db: Database,
+    game_manager: GameManager,
+) -> None:
+    """Passively record active group members for /tag, and enforce Night/Dead/Spectator silence."""
     if message.from_user is None or message.from_user.is_bot:
         return
+
+    # Passively track group member (0ms when already cached in memory!)
+    if message.sender_chat is None:
+        asyncio.create_task(
+            db.record_group_member(
+                message.chat.id,
+                message.from_user.id,
+                message.from_user.full_name,
+                message.from_user.username,
+            )
+        )
+
     if (message.text or "").startswith("/"):
         return
 
@@ -236,13 +778,16 @@ async def on_group_game_chat_guard(message: Message, game_manager: GameManager) 
     if game is None or game.phase in (GamePhase.LOBBY, GamePhase.FINISHED):
         return
 
+    is_anon_admin = message.sender_chat is not None and message.sender_chat.id == message.chat.id
+    player = game.players.get(message.from_user.id)
+
     should_delete = False
     if game.phase == GamePhase.NIGHT and game.night_silence:
         should_delete = True
-    elif game.dead_silence:
-        player = game.players.get(message.from_user.id)
-        if player is not None and not player.alive:
-            should_delete = True
+    elif game.dead_silence and player is not None and not player.alive:
+        should_delete = True
+    elif game.spectator_silence and player is None and not is_anon_admin:
+        should_delete = True
 
     if should_delete:
         try:

@@ -34,6 +34,7 @@ async def set_bot_commands(bot: Bot, admin_ids: set[int]) -> None:
     commands = [
         BotCommand(command="start", description="Asosiy menyu"),
         BotCommand(command="game", description="Guruhda Mafia o'yinini boshlash"),
+        BotCommand(command="tag", description="Guruh a'zolarini o'yinga chaqirish"),
         BotCommand(command="startgame", description="O'yinni darhol boshlash"),
         BotCommand(command="extend", description="Ro'yxat vaqtini +30s uzaytirish"),
         BotCommand(command="players", description="Tirik o'yinchilar ro'yxati"),
@@ -42,6 +43,7 @@ async def set_bot_commands(bot: Bot, admin_ids: set[int]) -> None:
         BotCommand(command="profile", description="Mening profilim va balansim"),
         BotCommand(command="money", description="Balans / Xon Coin berish"),
         BotCommand(command="give", description="Guruhda Xon Coin yoki Olmos berish"),
+        BotCommand(command="drop", description="Guruhda Coin/Olmos tarqatish"),
         BotCommand(command="characters", description="Barcha rollar va geroylar"),
         BotCommand(command="case", description="Sandiqlar ochish"),
         BotCommand(command="promo", description="Promokod faollashtirish"),
@@ -51,6 +53,7 @@ async def set_bot_commands(bot: Bot, admin_ids: set[int]) -> None:
         BotCommand(command="buy", description="Olmos / VIP sotib olish (Stars)"),
         BotCommand(command="bonus", description="Kunlik bonus"),
         BotCommand(command="top", description="Eng kuchli o'yinchilar"),
+        BotCommand(command="gtop", description="Guruh reytingi (Top 10)"),
         BotCommand(command="rules", description="O'yin qoidalari"),
     ]
     await bot.set_my_commands(commands)

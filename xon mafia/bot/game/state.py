@@ -123,11 +123,13 @@ class GameState:
     lynch_votes: Dict[int, bool] = field(default_factory=dict)   # voter_uid -> True(hang)/False(spare)
     lynch_message_id: Optional[int] = None
     suicide_winner_id: Optional[int] = None
+    last_will_deadlines: Dict[int, float] = field(default_factory=dict)  # dead_uid -> monotonic expiry
 
     # Group settings snapshot for this game
     mode: str = "classic"
     night_silence: bool = True
     dead_silence: bool = True
+    spectator_silence: bool = True
     min_players: int = 4
 
     # Lobby & async coordination

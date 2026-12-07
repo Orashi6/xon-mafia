@@ -11,10 +11,15 @@ from aiogram.exceptions import TelegramAPIError
 from aiogram.types import ChatPermissions, Message
 
 from bot.config import Config
+from bot.database import Database
 
 router = Router(name="chat_keeper")
 
-DOT_CMD_RE = re.compile(r"^\.(mute|unmute|ban|unban|del)(?:\s+(.*))?$", re.IGNORECASE | re.DOTALL)
+MAX_WARNS = 3
+DOT_CMD_RE = re.compile(
+    r"^\.(mute|unmute|ban|unban|del|warn|unwarn|warns|lock|unlock)(?:\s+(.*))?$",
+    re.IGNORECASE | re.DOTALL,
+)
 DURATION_RE = re.compile(
     r"^(\d+)\s*(s|sek|soniya|m|min|daq|daqiqa|h|soat|d|k|kun|w|hafta)$",
     re.IGNORECASE,
@@ -163,7 +168,7 @@ async def _is_target_protected(message: Message, target_id: int) -> bool:
     F.chat.type.in_({"group", "supergroup"}),
     F.text.regexp(DOT_CMD_RE),
 )
-async def on_chat_keeper_command(message: Message, config: Config) -> None:
+async def on_chat_keeper_command(message: Message, config: Config, db: Database) -> None:
     if message.from_user is None or message.bot is None or not message.text:
         return
 
@@ -174,8 +179,61 @@ async def on_chat_keeper_command(message: Message, config: Config) -> None:
     cmd = match.group(1).lower()
     args = (match.group(2) or "").strip()
 
-    # Only group admins / creators / bot admins can use Chat Keeper commands
+    # -------- .warns (available to any group member) --------
+    if cmd == "warns":
+        target = (
+            message.reply_to_message.from_user
+            if (message.reply_to_message and message.reply_to_message.from_user)
+            else message.from_user
+        )
+        count = await db.get_warns(message.chat.id, target.id)
+        await message.answer(
+            f"⚠️ {_profile_link(target.id, target.full_name)} — ogohlantirishlar: <b>{count}/{MAX_WARNS}</b>",
+            parse_mode="HTML",
+        )
+        return
+
+    # Only group admins / creators / bot admins can use Chat Keeper moderation commands
     if not await _is_group_admin(message, message.from_user.id, config):
+        return
+
+    # -------- .lock [sabab] --------
+    if cmd == "lock":
+        admin_link = _profile_link(message.from_user.id, message.from_user.full_name)
+        try:
+            await message.bot.set_chat_permissions(
+                chat_id=message.chat.id,
+                permissions=MUTED_PERMISSIONS,
+            )
+        except TelegramAPIError:
+            await message.answer(
+                "❌ Guruhni qulflash uchun botga admin (foydalanuvchilarni cheklash) huquqi kerak."
+            )
+            return
+        reason_line = f"\n📝 Sabab: <i>{escape(args)}</i>" if args else ""
+        await message.answer(
+            f"🔒 <b>GURUH QULFLANDI</b>{reason_line}\n👮 Admin: {admin_link}",
+            parse_mode="HTML",
+        )
+        return
+
+    # -------- .unlock --------
+    if cmd == "unlock":
+        admin_link = _profile_link(message.from_user.id, message.from_user.full_name)
+        try:
+            await message.bot.set_chat_permissions(
+                chat_id=message.chat.id,
+                permissions=UNMUTED_PERMISSIONS,
+            )
+        except TelegramAPIError:
+            await message.answer(
+                "❌ Guruhni ochish uchun botga admin (foydalanuvchilarni cheklash) huquqi kerak."
+            )
+            return
+        await message.answer(
+            f"🔓 <b>Guruh chati ochildi!</b>\n👮 Admin: {admin_link}",
+            parse_mode="HTML",
+        )
         return
 
     # -------- .del --------
@@ -227,6 +285,8 @@ async def on_chat_keeper_command(message: Message, config: Config) -> None:
             "mute": "<code>.mute 15m sabab</code>",
             "unmute": "<code>.unmute</code>",
             "ban": "<code>.ban sabab</code>",
+            "warn": "<code>.warn sabab</code>",
+            "unwarn": "<code>.unwarn</code>",
         }
         await message.answer(
             f"ℹ️ Foydalanuvchi xabariga reply qilib {hints.get(cmd, '')} yozing.",
@@ -254,9 +314,59 @@ async def on_chat_keeper_command(message: Message, config: Config) -> None:
             await message.answer("❌ Mute ni olib tashlab bo'lmadi (botga admin huquqi kerak).")
         return
 
-    # Prevent muting/banning admins or the bot itself
+    # -------- .unwarn --------
+    if cmd == "unwarn":
+        new_count = await db.remove_warn(message.chat.id, target.id)
+        await message.answer(
+            f"✅ {target_link} dan 1 ta ogohlantirish olindi (<b>{new_count}/{MAX_WARNS}</b>).",
+            parse_mode="HTML",
+        )
+        return
+
+    # Prevent muting/banning/warning admins or the bot itself
     if await _is_target_protected(message, target.id):
         await message.answer("❌ Guruh admini yoki botni cheklab bo'lmaydi.")
+        return
+
+    # -------- .warn [sabab] --------
+    if cmd == "warn":
+        reason = args if args else "Ko'rsatilmagan"
+        count = await db.add_warn(message.chat.id, target.id, reason)
+        if count >= MAX_WARNS:
+            await db.reset_warns(message.chat.id, target.id)
+            until_date = dt.datetime.now(dt.timezone.utc) + dt.timedelta(hours=24)
+            try:
+                await message.bot.restrict_chat_member(
+                    chat_id=message.chat.id,
+                    user_id=target.id,
+                    permissions=MUTED_PERMISSIONS,
+                    until_date=until_date,
+                )
+            except TelegramAPIError:
+                await message.answer(
+                    f"⚠️ {target_link} <b>{MAX_WARNS}/{MAX_WARNS}</b> ogohlantirish oldi, "
+                    "lekin auto-mute uchun botga cheklash huquqi kerak.",
+                    parse_mode="HTML",
+                )
+                return
+
+            await message.answer(
+                f"⚠️ <b>{MAX_WARNS}/{MAX_WARNS} OGOHLANTIRISH — AUTO MUTE</b>\n\n"
+                f"👤 Foydalanuvchi: {target_link}\n"
+                f"⏱️ Muddat: <b>24 soat</b>\n"
+                f"📝 Sabab: <i>{escape(reason)}</i>\n"
+                f"👮 Admin: {admin_link}",
+                parse_mode="HTML",
+            )
+            return
+
+        await message.answer(
+            f"⚠️ <b>OGOHLANTIRISH ({count}/{MAX_WARNS})</b>\n\n"
+            f"👤 Foydalanuvchi: {target_link}\n"
+            f"📝 Sabab: <i>{escape(reason)}</i>\n"
+            f"👮 Admin: {admin_link}",
+            parse_mode="HTML",
+        )
         return
 
     # -------- .mute [vaqt] [sabab] --------
