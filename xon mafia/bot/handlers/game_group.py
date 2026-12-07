@@ -1,12 +1,14 @@
 from __future__ import annotations
 
 import asyncio
+from collections import deque
 from dataclasses import dataclass, field
+import datetime as dt
 import re
 import secrets
 import time
 from html import escape
-from typing import Dict, List, Optional, Set, Tuple
+from typing import Deque, Dict, List, Optional, Set, Tuple
 
 from aiogram import F, Router
 from aiogram.exceptions import TelegramAPIError
@@ -14,21 +16,69 @@ from aiogram.filters import Command, CommandObject
 from aiogram.types import CallbackQuery, InlineKeyboardButton, InlineKeyboardMarkup, Message
 
 from bot.config import Config
-from bot.database import Database, GroupSettings
+from bot.database import VALID_GAME_MODES, Database, GroupSettings
 from bot.game.engine import GameManager
 from bot.game.state import GamePhase
-from bot.keyboards.builders import group_settings_kb, lobby_kb
+from bot.handlers.chat_keeper import MUTED_PERMISSIONS, _get_chat_admin_ids
+from bot.keyboards.builders import group_roles_kb, group_settings_kb, lobby_kb
 
 router = Router(name="game_group")
 
 TAG_ALL_RE = re.compile(r"^@all(?:\s+(.*))?$", re.IGNORECASE | re.DOTALL)
+LINK_RE = re.compile(
+    r"(?:https?://\S+|www\.\S+|t\.me/\S+|telegram\.me/\S+|telegram\.dog/\S+)",
+    re.IGNORECASE,
+)
 TAG_COOLDOWN_SECONDS = 60.0
 TAG_BATCH_SIZE = 5
 WELCOME_AUTO_DELETE_SECONDS = 30
 DROP_EXPIRE_SECONDS = 300
 DROP_MAX_WINNERS = 20
+FLOOD_LIMIT = 5
+FLOOD_WINDOW_SECONDS = 4.0
+FLOOD_MUTE_SECONDS = 300
 _tag_cooldowns: Dict[int, float] = {}
 _active_tag_tasks: Dict[int, asyncio.Task] = {}
+_flood_tracker: Dict[Tuple[int, int], Deque[float]] = {}
+_MODE_ALIASES = {
+    "classic": "classic",
+    "klassik": "classic",
+    "fast": "fast",
+    "tezkor": "fast",
+    "zombie": "zombie",
+    "zombi": "zombie",
+    "para": "para",
+    "juft": "para",
+    "clan": "clan",
+    "klan": "clan",
+}
+
+
+def has_disallowed_link(text: str) -> bool:
+    return bool(LINK_RE.search(text or ""))
+
+
+def record_flood_hit(chat_id: int, user_id: int, now: Optional[float] = None) -> bool:
+    """Return True if user sent >= FLOOD_LIMIT messages within FLOOD_WINDOW_SECONDS."""
+    ts = time.monotonic() if now is None else now
+    if len(_flood_tracker) > 2000:
+        stale = [k for k, dq in _flood_tracker.items() if not dq or (ts - dq[-1]) > 30.0]
+        for k in stale:
+            _flood_tracker.pop(k, None)
+        if len(_flood_tracker) > 2000:
+            _flood_tracker.clear()
+    key = (chat_id, user_id)
+    dq = _flood_tracker.get(key)
+    if dq is None:
+        dq = deque(maxlen=FLOOD_LIMIT + 1)
+        _flood_tracker[key] = dq
+    while dq and (ts - dq[0]) > FLOOD_WINDOW_SECONDS:
+        dq.popleft()
+    dq.append(ts)
+    if len(dq) >= FLOOD_LIMIT:
+        dq.clear()
+        return True
+    return False
 
 
 @dataclass
@@ -210,7 +260,19 @@ async def _can_manage_game(message: Message, creator_id: int, config: Config) ->
 
 
 def _settings_text(gs: GroupSettings) -> str:
-    mode_desc = "⚡ Tezkor (25s tun/kun)" if gs.mode == "fast" else "🎩 Klassik (40s tun / 45s kun)"
+    mode_descs = {
+        "classic": "🎩 Klassik (40s tun / 45s kun)",
+        "fast": "⚡ Tezkor (25s tun/kun)",
+        "zombie": "🧟 Zombi rejimi (2 zombi, Don va Qotil immunitetli)",
+        "para": "💞 Paralar jangi (juftliklar + bog'langan o'lim)",
+        "clan": "⚔️ Klanlar jangi (🔴 Qizil vs 🔵 Ko'k)",
+    }
+    mode_desc = mode_descs.get(gs.mode, mode_descs["classic"])
+    disabled_note = (
+        f"\n• O'chirilgan rollar: <b>{len(gs.disabled_roles)} ta</b>"
+        if gs.disabled_roles
+        else ""
+    )
     return (
         "⚙️ <b>GURUH SOZLAMALARI</b>\n\n"
         f"• Rejim: <b>{mode_desc}</b>\n"
@@ -218,13 +280,25 @@ def _settings_text(gs: GroupSettings) -> str:
         f"• O'liklar sukuti: <b>{'Yoqilgan' if gs.dead_silence else 'O`chirilgan'}</b>\n"
         f"• Tomoshabinlar sukuti: <b>{'Yoqilgan' if gs.spectator_silence else 'O`chirilgan'}</b>\n"
         f"• Welcome xabari: <b>{'Yoqilgan' if gs.welcome_enabled else 'O`chirilgan'}</b>\n"
-        f"• Minimal o'yinchilar: <b>{gs.min_players}</b>\n\n"
-        "<i>Sukut ishlashi uchun bot guruhda admin bo'lishi kerak.</i>"
+        f"• Anti-link: <b>{'Yoqilgan' if gs.anti_link else 'O`chirilgan'}</b>\n"
+        f"• Anti-flood: <b>{'Yoqilgan' if gs.anti_flood else 'O`chirilgan'}</b>\n"
+        f"• Minimal o'yinchilar: <b>{gs.min_players}</b>"
+        f"{disabled_note}\n\n"
+        "<i>Tez boshlash: <code>/game zombi</code> · <code>/game para</code> · <code>/game clan</code></i>"
+    )
+
+
+def _group_roles_text(gs: GroupSettings) -> str:
+    return (
+        "🎭 <b>GURUH ROLLARI SOZLAMASI</b>\n\n"
+        "Qaysi rollar bu guruh o'yinlarida qatnashishini tanlang:\n"
+        "✅ — yoqilgan · ❌ — o'chirilgan\n\n"
+        "<i>🤵🏼‍♂️ Don va 👨🏼 Tinch aholi doim faol qoladi.</i>"
     )
 
 
 @router.message(Command("game"))
-async def cmd_game(message: Message, game_manager: GameManager) -> None:
+async def cmd_game(message: Message, command: CommandObject, game_manager: GameManager) -> None:
     if not _is_group(message):
         await message.answer(
             "👥 Mafia o'yinini faqat <b>guruhda</b> boshlash mumkin!\n"
@@ -235,11 +309,26 @@ async def cmd_game(message: Message, game_manager: GameManager) -> None:
     if message.from_user is None:
         return
 
+    raw_arg = (command.args or "").strip().lower().split()[0] if (command.args or "").strip() else ""
+    mode_override = _MODE_ALIASES.get(raw_arg) if raw_arg else None
+    if raw_arg and mode_override is None:
+        await message.answer(
+            "🎮 <b>Mavjud rejimlar:</b>\n"
+            "• <code>/game</code> — guruh rejimi\n"
+            "• <code>/game zombi</code> — 🧟 Zombi rejimi\n"
+            "• <code>/game para</code> — 💞 Paralar jangi\n"
+            "• <code>/game clan</code> — ⚔️ Klanlar jangi\n"
+            "• <code>/game fast</code> — ⚡ Tezkor rejim",
+            parse_mode="HTML",
+        )
+        return
+
     ok, msg = await game_manager.create_lobby(
         chat_id=message.chat.id,
         creator_id=message.from_user.id,
         creator_name=message.from_user.full_name,
         creator_username=message.from_user.username,
+        mode_override=mode_override,
     )
     if not ok:
         await message.answer(msg)
@@ -327,8 +416,35 @@ async def cb_group_settings(cb: CallbackQuery, db: Database, config: Config) -> 
         return
 
     gs = await db.get_group_settings(chat_id)
+    if field == "roles":
+        if cb.message is not None:
+            try:
+                await cb.message.edit_text(
+                    _group_roles_text(gs),
+                    parse_mode="HTML",
+                    reply_markup=group_roles_kb(gs),
+                )
+            except TelegramAPIError:
+                pass
+        await cb.answer()
+        return
+    if field == "back":
+        if cb.message is not None:
+            try:
+                await cb.message.edit_text(
+                    _settings_text(gs),
+                    parse_mode="HTML",
+                    reply_markup=group_settings_kb(gs),
+                )
+            except TelegramAPIError:
+                pass
+        await cb.answer()
+        return
+
     if field == "mode":
-        gs = await db.update_group_settings(chat_id, mode=("fast" if gs.mode == "classic" else "classic"))
+        idx = VALID_GAME_MODES.index(gs.mode) if gs.mode in VALID_GAME_MODES else 0
+        next_mode = VALID_GAME_MODES[(idx + 1) % len(VALID_GAME_MODES)]
+        gs = await db.update_group_settings(chat_id, mode=next_mode)
     elif field == "night":
         gs = await db.update_group_settings(chat_id, night_silence=not gs.night_silence)
     elif field == "dead":
@@ -337,6 +453,10 @@ async def cb_group_settings(cb: CallbackQuery, db: Database, config: Config) -> 
         gs = await db.update_group_settings(chat_id, spectator_silence=not gs.spectator_silence)
     elif field == "welc":
         gs = await db.update_group_settings(chat_id, welcome_enabled=not gs.welcome_enabled)
+    elif field == "link":
+        gs = await db.update_group_settings(chat_id, anti_link=not gs.anti_link)
+    elif field == "flood":
+        gs = await db.update_group_settings(chat_id, anti_flood=not gs.anti_flood)
     elif field == "minp":
         next_min = {4: 5, 5: 6, 6: 4}.get(gs.min_players, 4)
         gs = await db.update_group_settings(chat_id, min_players=next_min)
@@ -351,6 +471,32 @@ async def cb_group_settings(cb: CallbackQuery, db: Database, config: Config) -> 
         except TelegramAPIError:
             pass
     await cb.answer("✅ Saqlandi")
+
+
+@router.callback_query(F.data.startswith("grole:"))
+async def cb_group_role_toggle(cb: CallbackQuery, db: Database, config: Config) -> None:
+    parts = (cb.data or "").split(":")
+    if len(parts) != 3:
+        await cb.answer()
+        return
+    chat_id = int(parts[1])
+    role_val = parts[2]
+    if not await _is_group_admin(cb.bot, chat_id, cb.from_user.id, config):
+        await cb.answer("❌ Faqat guruh adminlari uchun!", show_alert=True)
+        return
+
+    gs = await db.toggle_group_role(chat_id, role_val)
+    if cb.message is not None:
+        try:
+            await cb.message.edit_text(
+                _group_roles_text(gs),
+                parse_mode="HTML",
+                reply_markup=group_roles_kb(gs),
+            )
+        except TelegramAPIError:
+            pass
+    status_lbl = "❌ O'chirildi" if role_val in gs.disabled_roles else "✅ Yoqildi"
+    await cb.answer(status_lbl)
 
 
 # ---------------- LOBBY CALLBACKS ----------------
@@ -776,15 +922,16 @@ async def on_new_chat_members(message: Message, db: Database) -> None:
     asyncio.create_task(_delete_message_later(sent, WELCOME_AUTO_DELETE_SECONDS))
 
 
-# ---------------- IN-GAME ANTI-CHEAT: NIGHT, DEAD & SPECTATOR SILENCE ----------------
+# ---------------- GROUP SECURITY (ANTI-LINK / ANTI-FLOOD) & IN-GAME SILENCE ----------------
 
 @router.message(F.chat.type.in_({"group", "supergroup"}))
 async def on_group_game_chat_guard(
     message: Message,
     db: Database,
     game_manager: GameManager,
+    config: Config,
 ) -> None:
-    """Passively record active group members for /tag, and enforce Night/Dead/Spectator silence."""
+    """Passively record active group members, enforce Anti-link/Anti-flood, and Night/Dead/Spectator silence."""
     if message.from_user is None or message.from_user.is_bot:
         return
 
@@ -799,14 +946,61 @@ async def on_group_game_chat_guard(
             )
         )
 
+    is_anon_admin = message.sender_chat is not None and message.sender_chat.id == message.chat.id
+    text_body = message.text or message.caption or ""
+
+    # 1. Group security filters (Anti-link & Anti-flood) for non-admin, non-moder users
+    gs = await db.get_group_settings(message.chat.id)
+    if (gs.anti_link or gs.anti_flood) and not is_anon_admin:
+        uid = message.from_user.id
+        is_privileged = (
+            uid in config.admin_ids
+            or uid in await _get_chat_admin_ids(message.bot, message.chat.id)
+            or await db.is_group_moder(message.chat.id, uid)
+        )
+        if not is_privileged:
+            if gs.anti_link:
+                entities = list(message.entities or ()) + list(message.caption_entities or ())
+                has_link_entity = any(e.type in ("url", "text_link") for e in entities)
+                if has_link_entity or has_disallowed_link(text_body):
+                    try:
+                        await message.delete()
+                    except TelegramAPIError:
+                        pass
+                    return
+
+            if gs.anti_flood and record_flood_hit(message.chat.id, uid):
+                try:
+                    await message.delete()
+                except TelegramAPIError:
+                    pass
+                if message.bot is not None:
+                    try:
+                        until_dt = dt.datetime.now(dt.timezone.utc) + dt.timedelta(seconds=FLOOD_MUTE_SECONDS)
+                        await message.bot.restrict_chat_member(
+                            chat_id=message.chat.id,
+                            user_id=uid,
+                            permissions=MUTED_PERMISSIONS,
+                            until_date=until_dt,
+                        )
+                        u_link = f'<a href="tg://user?id={uid}">{escape(message.from_user.full_name)}</a>'
+                        notice = await message.answer(
+                            f"🌊 {u_link} flood (spam) uchun <b>5 daqiqa</b>ga mute qilindi.",
+                            parse_mode="HTML",
+                        )
+                        asyncio.create_task(_delete_message_later(notice, 20))
+                    except TelegramAPIError:
+                        pass
+                return
+
     if (message.text or "").startswith("/"):
         return
 
+    # 2. In-game anti-cheat silence
     game = game_manager.get_game(message.chat.id)
     if game is None or game.phase in (GamePhase.LOBBY, GamePhase.FINISHED):
         return
 
-    is_anon_admin = message.sender_chat is not None and message.sender_chat.id == message.chat.id
     player = game.players.get(message.from_user.id)
 
     should_delete = False

@@ -507,15 +507,21 @@ def test_group_moderators_permissions_and_db(tmp_path: Path):
     _run(scenario())
 
 
-def test_journalist_thief_play_again_and_clans(tmp_path: Path):
+def test_journalist_dublyor_role_toggles_play_again_and_clans(tmp_path: Path):
     from bot.database import CLAN_CREATE_PRICE_COIN
-    from bot.keyboards.builders import play_again_kb
+    from bot.keyboards.builders import group_roles_kb, play_again_kb
     from bot.models.roles import build_role_pool
 
-    # 1. Role pool for 16 players includes Journalist & Thief
+    # 1. Role pool for 16 players includes Journalist & Dublyor, and respects disabled_roles
     pool16 = build_role_pool(16)
     assert RoleId.JOURNALIST in pool16
-    assert RoleId.THIEF in pool16
+    assert RoleId.DUBLYOR in pool16
+
+    pool_filtered = build_role_pool(16, disabled_roles={RoleId.DUBLYOR, RoleId.MANIAC, RoleId.DON})
+    assert RoleId.DUBLYOR not in pool_filtered
+    assert RoleId.MANIAC not in pool_filtered
+    assert RoleId.DON in pool_filtered  # core role cannot be disabled!
+    assert len(pool_filtered) == 16
 
     # 2. Play again keyboard
     kb = play_again_kb(-10055)
@@ -528,12 +534,23 @@ def test_journalist_thief_play_again_and_clans(tmp_path: Path):
         try:
             for uid, name in [
                 (1, "Don"),
-                (2, "Thief"),
+                (2, "Dublyor"),
                 (3, "Journalist"),
                 (4, "Doctor"),
                 (5, "Civ"),
             ]:
                 await db.ensure_user(uid, name)
+
+            # Per-group role toggles in DB
+            gs1 = await db.toggle_group_role(-10066, "maniac")
+            assert "maniac" in gs1.disabled_roles
+            gs_core = await db.toggle_group_role(-10066, "don")
+            assert "don" not in gs_core.disabled_roles
+            db._cache_group_settings.clear()
+            gs_re = await db.get_group_settings(-10066)
+            assert "maniac" in gs_re.disabled_roles
+            rkb = group_roles_kb(gs_re)
+            assert any("grole:-10066:maniac" == b.callback_data for row in rkb.inline_keyboard for b in row)
 
             gm = GameManager(bot=None, db=db, config=cfg)
             dm_msgs = []
@@ -554,28 +571,39 @@ def test_journalist_thief_play_again_and_clans(tmp_path: Path):
             gm.games[-10066] = game
             game.players = {
                 1: PlayerState(user_id=1, full_name="Don", role_id=RoleId.DON),
-                2: PlayerState(user_id=2, full_name="Thief", role_id=RoleId.THIEF),
+                2: PlayerState(user_id=2, full_name="Dublyor", role_id=RoleId.DUBLYOR),
                 3: PlayerState(user_id=3, full_name="Journalist", role_id=RoleId.JOURNALIST),
                 4: PlayerState(user_id=4, full_name="Doctor", role_id=RoleId.DOCTOR),
                 5: PlayerState(user_id=5, full_name="Civ", role_id=RoleId.CIVILIAN),
             }
 
-            # Thief participates in Mafia Night Chat
-            assert await gm.relay_mafia_chat(1, "Salom Qaroqchi!") is True
-            assert any(uid == 2 and "Salom Qaroqchi" in txt for uid, txt in dm_msgs)
+            # Dublyor participates in Mafia Night Chat
+            assert await gm.relay_mafia_chat(1, "Salom Dublyor!") is True
+            assert any(uid == 2 and "Salom Dublyor" in txt for uid, txt in dm_msgs)
 
-            # Thief blocks Doctor(4) & learns Doctor's role; Don attacks Civ(5); Doctor tries to heal Civ(5) (blocked!)
-            # Journalist compares Don(1) and Thief(2) -> same team!
-            assert gm.submit_night_action(-10066, 2, "thief", 4)[0] is True
+            # Night 1: Dublyor(2) steals Doctor(4)'s job (Doctor blocked!); Don kills Civ(5); Journalist compares 1 & 2
+            assert gm.submit_night_action(-10066, 2, "dublyor", 4)[0] is True
             assert gm.submit_night_action(-10066, 4, "doctor", 5)[0] is True
             assert gm.submit_night_action(-10066, 1, "mafia", 5)[0] is True
             assert gm.submit_night_action(-10066, 3, "journ1", 1)[0] is True
             assert gm.submit_night_action(-10066, 3, "journ2", 2)[0] is True
 
             await gm.resolve_night(game)
-            assert game.players[5].alive is False  # Doctor was blocked by Thief!
+            assert game.players[5].alive is False  # Doctor was blocked by Dublyor!
+            assert game.players[2].stolen_role_id == RoleId.DOCTOR
+            assert game.players[2].effective_role_id == RoleId.DOCTOR
             assert any(uid == 2 and "Doktor" in txt for uid, txt in dm_msgs)
             assert any(uid == 3 and "BIR JAMOADA" in txt for uid, txt in dm_msgs)
+
+            # Night 2: Dublyor performs stolen Doctor job for 1 night -> heals Journalist(3) from Don's attack!
+            game.day_number = 2
+            game.begin_phase(GamePhase.NIGHT)
+            assert gm.submit_night_action(-10066, 2, "doctor", 3)[0] is True
+            assert gm.submit_night_action(-10066, 1, "mafia", 3)[0] is True
+            await gm.resolve_night(game)
+            assert game.players[3].alive is True  # Saved by Dublyor acting as Doctor!
+            assert game.players[2].stolen_role_id is None  # Expired after 1 night!
+            assert game.players[2].effective_role_id == RoleId.DUBLYOR
 
             # Clans lifecycle
             await db.add_balance(1, coin=CLAN_CREATE_PRICE_COIN)
@@ -672,6 +700,145 @@ def test_admin_configurable_all_prices(tmp_path: Path):
             await db.reset_all_custom_prices()
             assert await db.get_hero_price("iron_guard") == (1200, 0)
             assert await db.get_case_prices() == (NORMAL_CASE_PRICE_COIN, OLMOS_CASE_PRICE_OLMOS)
+        finally:
+            await db.close()
+
+    _run(scenario())
+
+
+def test_pairs_zombie_para_clan_modes_and_group_security(tmp_path: Path):
+    from bot.handlers.game_group import has_disallowed_link, record_flood_hit
+
+    # 1. Anti-link & Anti-flood helpers
+    assert has_disallowed_link("Salom hammaga!") is False
+    assert has_disallowed_link("Kirib ko'ring https://t.me/test") is True
+    assert has_disallowed_link("Kanalimiz t.me/xonmafia") is True
+    assert has_disallowed_link("Sayt: www.example.com") is True
+
+    for i in range(4):
+        assert record_flood_hit(-100999, 777, now=100.0 + i * 0.5) is False
+    assert record_flood_hit(-100999, 777, now=102.0) is True  # 5th within 4s triggers!
+    assert record_flood_hit(-100999, 777, now=110.0) is False  # cleared after trigger
+
+    async def scenario():
+        cfg = Config(bot_token="test", database_path=str(tmp_path / "modes.db"))
+        db = Database(cfg.database_path, cfg)
+        await db.init()
+        try:
+            for uid in range(1, 7):
+                await db.ensure_user(uid, f"Player{uid}")
+
+            # 2. Pairs DB lifecycle (/para, /mypara, /unpara)
+            assert (await db.create_pair(1, 1))[0] is False  # self
+            assert (await db.create_pair(1, 2))[0] is True
+            assert (await db.create_pair(1, 3))[0] is False  # already paired
+            p1 = await db.get_user_pair(1)
+            assert p1 is not None and p1[0] == 2
+            assert await db.get_pairs_for_users([1, 2, 3, 4]) == [(1, 2)]
+
+            # 3. GroupSettings new modes + anti_link + anti_flood persistence
+            gs = await db.update_group_settings(-10044, mode="zombie", anti_link=True, anti_flood=True)
+            assert gs.mode == "zombie" and gs.anti_link is True and gs.anti_flood is True
+            db._cache_group_settings.clear()
+            gs_re = await db.get_group_settings(-10044)
+            assert gs_re.mode == "zombie" and gs_re.anti_link is True and gs_re.anti_flood is True
+
+            gm = GameManager(bot=None, db=db, config=cfg)
+            dm_log = []
+
+            async def fake_dm(uid, text, reply_markup=None):
+                dm_log.append((uid, text))
+                return True
+
+            gm._send_dm = fake_dm
+
+            # 4. ZOMBIE MODE: 2 initial zombies, Don & Maniac immune to becoming zombie
+            z_game = GameState(chat_id=-10010, creator_id=1, phase=GamePhase.NIGHT, day_number=1, mode="zombie")
+            gm.games[-10010] = z_game
+            for uid in range(1, 7):
+                z_game.players[uid] = PlayerState(user_id=uid, full_name=f"P{uid}")
+            await gm.assign_roles(z_game)
+
+            zombies = [p for p in z_game.players.values() if p.is_zombie]
+            assert len(zombies) == 2
+            for zp in zombies:
+                assert zp.role_id not in (RoleId.DON, RoleId.MANIAC)
+
+            # Controlled night: Zombie(1) bites Civilian(3) -> turns into zombie; next night bites Don(4) -> dies, NOT zombie!
+            z_game.players = {
+                1: PlayerState(user_id=1, full_name="Z1", role_id=RoleId.CIVILIAN, is_zombie=True),
+                2: PlayerState(user_id=2, full_name="Z2", role_id=RoleId.DOCTOR, is_zombie=True),
+                3: PlayerState(user_id=3, full_name="Civ", role_id=RoleId.CIVILIAN, is_zombie=False),
+                4: PlayerState(user_id=4, full_name="Don", role_id=RoleId.DON, is_zombie=False),
+                5: PlayerState(user_id=5, full_name="Qotil", role_id=RoleId.MANIAC, is_zombie=False),
+            }
+            ok_zc, _ = await gm.relay_mode_chat(1, "Keling 3 ni tishlaymiz")
+            assert ok_zc is True
+            assert any(uid == 2 and "Zombi chati" in txt for uid, txt in dm_log)
+
+            assert gm.submit_night_action(-10010, 1, "zombie", 3)[0] is True
+            assert gm.submit_night_action(-10010, 2, "zombie", 3)[0] is True
+            await gm.resolve_night(z_game)
+            assert z_game.players[3].alive is True and z_game.players[3].is_zombie is True
+
+            # Zombie bites Don(4) -> Don CANNOT become zombie, dies instead!
+            z_game.day_number = 2
+            z_game.begin_phase(GamePhase.NIGHT)
+            assert gm.submit_night_action(-10010, 1, "zombie", 4)[0] is True
+            await gm.resolve_night(z_game)
+            assert z_game.players[4].is_zombie is False and z_game.players[4].alive is False
+
+            # Kill Maniac(5) -> all remaining alive are zombies -> zombies win!
+            z_game.players[5].alive = False
+            assert z_game.check_winner() == "zombies"
+            gm.games.pop(-10010, None)
+
+            # 5. PARA MODE: DB pair (1,2) kept + unpaired (3,4) auto-paired, couple chat, linked death, 1 couple wins!
+            p_game = GameState(chat_id=-10020, creator_id=1, phase=GamePhase.DAY, day_number=1, mode="para")
+            gm.games[-10020] = p_game
+            for uid in range(1, 5):
+                p_game.players[uid] = PlayerState(user_id=uid, full_name=f"P{uid}")
+            await gm.assign_roles(p_game)
+            assert p_game.players[1].partner_id == 2 and p_game.players[2].partner_id == 1
+            assert p_game.players[3].partner_id == 4 and p_game.players[4].partner_id == 3
+
+            # Couple chat works during DAY!
+            ok_pc, _ = await gm.relay_mode_chat(1, "Salom juftim!")
+            assert ok_pc is True
+            assert any(uid == 2 and "Para chati" in txt for uid, txt in dm_log)
+
+            # Linked death: kill 3 -> 4 automatically dies too -> (1, 2) win!
+            p_game.players[3].alive = False
+            notes = gm._apply_para_linked_deaths(p_game)
+            assert p_game.players[4].alive is False
+            assert len(notes) == 1
+            assert p_game.check_winner() == "pair"
+            gm.games.pop(-10020, None)
+
+            # 6. CLAN MODE (Red vs Blue): role-independent team victory + night team chat
+            c_game = GameState(chat_id=-10030, creator_id=1, phase=GamePhase.NIGHT, day_number=1, mode="clan")
+            gm.games[-10030] = c_game
+            for uid in range(1, 7):
+                c_game.players[uid] = PlayerState(user_id=uid, full_name=f"P{uid}")
+            await gm.assign_roles(c_game)
+
+            red = [p for p in c_game.players.values() if p.team == "red"]
+            blue = [p for p in c_game.players.values() if p.team == "blue"]
+            assert len(red) == 3 and len(blue) == 3
+
+            ok_cc, _ = await gm.relay_mode_chat(red[0].user_id, "Qizillar olg'a!")
+            assert ok_cc is True
+            assert any(uid == red[1].user_id and "Qizil klan" in txt for uid, txt in dm_log)
+
+            # Eliminate all Blue -> Red wins regardless of mixed Mafia/Peaceful roles inside Red!
+            for bp in blue:
+                bp.alive = False
+            assert c_game.check_winner() == "clan_red"
+
+            # Remove pair (/unpara)
+            removed, pid_out, _ = await db.remove_pair(1)
+            assert removed is True and pid_out == 2
+            assert await db.get_user_pair(1) is None
         finally:
             await db.close()
 

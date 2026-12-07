@@ -4,6 +4,7 @@ from dataclasses import dataclass
 from typing import Optional, Tuple
 
 from bot.game.state import PlayerState
+from bot.models.roles import get_role
 
 
 DOCTOR_HEAL_AMOUNT = 75
@@ -44,10 +45,11 @@ def calculate_attack_damage(attacker: PlayerState) -> Tuple[int, int]:
     - If the attacker owns an equipped Hero, their damage is amplified by the Hero's
       level-based percentage: `round(base_damage * (1 + bonus_pct / 100))`.
     """
-    if not attacker.role.can_deal_damage:
+    eff_role = get_role(attacker.effective_role_id)
+    if not eff_role.can_deal_damage:
         return 0, 0
 
-    base = attacker.role.base_damage
+    base = eff_role.base_damage
     if attacker.hero is not None and attacker.hero_level > 0:
         bonus_pct = attacker.hero.damage_bonus_pct(attacker.hero_level)
         if attacker.is_vip:

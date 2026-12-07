@@ -135,15 +135,21 @@ class PromoCode:
     created_at: str
 
 
+VALID_GAME_MODES = ("classic", "fast", "zombie", "para", "clan")
+
+
 @dataclass(frozen=True)
 class GroupSettings:
     chat_id: int
-    mode: str = "classic"  # "classic" | "fast"
+    mode: str = "classic"  # "classic" | "fast" | "zombie" | "para" | "clan"
     night_silence: bool = True
     dead_silence: bool = True
     spectator_silence: bool = True
     welcome_enabled: bool = True
+    anti_link: bool = False
+    anti_flood: bool = False
     min_players: int = 4
+    disabled_roles: Tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -401,6 +407,16 @@ POSTGRES_SCHEMA_STATEMENTS = [
         joined_at TEXT NOT NULL
     )
     """,
+    """
+    CREATE TABLE IF NOT EXISTS user_pairs (
+        user1_id BIGINT NOT NULL,
+        user2_id BIGINT NOT NULL,
+        created_at TEXT NOT NULL,
+        PRIMARY KEY (user1_id, user2_id)
+    )
+    """,
+    "CREATE UNIQUE INDEX IF NOT EXISTS idx_user_pairs_u1 ON user_pairs (user1_id)",
+    "CREATE UNIQUE INDEX IF NOT EXISTS idx_user_pairs_u2 ON user_pairs (user2_id)",
     "CREATE INDEX IF NOT EXISTS idx_clan_members_clan ON clan_members (clan_id)",
     "CREATE INDEX IF NOT EXISTS idx_clans_score ON clans (score DESC, wins DESC)",
     "CREATE INDEX IF NOT EXISTS idx_group_members_chat_seen ON group_members (chat_id, last_seen_at DESC)",
@@ -414,6 +430,9 @@ POSTGRES_SCHEMA_STATEMENTS = [
     "ALTER TABLE users ADD COLUMN IF NOT EXISTS referral_rewarded INTEGER NOT NULL DEFAULT 0",
     "ALTER TABLE group_settings ADD COLUMN IF NOT EXISTS spectator_silence INTEGER NOT NULL DEFAULT 1",
     "ALTER TABLE group_settings ADD COLUMN IF NOT EXISTS welcome_enabled INTEGER NOT NULL DEFAULT 1",
+    "ALTER TABLE group_settings ADD COLUMN IF NOT EXISTS anti_link INTEGER NOT NULL DEFAULT 0",
+    "ALTER TABLE group_settings ADD COLUMN IF NOT EXISTS anti_flood INTEGER NOT NULL DEFAULT 0",
+    "ALTER TABLE group_settings ADD COLUMN IF NOT EXISTS disabled_roles TEXT NOT NULL DEFAULT '[]'",
 ]
 
 SQLITE_SCHEMA_SCRIPT = """
@@ -575,6 +594,15 @@ CREATE TABLE IF NOT EXISTS clan_members (
     FOREIGN KEY (clan_id) REFERENCES clans(id) ON DELETE CASCADE
 );
 
+CREATE TABLE IF NOT EXISTS user_pairs (
+    user1_id INTEGER NOT NULL,
+    user2_id INTEGER NOT NULL,
+    created_at TEXT NOT NULL,
+    PRIMARY KEY (user1_id, user2_id)
+);
+
+CREATE UNIQUE INDEX IF NOT EXISTS idx_user_pairs_u1 ON user_pairs (user1_id);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_user_pairs_u2 ON user_pairs (user2_id);
 CREATE INDEX IF NOT EXISTS idx_clan_members_clan ON clan_members (clan_id);
 CREATE INDEX IF NOT EXISTS idx_clans_score ON clans (score DESC, wins DESC);
 
@@ -668,6 +696,18 @@ class Database:
             if "welcome_enabled" not in gs_cols:
                 await self._sqlite_conn.execute(
                     "ALTER TABLE group_settings ADD COLUMN welcome_enabled INTEGER NOT NULL DEFAULT 1"
+                )
+            if "anti_link" not in gs_cols:
+                await self._sqlite_conn.execute(
+                    "ALTER TABLE group_settings ADD COLUMN anti_link INTEGER NOT NULL DEFAULT 0"
+                )
+            if "anti_flood" not in gs_cols:
+                await self._sqlite_conn.execute(
+                    "ALTER TABLE group_settings ADD COLUMN anti_flood INTEGER NOT NULL DEFAULT 0"
+                )
+            if "disabled_roles" not in gs_cols:
+                await self._sqlite_conn.execute(
+                    "ALTER TABLE group_settings ADD COLUMN disabled_roles TEXT NOT NULL DEFAULT '[]'"
                 )
             await self._sqlite_conn.commit()
             logger.info("Connected to local SQLite database: %s", self.target)
@@ -2179,7 +2219,8 @@ class Database:
         async with self._session() as s:
             row = await s.fetchone(
                 """
-                SELECT chat_id, mode, night_silence, dead_silence, spectator_silence, welcome_enabled, min_players
+                SELECT chat_id, mode, night_silence, dead_silence, spectator_silence,
+                       welcome_enabled, anti_link, anti_flood, min_players, disabled_roles
                 FROM group_settings WHERE chat_id = ?
                 """,
                 chat_id,
@@ -2187,15 +2228,27 @@ class Database:
         if row is None:
             gs = GroupSettings(chat_id=chat_id, min_players=self.config.min_players)
         else:
+            raw_mode = str(row["mode"])
+            raw_disabled = row.get("disabled_roles") or "[]"
+            try:
+                parsed_dis = json.loads(raw_disabled)
+                disabled_tuple = tuple(sorted({str(x) for x in parsed_dis if isinstance(x, str)})) if isinstance(parsed_dis, list) else ()
+            except (ValueError, TypeError):
+                disabled_tuple = ()
             gs = GroupSettings(
                 chat_id=int(row["chat_id"]),
-                mode=str(row["mode"]),
+                mode=(raw_mode if raw_mode in VALID_GAME_MODES else "classic"),
                 night_silence=bool(int(row["night_silence"])),
                 dead_silence=bool(int(row["dead_silence"])),
                 spectator_silence=bool(int(row.get("spectator_silence", 1))),
                 welcome_enabled=bool(int(row.get("welcome_enabled", 1))),
+                anti_link=bool(int(row.get("anti_link", 0))),
+                anti_flood=bool(int(row.get("anti_flood", 0))),
                 min_players=max(4, min(10, int(row["min_players"]))),
+                disabled_roles=disabled_tuple,
             )
+        if len(self._cache_group_settings) > 500:
+            self._cache_group_settings.clear()
         self._cache_group_settings[chat_id] = gs
         return gs
 
@@ -2208,30 +2261,44 @@ class Database:
         dead_silence: Optional[bool] = None,
         spectator_silence: Optional[bool] = None,
         welcome_enabled: Optional[bool] = None,
+        anti_link: Optional[bool] = None,
+        anti_flood: Optional[bool] = None,
         min_players: Optional[int] = None,
+        disabled_roles: Optional[List[str]] = None,
     ) -> GroupSettings:
         cur = await self.get_group_settings(chat_id)
-        new_mode = mode if mode in ("classic", "fast") else cur.mode
+        new_mode = mode if mode in VALID_GAME_MODES else cur.mode
         new_night = cur.night_silence if night_silence is None else night_silence
         new_dead = cur.dead_silence if dead_silence is None else dead_silence
         new_spec = cur.spectator_silence if spectator_silence is None else spectator_silence
         new_welc = cur.welcome_enabled if welcome_enabled is None else welcome_enabled
+        new_link = cur.anti_link if anti_link is None else anti_link
+        new_flood = cur.anti_flood if anti_flood is None else anti_flood
         new_min = max(4, min(10, min_players)) if min_players is not None else cur.min_players
+        new_dis = (
+            tuple(sorted({str(x) for x in disabled_roles if str(x) not in ("don", "civilian")}))
+            if disabled_roles is not None
+            else cur.disabled_roles
+        )
 
         async with self._session(write=True) as s:
             await s.execute(
                 """
                 INSERT INTO group_settings (
-                    chat_id, mode, night_silence, dead_silence, spectator_silence, welcome_enabled, min_players
+                    chat_id, mode, night_silence, dead_silence, spectator_silence,
+                    welcome_enabled, anti_link, anti_flood, min_players, disabled_roles
                 )
-                VALUES (?, ?, ?, ?, ?, ?, ?)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT(chat_id) DO UPDATE SET
                     mode = EXCLUDED.mode,
                     night_silence = EXCLUDED.night_silence,
                     dead_silence = EXCLUDED.dead_silence,
                     spectator_silence = EXCLUDED.spectator_silence,
                     welcome_enabled = EXCLUDED.welcome_enabled,
-                    min_players = EXCLUDED.min_players
+                    anti_link = EXCLUDED.anti_link,
+                    anti_flood = EXCLUDED.anti_flood,
+                    min_players = EXCLUDED.min_players,
+                    disabled_roles = EXCLUDED.disabled_roles
                 """,
                 chat_id,
                 new_mode,
@@ -2239,7 +2306,10 @@ class Database:
                 1 if new_dead else 0,
                 1 if new_spec else 0,
                 1 if new_welc else 0,
+                1 if new_link else 0,
+                1 if new_flood else 0,
                 new_min,
+                json.dumps(list(new_dis)),
             )
         gs = GroupSettings(
             chat_id=chat_id,
@@ -2248,10 +2318,24 @@ class Database:
             dead_silence=new_dead,
             spectator_silence=new_spec,
             welcome_enabled=new_welc,
+            anti_link=new_link,
+            anti_flood=new_flood,
             min_players=new_min,
+            disabled_roles=new_dis,
         )
         self._cache_group_settings[chat_id] = gs
         return gs
+
+    async def toggle_group_role(self, chat_id: int, role_value: str) -> GroupSettings:
+        cur = await self.get_group_settings(chat_id)
+        if role_value in ("don", "civilian"):
+            return cur
+        dis = set(cur.disabled_roles)
+        if role_value in dis:
+            dis.remove(role_value)
+        else:
+            dis.add(role_value)
+        return await self.update_group_settings(chat_id, disabled_roles=list(dis))
 
     # ---------------- CASES (GACHA) ----------------
 
@@ -3074,3 +3158,84 @@ class Database:
 
     async def reset_all_custom_prices(self) -> None:
         await self._save_custom_prices({})
+
+    # ---------------- PAIRS (/para, /mypara, /unpara) ----------------
+
+    async def get_user_pair(self, user_id: int) -> Optional[Tuple[int, str, str]]:
+        """Return (partner_id, partner_full_name, created_at) or None."""
+        async with self._session() as s:
+            row = await s.fetchone(
+                """
+                SELECT user1_id, user2_id, created_at
+                FROM user_pairs
+                WHERE user1_id = ? OR user2_id = ?
+                """,
+                user_id,
+                user_id,
+            )
+            if row is None:
+                return None
+            u1, u2 = int(row["user1_id"]), int(row["user2_id"])
+            partner_id = u2 if u1 == user_id else u1
+            urow = await s.fetchone("SELECT full_name FROM users WHERE user_id = ?", partner_id)
+            partner_name = str(urow["full_name"]) if urow else f"User {partner_id}"
+            return partner_id, partner_name, str(row["created_at"])
+
+    async def create_pair(self, user_a: int, user_b: int) -> Tuple[bool, str]:
+        if user_a == user_b:
+            return False, "❌ O'zingiz bilan para bo'la olmaysiz."
+        u1, u2 = (user_a, user_b) if user_a < user_b else (user_b, user_a)
+        async with self._session(write=True) as s:
+            ex = await s.fetchone(
+                """
+                SELECT user1_id, user2_id FROM user_pairs
+                WHERE user1_id IN (?, ?) OR user2_id IN (?, ?)
+                """,
+                u1,
+                u2,
+                u1,
+                u2,
+            )
+            if ex is not None:
+                return False, "❌ Foydalanuvchilardan birida allaqachon para bor!"
+            await s.execute(
+                "INSERT INTO user_pairs (user1_id, user2_id, created_at) VALUES (?, ?, ?)",
+                u1,
+                u2,
+                self._now_iso(),
+            )
+        return True, "💍 Para muvaffaqiyatli yaratildi!"
+
+    async def remove_pair(self, user_id: int) -> Tuple[bool, Optional[int], str]:
+        """Break up user's pair. Returns (removed, partner_id, partner_name)."""
+        async with self._session(write=True) as s:
+            row = await s.fetchone(
+                "SELECT user1_id, user2_id FROM user_pairs WHERE user1_id = ? OR user2_id = ?",
+                user_id,
+                user_id,
+            )
+            if row is None:
+                return False, None, ""
+            u1, u2 = int(row["user1_id"]), int(row["user2_id"])
+            partner_id = u2 if u1 == user_id else u1
+            urow = await s.fetchone("SELECT full_name FROM users WHERE user_id = ?", partner_id)
+            partner_name = str(urow["full_name"]) if urow else f"User {partner_id}"
+            await s.execute(
+                "DELETE FROM user_pairs WHERE user1_id = ? AND user2_id = ?",
+                u1,
+                u2,
+            )
+        return True, partner_id, partner_name
+
+    async def get_pairs_for_users(self, user_ids: List[int]) -> List[Tuple[int, int]]:
+        """Return all active (u1, u2) pairs where BOTH users are in user_ids."""
+        if len(user_ids) < 2:
+            return []
+        id_set = set(user_ids)
+        async with self._session() as s:
+            rows = await s.fetchall("SELECT user1_id, user2_id FROM user_pairs")
+        return [
+            (int(r["user1_id"]), int(r["user2_id"]))
+            for r in rows
+            if int(r["user1_id"]) in id_set and int(r["user2_id"]) in id_set
+        ]

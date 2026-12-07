@@ -44,6 +44,12 @@ class PlayerState:
     cursed_this_night: bool = False   # Cursed by Wizard: hero defense disabled tonight
     afk_strikes: int = 0
 
+    # Special game modes & Dublyor state
+    is_zombie: bool = False            # Zombie mode: infected player
+    partner_id: Optional[int] = None   # Para mode: linked partner user_id
+    team: Optional[str] = None         # Clan mode: "red" | "blue"
+    stolen_role_id: Optional[RoleId] = None  # Dublyor: stolen role active for 1 night
+
     # Game performance stats
     kills: int = 0
     damage_dealt: int = 0
@@ -53,6 +59,12 @@ class PlayerState:
     @property
     def role(self) -> Role:
         return get_role(self.role_id)
+
+    @property
+    def effective_role_id(self) -> RoleId:
+        if self.role_id == RoleId.DUBLYOR and self.stolen_role_id is not None:
+            return self.stolen_role_id
+        return self.role_id
 
     @property
     def mention_html(self) -> str:
@@ -92,9 +104,10 @@ class NightActions:
     lawyer_target: Optional[int] = None
     bodyguard_target: Optional[int] = None
     wizard_target: Optional[int] = None
-    thief_target: Optional[int] = None
+    dublyor_target: Optional[int] = None
     journalist_first: Optional[int] = None
     journalist_second: Optional[int] = None
+    zombie_votes: Dict[int, int] = field(default_factory=dict)  # zombie_uid -> target_uid
     acted_users: Set[int] = field(default_factory=set)
 
     def clear(self) -> None:
@@ -108,9 +121,10 @@ class NightActions:
         self.lawyer_target = None
         self.bodyguard_target = None
         self.wizard_target = None
-        self.thief_target = None
+        self.dublyor_target = None
         self.journalist_first = None
         self.journalist_second = None
+        self.zombie_votes.clear()
         self.acted_users.clear()
 
 
@@ -137,6 +151,7 @@ class GameState:
     dead_silence: bool = True
     spectator_silence: bool = True
     min_players: int = 4
+    disabled_roles: Set[RoleId] = field(default_factory=set)
 
     # Lobby & async coordination
     lobby_message_id: Optional[int] = None
@@ -157,7 +172,10 @@ class GameState:
         return [p for p in self.players.values() if p.alive]
 
     def alive_by_role(self, role_id: RoleId) -> List[PlayerState]:
-        return [p for p in self.players.values() if p.alive and p.role_id == role_id]
+        return [
+            p for p in self.players.values()
+            if p.alive and p.effective_role_id == role_id and not (self.mode == "zombie" and p.is_zombie)
+        ]
 
     def alive_by_faction(self, faction: Faction) -> List[PlayerState]:
         return [p for p in self.players.values() if p.alive and p.role.faction == faction]
@@ -166,7 +184,11 @@ class GameState:
         """Set of alive players who have an actionable night choice (role action or hero shield)."""
         actors: Set[int] = set()
         for p in self.alive_players():
-            if p.role_id in (
+            if self.mode == "zombie" and p.is_zombie:
+                actors.add(p.user_id)
+                continue
+            eff = p.effective_role_id
+            if eff in (
                 RoleId.DON,
                 RoleId.MAFIA,
                 RoleId.MANIAC,
@@ -177,10 +199,10 @@ class GameState:
                 RoleId.BODYGUARD,
                 RoleId.WIZARD,
                 RoleId.JOURNALIST,
-                RoleId.THIEF,
+                RoleId.DUBLYOR,
             ):
                 actors.add(p.user_id)
-            elif p.role_id == RoleId.SNIPER and p.ammo > 0:
+            elif eff == RoleId.SNIPER and (p.ammo > 0 or p.stolen_role_id == RoleId.SNIPER):
                 actors.add(p.user_id)
             elif not p.role.can_deal_damage and p.hero is not None:
                 # Peaceful/civilian player with Hero can activate hero shield
@@ -188,13 +210,48 @@ class GameState:
         return actors
 
     def check_winner(self) -> Optional[str]:
-        """Return winning side code ('peaceful', 'mafia', 'maniac', 'suicide', 'draw') or None."""
-        if self.suicide_winner_id is not None:
-            return "suicide"
-
+        """Return winning side code or None."""
         alive = self.alive_players()
         if not alive:
             return "draw"
+
+        # -------- ZOMBIE MODE --------
+        if self.mode == "zombie":
+            alive_zombies = [p for p in alive if p.is_zombie]
+            alive_humans = [p for p in alive if not p.is_zombie]
+            if not alive_zombies:
+                return "humans"
+            if not alive_humans:
+                return "zombies"
+            return None
+
+        # -------- PARA MODE (Couples Battle) --------
+        if self.mode == "para":
+            units = set()
+            for p in alive:
+                if p.partner_id is not None and p.partner_id in self.players and self.players[p.partner_id].alive:
+                    units.add((min(p.user_id, p.partner_id), max(p.user_id, p.partner_id)))
+                else:
+                    units.add((p.user_id,))
+            if len(units) <= 1:
+                return "pair"
+            return None
+
+        # -------- CLAN MODE (Red vs Blue) --------
+        if self.mode == "clan":
+            alive_red = [p for p in alive if p.team == "red"]
+            alive_blue = [p for p in alive if p.team == "blue"]
+            if not alive_red and not alive_blue:
+                return "draw"
+            if not alive_blue:
+                return "clan_red"
+            if not alive_red:
+                return "clan_blue"
+            return None
+
+        # -------- CLASSIC / FAST MODES --------
+        if self.suicide_winner_id is not None:
+            return "suicide"
 
         mafia_alive = [p for p in alive if p.role.faction == Faction.MAFIA]
         maniac_alive = [p for p in alive if p.role_id == RoleId.MANIAC]

@@ -9,7 +9,7 @@ from bot.database import GroupSettings, OwnedHero, PromoCode, RequiredChannel, S
 from bot.game.state import PlayerState
 from bot.models.heroes import Hero, get_upgrade_cost, list_heroes
 from bot.models.items import list_items
-from bot.models.roles import ROLES
+from bot.models.roles import ROLES, TOGGLEABLE_ROLES
 
 
 def main_menu_kb(
@@ -663,23 +663,63 @@ def referral_kb(share_url: Optional[str] = None) -> InlineKeyboardMarkup:
 
 
 def group_settings_kb(gs: GroupSettings) -> InlineKeyboardMarkup:
-    mode_lbl = "⚡ Rejim: Tezkor" if gs.mode == "fast" else "🎩 Rejim: Klassik"
+    mode_labels = {
+        "classic": "🎩 Rejim: Klassik",
+        "fast": "⚡ Rejim: Tezkor",
+        "zombie": "🧟 Rejim: Zombi",
+        "para": "💞 Rejim: Para",
+        "clan": "⚔️ Rejim: Klan",
+    }
+    mode_lbl = mode_labels.get(gs.mode, "🎩 Rejim: Klassik")
     night_lbl = "🔇 Tungi sukunat: ON" if gs.night_silence else "🔊 Tungi sukunat: OFF"
     dead_lbl = "🔇 O'liklar sukuti: ON" if gs.dead_silence else "🔊 O'liklar sukuti: OFF"
     spec_lbl = "🤐 Tomoshabin sukuti: ON" if gs.spectator_silence else "🗣️ Tomoshabin sukuti: OFF"
     welc_lbl = "👋 Welcome: ON" if gs.welcome_enabled else "👋 Welcome: OFF"
+    link_lbl = "🔗 Anti-link: ON" if gs.anti_link else "🔗 Anti-link: OFF"
+    flood_lbl = "🌊 Anti-flood: ON" if gs.anti_flood else "🌊 Anti-flood: OFF"
     kb = InlineKeyboardBuilder()
     kb.row(InlineKeyboardButton(text=mode_lbl, callback_data=f"gset:{gs.chat_id}:mode"))
-    kb.row(InlineKeyboardButton(text=night_lbl, callback_data=f"gset:{gs.chat_id}:night"))
-    kb.row(InlineKeyboardButton(text=dead_lbl, callback_data=f"gset:{gs.chat_id}:dead"))
-    kb.row(InlineKeyboardButton(text=spec_lbl, callback_data=f"gset:{gs.chat_id}:spec"))
-    kb.row(InlineKeyboardButton(text=welc_lbl, callback_data=f"gset:{gs.chat_id}:welc"))
+    kb.row(
+        InlineKeyboardButton(text=night_lbl, callback_data=f"gset:{gs.chat_id}:night"),
+        InlineKeyboardButton(text=dead_lbl, callback_data=f"gset:{gs.chat_id}:dead"),
+    )
+    kb.row(
+        InlineKeyboardButton(text=spec_lbl, callback_data=f"gset:{gs.chat_id}:spec"),
+        InlineKeyboardButton(text=welc_lbl, callback_data=f"gset:{gs.chat_id}:welc"),
+    )
+    kb.row(
+        InlineKeyboardButton(text=link_lbl, callback_data=f"gset:{gs.chat_id}:link"),
+        InlineKeyboardButton(text=flood_lbl, callback_data=f"gset:{gs.chat_id}:flood"),
+    )
     kb.row(
         InlineKeyboardButton(
-            text=f"👥 Min o'yinchilar: {gs.min_players} (o'zgartirish)",
+            text=f"🎭 Rollar ({len(TOGGLEABLE_ROLES) - len(gs.disabled_roles)}/{len(TOGGLEABLE_ROLES)} faol)",
+            callback_data=f"gset:{gs.chat_id}:roles",
+        ),
+        InlineKeyboardButton(
+            text=f"👥 Min: {gs.min_players}",
             callback_data=f"gset:{gs.chat_id}:minp",
-        )
+        ),
     )
+    return kb.as_markup()
+
+
+def group_roles_kb(gs: GroupSettings) -> InlineKeyboardMarkup:
+    disabled_set = set(gs.disabled_roles)
+    kb = InlineKeyboardBuilder()
+    buttons: List[InlineKeyboardButton] = []
+    for rid in TOGGLEABLE_ROLES:
+        role = ROLES[rid]
+        mark = "❌" if rid.value in disabled_set else "✅"
+        buttons.append(
+            InlineKeyboardButton(
+                text=f"{mark} {role.emoji} {role.name}",
+                callback_data=f"grole:{gs.chat_id}:{rid.value}",
+            )
+        )
+    for idx in range(0, len(buttons), 2):
+        kb.row(*buttons[idx:idx + 2])
+    kb.row(InlineKeyboardButton(text="⬅️ Sozlamalar", callback_data=f"gset:{gs.chat_id}:back"))
     return kb.as_markup()
 
 

@@ -3,7 +3,7 @@ from __future__ import annotations
 import random
 from dataclasses import dataclass
 from enum import Enum
-from typing import Dict, List
+from typing import Dict, List, Optional, Set
 
 
 class Faction(str, Enum):
@@ -27,7 +27,7 @@ class RoleId(str, Enum):
     BODYGUARD = "bodyguard"
     WIZARD = "wizard"
     JOURNALIST = "journalist"
-    THIEF = "thief"
+    DUBLYOR = "dublyor"
 
 
 @dataclass(frozen=True)
@@ -241,19 +241,35 @@ ROLES: Dict[RoleId, Role] = {
             "ekanini lichkada bilib olasiz! Geroyingiz bo'lsa, kechasi 🛡️ himoya olasiz."
         ),
     ),
-    RoleId.THIEF: Role(
-        id=RoleId.THIEF,
-        name="Qaroqchi",
-        emoji="🦊",
+    RoleId.DUBLYOR: Role(
+        id=RoleId.DUBLYOR,
+        name="Dublyor",
+        emoji="🎭",
         faction=Faction.MAFIA,
         can_deal_damage=False,
         base_damage=0,
         base_hp=100,
         description=(
-            "Mafiya razvedkachisi! Har kecha bir o'yinchining harakatini bloklaysiz va uning "
-            "aniq rolini bilib olasiz. Tungi Mafiya chatida ham qatnashasiz!"
+            "Mafiya dublyori! Tunda tanlagan o'yinchining ishini o'g'irlaydi (uning harakati "
+            "o'sha tun bloklanadi) va keyingi tunda uning o'rnidan 1 tun o'sha rol ishini bajaradi!"
         ),
     ),
+}
+
+CORE_REQUIRED_ROLES: Set[RoleId] = {RoleId.DON, RoleId.CIVILIAN}
+TOGGLEABLE_ROLES: List[RoleId] = [r for r in ROLES.keys() if r not in CORE_REQUIRED_ROLES]
+ACTIONABLE_STEAL_ROLES: Set[RoleId] = {
+    RoleId.DON,
+    RoleId.MAFIA,
+    RoleId.MANIAC,
+    RoleId.SNIPER,
+    RoleId.DOCTOR,
+    RoleId.COMMISSAR,
+    RoleId.LOVER,
+    RoleId.LAWYER,
+    RoleId.BODYGUARD,
+    RoleId.WIZARD,
+    RoleId.JOURNALIST,
 }
 
 
@@ -261,37 +277,44 @@ def get_role(role_id: RoleId) -> Role:
     return ROLES[role_id]
 
 
-def build_role_pool(player_count: int) -> List[RoleId]:
-    """Build a balanced list of Mafia roles for 4..20 players."""
+def build_role_pool(
+    player_count: int,
+    disabled_roles: Optional[Set[RoleId]] = None,
+) -> List[RoleId]:
+    """Build a balanced list of Mafia roles for 4..20 players, skipping group-disabled roles."""
     if player_count < 4:
         raise ValueError("Kamida 4 ta o'yinchi kerak.")
 
-    pool: List[RoleId] = [RoleId.DON, RoleId.DOCTOR, RoleId.COMMISSAR]
+    disabled = (disabled_roles or set()) - CORE_REQUIRED_ROLES
+
+    candidates: List[RoleId] = [RoleId.DON, RoleId.DOCTOR, RoleId.COMMISSAR]
 
     if player_count >= 5:
-        pool.append(RoleId.MAFIA)
+        candidates.append(RoleId.MAFIA)
     if player_count >= 6:
-        pool.append(RoleId.LOVER)
+        candidates.append(RoleId.LOVER)
     if player_count >= 7:
-        pool.append(RoleId.MANIAC)
+        candidates.append(RoleId.MANIAC)
     if player_count >= 8:
-        pool.append(RoleId.SNIPER)
+        candidates.append(RoleId.SNIPER)
     if player_count >= 9:
-        pool.append(RoleId.BODYGUARD)
+        candidates.append(RoleId.BODYGUARD)
     if player_count >= 10:
-        pool.append(RoleId.LAWYER)
+        candidates.append(RoleId.LAWYER)
     if player_count >= 11:
-        pool.append(RoleId.SUICIDE)
+        candidates.append(RoleId.SUICIDE)
     if player_count >= 12:
-        pool.append(RoleId.WIZARD)
+        candidates.append(RoleId.WIZARD)
     if player_count >= 13:
-        pool.append(RoleId.KAMIKAZE)
+        candidates.append(RoleId.KAMIKAZE)
     if player_count >= 14:
-        pool.append(RoleId.JOURNALIST)
+        candidates.append(RoleId.JOURNALIST)
     if player_count >= 15:
-        pool.append(RoleId.THIEF)
+        candidates.append(RoleId.DUBLYOR)
     if player_count >= 17:
-        pool.append(RoleId.MAFIA)
+        candidates.append(RoleId.MAFIA)
+
+    pool = [r for r in candidates if r not in disabled]
 
     while len(pool) < player_count:
         pool.append(RoleId.CIVILIAN)
@@ -302,9 +325,10 @@ def build_role_pool(player_count: int) -> List[RoleId]:
 def distribute_roles(
     player_ids: List[int],
     active_role_boost_ids: set[int] | None = None,
+    disabled_roles: Optional[Set[RoleId]] = None,
 ) -> Dict[int, RoleId]:
     """Assign roles to players, prioritizing special roles for active_role item holders."""
-    pool = build_role_pool(len(player_ids))
+    pool = build_role_pool(len(player_ids), disabled_roles=disabled_roles)
     special_roles = [r for r in pool if ROLES[r].is_special]
     civilian_roles = [r for r in pool if not ROLES[r].is_special]
 

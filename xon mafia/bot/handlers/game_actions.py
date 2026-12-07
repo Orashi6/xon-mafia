@@ -34,7 +34,7 @@ async def cb_night_action(cb: CallbackQuery, game_manager: GameManager) -> None:
             await cb.answer("⏳ Hozir tun fazasi emas.", show_alert=True)
             return
         player = game.players.get(cb.from_user.id)
-        if player is None or not player.alive or player.role_id != RoleId.COMMISSAR:
+        if player is None or not player.alive or player.effective_role_id != RoleId.COMMISSAR:
             await cb.answer("❌ Bu amal faqat tirik Komissar uchun.", show_alert=True)
             return
 
@@ -228,9 +228,9 @@ async def on_mafia_night_chat(message: Message, game_manager: GameManager) -> No
                 pass
         return
 
-    relayed = await game_manager.relay_mafia_chat(message.from_user.id, message.text)
-    if relayed:
+    relayed, reply_note = await game_manager.relay_mode_chat(message.from_user.id, message.text)
+    if relayed and reply_note:
         try:
-            await message.reply("📨 Mafiya sheriklaringizga yuborildi.")
+            await message.reply(reply_note)
         except TelegramAPIError:
             pass
