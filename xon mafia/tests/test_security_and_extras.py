@@ -197,8 +197,10 @@ def test_new_roles_bodyguard_wizard_suicide_mafia_chat_and_single_game_per_playe
 def test_chat_keeper_mute_duration_and_dot_commands():
     from bot.handlers.chat_keeper import (
         DOT_CMD_RE,
+        _bulk_cancel_kb,
         _cancel_action_kb,
         _reason_line,
+        extract_target_tokens,
         format_del_notice,
         parse_mute_args,
         parse_mute_duration,
@@ -231,18 +233,36 @@ def test_chat_keeper_mute_duration_and_dot_commands():
     assert format_del_notice(42, "Ali", "") is None
     assert format_del_notice(42, "Ali", "   ") is None
 
-    # Cancel inline buttons for mute & warn
+    # Cancel inline buttons for mute, warn, & ban
     kb_mute = _cancel_action_kb("unmute", -1001, 42)
     assert kb_mute.inline_keyboard[0][0].callback_data == "ck:unmute:-1001:42"
     kb_warn = _cancel_action_kb("unwarn", -1001, 42)
     assert kb_warn.inline_keyboard[0][0].callback_data == "ck:unwarn:-1001:42"
+    kb_ban = _cancel_action_kb("unban", -1001, 42)
+    assert kb_ban.inline_keyboard[0][0].callback_data == "ck:unban:-1001:42"
 
     assert DOT_CMD_RE.match(".mute 10m spam") is not None
     assert DOT_CMD_RE.match(".ban qoidabuzar") is not None
+    assert DOT_CMD_RE.match(".multiban @ali @vali 123456789 spam") is not None
+    assert DOT_CMD_RE.match(".mban @ali, @vali") is not None
     assert DOT_CMD_RE.match(".del") is not None
+    assert DOT_CMD_RE.match(".delwarn reklama") is not None
+    assert DOT_CMD_RE.match(".dwarn spam") is not None
+    assert DOT_CMD_RE.match(".dw") is not None
+    assert DOT_CMD_RE.match(".info") is not None
+    assert DOT_CMD_RE.match(".info @ali") is not None
     assert DOT_CMD_RE.match(".unmute") is not None
     assert DOT_CMD_RE.match(".unban 12345") is not None
     assert DOT_CMD_RE.match("salom .del") is None
+
+    # Multi-target token extractor (handles @username, >=5-digit IDs, commas, preserves duration/reason)
+    assert extract_target_tokens("@ali @vali 123456789 15m spam") == (["@ali", "@vali", "123456789"], "15m spam")
+    assert extract_target_tokens("@ali,@vali,987654321 reklama") == (["@ali", "@vali", "987654321"], "reklama")
+    assert extract_target_tokens("15m spam") == ([], "15m spam")
+    assert extract_target_tokens("15 spam") == ([], "15 spam")  # 2-digit duration is NOT treated as user_id!
+    assert extract_target_tokens("123456789") == (["123456789"], "")
+    bkb = _bulk_cancel_kb("unban", -1001, [11111, 22222])
+    assert bkb.inline_keyboard[0][0].callback_data.startswith("ckm:")
 
 
 def test_admin_configurable_exchange_rates(tmp_path: Path):
@@ -289,8 +309,10 @@ def test_group_member_tracking_and_tag_batches(tmp_path: Path):
             for uid in range(1, 9):
                 await db.record_group_member(-10077, uid, f"User{uid}", f"u{uid}")
 
-            # Duplicate call hits in-memory cache cleanly
+            # Duplicate call hits in-memory cache cleanly; first_seen_at recorded for .info
             await db.record_group_member(-10077, 1, "User1", "u1")
+            rec1 = await db.get_group_member_record(-10077, 1)
+            assert rec1 is not None and len(rec1["first_seen_at"]) >= 10
 
             members = await db.get_group_members(-10077, limit=100)
             assert len(members) == 8
@@ -474,8 +496,8 @@ def test_group_moderators_permissions_and_db(tmp_path: Path):
     assert DOT_CMD_RE.match(".unmoder 12345") is not None
     assert DOT_CMD_RE.match(".moders") is not None
 
-    # Moderators can use up to mute (del, warn, unwarn, mute, unmute) — NO ban/unban/lock/unlock/moder
-    assert {"del", "warn", "unwarn", "mute", "unmute"} == set(MODER_ALLOWED_CMDS)
+    # Moderators can use up to mute (del, warn, delwarn/dwarn/dw, unwarn, mute, unmute) — NO ban/unban/lock/unlock/moder
+    assert {"del", "warn", "delwarn", "dwarn", "dw", "unwarn", "mute", "unmute"} == set(MODER_ALLOWED_CMDS)
     assert "ban" not in MODER_ALLOWED_CMDS
     assert "unban" not in MODER_ALLOWED_CMDS
     assert "lock" not in MODER_ALLOWED_CMDS

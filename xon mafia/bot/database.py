@@ -433,6 +433,7 @@ POSTGRES_SCHEMA_STATEMENTS = [
     "ALTER TABLE group_settings ADD COLUMN IF NOT EXISTS anti_link INTEGER NOT NULL DEFAULT 0",
     "ALTER TABLE group_settings ADD COLUMN IF NOT EXISTS anti_flood INTEGER NOT NULL DEFAULT 0",
     "ALTER TABLE group_settings ADD COLUMN IF NOT EXISTS disabled_roles TEXT NOT NULL DEFAULT '[]'",
+    "ALTER TABLE group_members ADD COLUMN IF NOT EXISTS first_seen_at TEXT NOT NULL DEFAULT ''",
 ]
 
 SQLITE_SCHEMA_SCRIPT = """
@@ -543,6 +544,7 @@ CREATE TABLE IF NOT EXISTS group_members (
     user_id INTEGER NOT NULL,
     full_name TEXT NOT NULL,
     username TEXT,
+    first_seen_at TEXT NOT NULL DEFAULT '',
     last_seen_at TEXT NOT NULL,
     PRIMARY KEY (chat_id, user_id)
 );
@@ -708,6 +710,12 @@ class Database:
             if "disabled_roles" not in gs_cols:
                 await self._sqlite_conn.execute(
                     "ALTER TABLE group_settings ADD COLUMN disabled_roles TEXT NOT NULL DEFAULT '[]'"
+                )
+            cur_gm = await self._sqlite_conn.execute("PRAGMA table_info(group_members)")
+            gm_cols = {r["name"] for r in await cur_gm.fetchall()}
+            if "first_seen_at" not in gm_cols:
+                await self._sqlite_conn.execute(
+                    "ALTER TABLE group_members ADD COLUMN first_seen_at TEXT NOT NULL DEFAULT ''"
                 )
             await self._sqlite_conn.commit()
             logger.info("Connected to local SQLite database: %s", self.target)
@@ -2520,25 +2528,94 @@ class Database:
             return
         clean_name = (full_name or f"Player {user_id}").strip()[:64]
         clean_user = username.lstrip("@") if username else None
+        now_iso = self._now_iso()
         async with self._session(write=True) as s:
             await s.execute(
                 """
-                INSERT INTO group_members (chat_id, user_id, full_name, username, last_seen_at)
-                VALUES (?, ?, ?, ?, ?)
+                INSERT INTO group_members (chat_id, user_id, full_name, username, first_seen_at, last_seen_at)
+                VALUES (?, ?, ?, ?, ?, ?)
                 ON CONFLICT(chat_id, user_id) DO UPDATE SET
                     full_name = EXCLUDED.full_name,
                     username = EXCLUDED.username,
+                    first_seen_at = CASE
+                        WHEN group_members.first_seen_at = '' THEN EXCLUDED.first_seen_at
+                        ELSE group_members.first_seen_at
+                    END,
                     last_seen_at = EXCLUDED.last_seen_at
                 """,
                 chat_id,
                 user_id,
                 clean_name,
                 clean_user,
-                self._now_iso(),
+                now_iso,
+                now_iso,
             )
         if len(self._seen_group_members) > 10000:
             self._seen_group_members.clear()
         self._seen_group_members.add(key)
+
+    async def get_group_member_record(self, chat_id: int, user_id: int) -> Optional[Dict[str, Any]]:
+        async with self._session() as s:
+            row = await s.fetchone(
+                """
+                SELECT user_id, full_name, username, first_seen_at, last_seen_at
+                FROM group_members
+                WHERE chat_id = ? AND user_id = ?
+                """,
+                chat_id,
+                user_id,
+            )
+        if row is None:
+            return None
+        return {
+            "user_id": int(row["user_id"]),
+            "full_name": str(row["full_name"]),
+            "username": row["username"],
+            "first_seen_at": str(row.get("first_seen_at") or row["last_seen_at"] or ""),
+            "last_seen_at": str(row["last_seen_at"] or ""),
+        }
+
+    async def get_group_user_stats(self, chat_id: int, user_id: int) -> Optional[Dict[str, int]]:
+        async with self._session() as s:
+            row = await s.fetchone(
+                """
+                SELECT games_played, wins, kills
+                FROM group_stats
+                WHERE chat_id = ? AND user_id = ?
+                """,
+                chat_id,
+                user_id,
+            )
+        if row is None:
+            return None
+        return {
+            "games_played": int(row["games_played"]),
+            "wins": int(row["wins"]),
+            "kills": int(row["kills"]),
+        }
+
+    async def find_group_member(self, chat_id: int, ref: str) -> Optional[Tuple[int, str]]:
+        """Find a group member by numeric user_id or @username."""
+        clean = (ref or "").strip()
+        if not clean:
+            return None
+        async with self._session() as s:
+            if clean.isdigit():
+                row = await s.fetchone(
+                    "SELECT user_id, full_name FROM group_members WHERE chat_id = ? AND user_id = ?",
+                    chat_id,
+                    int(clean),
+                )
+            else:
+                uname = clean.lstrip("@").lower()
+                row = await s.fetchone(
+                    "SELECT user_id, full_name FROM group_members WHERE chat_id = ? AND LOWER(COALESCE(username, '')) = ?",
+                    chat_id,
+                    uname,
+                )
+        if row is None:
+            return None
+        return int(row["user_id"]), str(row["full_name"])
 
     async def get_group_members(self, chat_id: int, limit: int = 100) -> List[Tuple[int, str]]:
         async with self._session() as s:
