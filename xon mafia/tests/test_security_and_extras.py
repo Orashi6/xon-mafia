@@ -199,7 +199,10 @@ def test_chat_keeper_mute_duration_and_dot_commands():
         DOT_CMD_RE,
         _bulk_cancel_kb,
         _cancel_action_kb,
+        _format_member_status,
         _reason_line,
+        _user_tag_id,
+        build_user_info_text,
         extract_target_tokens,
         format_del_notice,
         parse_mute_args,
@@ -263,6 +266,26 @@ def test_chat_keeper_mute_duration_and_dot_commands():
     assert extract_target_tokens("123456789") == (["123456789"], "")
     bkb = _bulk_cancel_kb("unban", -1001, [11111, 22222])
     assert bkb.inline_keyboard[0][0].callback_data.startswith("ckm:")
+
+    # Clean GroupHelp-style formatting & .info card
+    assert "@codeauthors [<code>7867630106</code>]" == _user_tag_id(7867630106, "FA", "codeauthors")
+    info_txt = build_user_info_text(
+        user_id=7867630106,
+        full_name="FA",
+        username="codeauthors",
+        status_label=_format_member_status("restricted", is_muted=True, until_date="2026-12-08T05:51:00+00:00"),
+        custom_title="Taskmaster",
+        warns_count=2,
+        joined_at="2026-01-01T18:50:00+00:00",
+        lang_code="en",
+    )
+    assert "#id7867630106" in info_txt
+    assert "@codeauthors" in info_txt
+    assert "Taskmaster" in info_txt
+    assert "2/3" in info_txt
+    assert "08/12/26 · 10:51" in info_txt
+    assert "01/01/26 · 23:50" in info_txt
+    assert "English" in info_txt
 
 
 def test_admin_configurable_exchange_rates(tmp_path: Path):

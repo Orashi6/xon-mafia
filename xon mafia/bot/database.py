@@ -100,6 +100,7 @@ class UserProfile:
     vip_until: Optional[str] = None
     referred_by: Optional[int] = None
     referral_rewarded: bool = False
+    created_at: str = ""
 
     @property
     def is_vip(self) -> bool:
@@ -776,6 +777,7 @@ class Database:
             vip_until=row.get("vip_until"),
             referred_by=int(row["referred_by"]) if row.get("referred_by") is not None else None,
             referral_rewarded=bool(row.get("referral_rewarded", 0)),
+            created_at=str(row.get("created_at") or ""),
         )
 
     async def _log_tx(

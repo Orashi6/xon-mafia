@@ -10,6 +10,7 @@ from typing import Dict, List, Optional, Set, Tuple
 
 from aiogram import F, Router
 from aiogram.exceptions import TelegramAPIError
+from aiogram.filters import Command, CommandObject
 from aiogram.types import (
     CallbackQuery,
     ChatPermissions,
@@ -65,8 +66,58 @@ UNMUTED_PERMISSIONS = ChatPermissions(
 )
 
 
+UZ_TZ = dt.timezone(dt.timedelta(hours=5))
+_LANG_MAP = {
+    "uz": "🇺🇿 O'zbek",
+    "ru": "🇷🇺 Русский",
+    "en": "🇬🇧 English",
+    "tr": "🇹🇷 Türkçe",
+    "kk": "🇰🇿 Қазақша",
+    "ky": "🇰🇬 Кыргызча",
+    "tg": "🇹🇯 Тоҷикӣ",
+    "az": "🇦🇿 Azərbaycanca",
+    "ar": "🇸🇦 العربية",
+    "fa": "🇮🇷 فارسی",
+}
+
+
 def _profile_link(user_id: int, full_name: str) -> str:
     return f'<a href="tg://user?id={user_id}">{escape(full_name)}</a>'
+
+
+def _user_tag_id(user_id: int, full_name: str, username: Optional[str] = None) -> str:
+    if username:
+        return f"@{escape(username.lstrip('@'))} [<code>{user_id}</code>]"
+    return f"{_profile_link(user_id, full_name)} [<code>{user_id}</code>]"
+
+
+def _fmt_uz_dt(value: Optional[object]) -> str:
+    """Format a datetime, int unix timestamp, or ISO string as 'DD/MM/YY · HH:MM' in UTC+5."""
+    if value is None or value == "":
+        return ""
+    parsed: Optional[dt.datetime] = None
+    if isinstance(value, dt.datetime):
+        parsed = value if value.tzinfo else value.replace(tzinfo=dt.timezone.utc)
+    elif isinstance(value, (int, float)) and value > 0:
+        parsed = dt.datetime.fromtimestamp(value, tz=dt.timezone.utc)
+    elif isinstance(value, str):
+        try:
+            parsed = dt.datetime.fromisoformat(value)
+            if parsed.tzinfo is None:
+                parsed = parsed.replace(tzinfo=dt.timezone.utc)
+        except ValueError:
+            return value[:16]
+    if parsed is None:
+        return ""
+    local_dt = parsed.astimezone(UZ_TZ)
+    return local_dt.strftime("%d/%m/%y · %H:%M")
+
+
+def _fmt_lang(lang_code: Optional[str]) -> str:
+    if not lang_code:
+        return ""
+    code = lang_code.strip().lower().split("-")[0]
+    return _LANG_MAP.get(code, f"🌐 {code.upper()}")
 
 
 def _reason_line(reason: str) -> str:
@@ -172,25 +223,25 @@ async def _resolve_targets(
     args: str,
     *,
     allow_reply: bool = True,
-) -> Tuple[List[Tuple[int, str]], List[str], str]:
+) -> Tuple[List[Tuple[int, str, Optional[str]]], List[str], str]:
     """Resolve one or more target users from reply, text_mention entities, @username, or user_id.
 
-    Returns (resolved_list[(uid, full_name)], unresolved_tokens, remaining_args).
+    Returns (resolved_list[(uid, full_name, username)], unresolved_tokens, remaining_args).
     """
-    resolved: List[Tuple[int, str]] = []
+    resolved: List[Tuple[int, str, Optional[str]]] = []
     seen_ids: Set[int] = set()
     unresolved: List[str] = []
 
-    def _add(uid: int, name: str) -> None:
+    def _add(uid: int, name: str, uname: Optional[str] = None) -> None:
         if uid not in seen_ids and len(resolved) < MAX_BULK_TARGETS:
             seen_ids.add(uid)
-            resolved.append((uid, name or str(uid)))
+            resolved.append((uid, name or str(uid), uname))
 
     # 1. Check inline text_mention entities (for users without @username mentioned via Telegram UI)
     if message.entities:
         for ent in message.entities:
             if ent.type == "text_mention" and ent.user is not None and not ent.user.is_bot:
-                _add(ent.user.id, ent.user.full_name)
+                _add(ent.user.id, ent.user.full_name, ent.user.username)
 
     # 2. Extract leading @username / numeric user_id tokens from args
     tokens, rest = extract_target_tokens(args)
@@ -199,18 +250,21 @@ async def _resolve_targets(
             uid = int(tok)
             prof = await db.get_user(uid)
             if prof is not None:
-                _add(uid, prof.full_name)
+                _add(uid, prof.full_name, prof.username)
             else:
                 gm = await db.get_group_member_record(message.chat.id, uid)
-                _add(uid, gm["full_name"] if gm else tok)
+                if gm:
+                    _add(uid, gm["full_name"], gm.get("username"))
+                else:
+                    _add(uid, tok, None)
         else:
             prof = await db.find_user(tok)
             if prof is not None:
-                _add(prof.user_id, prof.full_name)
+                _add(prof.user_id, prof.full_name, prof.username)
             else:
                 gm_hit = await db.find_group_member(message.chat.id, tok)
                 if gm_hit is not None:
-                    _add(gm_hit[0], gm_hit[1])
+                    _add(gm_hit[0], gm_hit[1], tok.lstrip("@"))
                 else:
                     unresolved.append(tok)
 
@@ -218,29 +272,218 @@ async def _resolve_targets(
     if allow_reply and message.reply_to_message and message.reply_to_message.from_user:
         tu = message.reply_to_message.from_user
         if not tokens and not resolved:
-            _add(tu.id, tu.full_name)
+            _add(tu.id, tu.full_name, tu.username)
             rest = args
         elif tu.id not in seen_ids and len(resolved) < MAX_BULK_TARGETS:
-            # If admin replied AND also listed extra users (e.g. .multiban @ali while replying to @vali)
-            _add(tu.id, tu.full_name)
+            _add(tu.id, tu.full_name, tu.username)
 
     return resolved, unresolved, rest
 
 
-def _format_member_status(status: Optional[str], *, is_moder: bool = False) -> str:
+def _format_member_status(
+    status: Optional[str],
+    *,
+    is_moder: bool = False,
+    is_muted: bool = False,
+    until_date: Optional[object] = None,
+) -> str:
     if status == "creator":
-        return "👑 Egasi"
+        return "Egasi 👑"
     if status == "administrator":
-        return "👮 Admin"
+        return "Admin 👮"
     if is_moder:
-        return "🛡️ Moder"
-    if status == "restricted":
-        return "🔇 Mute"
+        return "Moderator 🛡️"
     if status == "kicked":
-        return "🚫 Ban"
+        return "Ban qilingan 🚫"
     if status == "left":
-        return "🚪 Chiqqan"
-    return "👤 A'zo"
+        return "Guruhda emas"
+    if status == "restricted" and is_muted:
+        until_str = _fmt_uz_dt(until_date)
+        if until_str:
+            return f"A'zo · Mute 🔇 (Muddat: {until_str})"
+        return "A'zo · Mute 🔇"
+    return "A'zo"
+
+
+def build_user_info_text(
+    *,
+    user_id: int,
+    full_name: str,
+    username: Optional[str] = None,
+    status_label: str = "A'zo",
+    custom_title: Optional[str] = None,
+    warns_count: int = 0,
+    joined_at: str = "",
+    lang_code: Optional[str] = None,
+    is_vip: bool = False,
+    clan_label: Optional[str] = None,
+    pair: Optional[Tuple[int, str, str]] = None,
+    games_played: int = 0,
+    wins: int = 0,
+    kills: int = 0,
+) -> str:
+    lines = [
+        f"🆔 ID: <code>{user_id}</code> #id{user_id}",
+        f"👱 Ism: {_profile_link(user_id, full_name)}" + (" 👑" if is_vip else ""),
+    ]
+    if username:
+        lines.append(f"🌐 Foydalanuvchi nomi: @{escape(username.lstrip('@'))}")
+    lines.append(f"👀 Holat: <b>{status_label}</b>")
+    tag_val = custom_title or clan_label
+    if tag_val:
+        lines.append(f"🏷 Teg: <b>{escape(tag_val)}</b>")
+    lines.append(f"❕ Ogohlantirish: <b>{warns_count}/{MAX_WARNS}</b>")
+    joined_fmt = _fmt_uz_dt(joined_at)
+    if joined_fmt:
+        lines.append(f"⤵️ Qo'shilish: <b>{joined_fmt}</b>")
+    lang_str = _fmt_lang(lang_code)
+    if lang_str:
+        lines.append(f"🗣️ Til: <b>{lang_str}</b>")
+    if games_played > 0:
+        lines.append(f"🎭 O'yinlar: <b>{games_played}</b> (🏆 {wins} · 🔪 {kills})")
+    if pair is not None:
+        lines.append(f"❤️ Para: {_profile_link(pair[0], pair[1])}")
+    return "\n".join(lines)
+
+
+async def _handle_info(message: Message, db: Database, args: str) -> None:
+    if message.from_user is None or message.bot is None:
+        return
+
+    target_uid: Optional[int] = None
+    target_name = ""
+    target_username: Optional[str] = None
+    target_lang: Optional[str] = None
+
+    if message.reply_to_message and message.reply_to_message.from_user and not args:
+        tu = message.reply_to_message.from_user
+        target_uid, target_name, target_username, target_lang = (
+            tu.id,
+            tu.full_name,
+            tu.username,
+            tu.language_code,
+        )
+    elif args:
+        resolved_list, _, _ = await _resolve_targets(message, db, args, allow_reply=False)
+        if resolved_list:
+            target_uid, target_name, target_username = resolved_list[0]
+        else:
+            ref = args.split()[0]
+            found = await db.find_user(ref)
+            if found is not None:
+                target_uid, target_name, target_username = found.user_id, found.full_name, found.username
+            else:
+                gm_hit = await db.find_group_member(message.chat.id, ref)
+                if gm_hit is not None:
+                    target_uid, target_name, target_username = gm_hit[0], gm_hit[1], ref.lstrip("@")
+                elif ref.isdigit():
+                    target_uid, target_name = int(ref), ref
+                else:
+                    await message.answer(
+                        "❌ Foydalanuvchi topilmadi. Xabariga reply qilib <code>.info</code> yozing.",
+                        parse_mode="HTML",
+                    )
+                    return
+    else:
+        tu = message.from_user
+        target_uid, target_name, target_username, target_lang = (
+            tu.id,
+            tu.full_name,
+            tu.username,
+            tu.language_code,
+        )
+
+    assert target_uid is not None
+    (
+        user_prof,
+        gm_rec,
+        warns_cnt,
+        g_stats,
+        clan,
+        pair,
+        target_is_moder,
+    ) = await asyncio.gather(
+        db.get_user(target_uid),
+        db.get_group_member_record(message.chat.id, target_uid),
+        db.get_warns(message.chat.id, target_uid),
+        db.get_group_user_stats(message.chat.id, target_uid),
+        db.get_user_clan(target_uid),
+        db.get_user_pair(target_uid),
+        db.is_group_moder(message.chat.id, target_uid),
+    )
+
+    chat_status: Optional[str] = None
+    custom_title: Optional[str] = None
+    is_muted = False
+    mute_until: Optional[object] = None
+    try:
+        cm = await message.bot.get_chat_member(message.chat.id, target_uid)
+        chat_status = cm.status
+        custom_title = getattr(cm, "custom_title", None)
+        if cm.status == "restricted":
+            is_muted = not bool(getattr(cm, "can_send_messages", True))
+            mute_until = getattr(cm, "until_date", None)
+        if cm.user:
+            if cm.user.full_name:
+                target_name = cm.user.full_name
+            if cm.user.username:
+                target_username = cm.user.username
+            if cm.user.language_code and not target_lang:
+                target_lang = cm.user.language_code
+    except TelegramAPIError:
+        pass
+
+    if user_prof:
+        if not target_name or target_name.isdigit():
+            target_name = user_prof.full_name
+        if not target_username:
+            target_username = user_prof.username
+    elif gm_rec:
+        if not target_name or target_name.isdigit():
+            target_name = gm_rec["full_name"]
+        if not target_username:
+            target_username = gm_rec.get("username")
+
+    joined_iso = (
+        (gm_rec.get("first_seen_at") if gm_rec else "")
+        or (user_prof.created_at if user_prof else "")
+    )
+    status_lbl = _format_member_status(
+        chat_status,
+        is_moder=target_is_moder,
+        is_muted=is_muted,
+        until_date=mute_until,
+    )
+    clan_lbl = f"[{clan.tag}] {clan.name}" if clan else None
+    games = g_stats["games_played"] if (g_stats and g_stats["games_played"] > 0) else (user_prof.games_played if user_prof else 0)
+    wins = g_stats["wins"] if (g_stats and g_stats["games_played"] > 0) else (user_prof.wins if user_prof else 0)
+    kills = g_stats["kills"] if (g_stats and g_stats["games_played"] > 0) else (user_prof.kills if user_prof else 0)
+
+    text = build_user_info_text(
+        user_id=target_uid,
+        full_name=target_name or str(target_uid),
+        username=target_username,
+        status_label=status_lbl,
+        custom_title=custom_title,
+        warns_count=warns_cnt,
+        joined_at=joined_iso,
+        lang_code=target_lang,
+        is_vip=bool(user_prof and user_prof.is_vip),
+        clan_label=clan_lbl,
+        pair=pair,
+        games_played=games,
+        wins=wins,
+        kills=kills,
+    )
+    await message.answer(text, parse_mode="HTML")
+
+
+@router.message(
+    F.chat.type.in_({"group", "supergroup"}),
+    Command("info"),
+)
+async def cmd_slash_info(message: Message, command: CommandObject, db: Database) -> None:
+    await _handle_info(message, db, (command.args or "").strip())
 
 
 def parse_mute_duration(token: str) -> Optional[Tuple[Optional[int], str]]:
@@ -372,98 +615,7 @@ async def on_chat_keeper_command(message: Message, config: Config, db: Database)
 
     # -------- .info (available to any group member: reply / @username / user_id / self) --------
     if cmd == "info":
-        target_uid: Optional[int] = None
-        target_name = ""
-        target_username: Optional[str] = None
-
-        if message.reply_to_message and message.reply_to_message.from_user:
-            tu = message.reply_to_message.from_user
-            target_uid, target_name, target_username = tu.id, tu.full_name, tu.username
-        elif args:
-            ref = args.split()[0]
-            found = await db.find_user(ref)
-            if found is not None:
-                target_uid, target_name, target_username = found.user_id, found.full_name, found.username
-            elif ref.isdigit():
-                target_uid, target_name = int(ref), f"User {ref}"
-            else:
-                await message.answer("❌ Foydalanuvchi topilmadi. Xabariga reply qilib <code>.info</code> yozing.", parse_mode="HTML")
-                return
-        else:
-            tu = message.from_user
-            target_uid, target_name, target_username = tu.id, tu.full_name, tu.username
-
-        assert target_uid is not None
-        (
-            user_prof,
-            gm_rec,
-            warns_cnt,
-            g_stats,
-            clan,
-            pair,
-            target_is_moder,
-        ) = await asyncio.gather(
-            db.get_user(target_uid),
-            db.get_group_member_record(message.chat.id, target_uid),
-            db.get_warns(message.chat.id, target_uid),
-            db.get_group_user_stats(message.chat.id, target_uid),
-            db.get_user_clan(target_uid),
-            db.get_user_pair(target_uid),
-            db.is_group_moder(message.chat.id, target_uid),
-        )
-
-        chat_status: Optional[str] = None
-        try:
-            cm = await message.bot.get_chat_member(message.chat.id, target_uid)
-            chat_status = cm.status
-            if cm.user and cm.user.full_name:
-                target_name = cm.user.full_name
-            if cm.user and cm.user.username:
-                target_username = cm.user.username
-        except TelegramAPIError:
-            pass
-
-        if user_prof:
-            if not target_name or target_name.startswith("User "):
-                target_name = user_prof.full_name
-            if not target_username:
-                target_username = user_prof.username
-        elif gm_rec:
-            if not target_name or target_name.startswith("User "):
-                target_name = gm_rec["full_name"]
-            if not target_username:
-                target_username = gm_rec["username"]
-
-        status_lbl = _format_member_status(chat_status, is_moder=target_is_moder)
-        vip_mark = " · 👑 VIP" if (user_prof and user_prof.is_vip) else ""
-        uname_str = f" · @{escape(target_username)}" if target_username else ""
-
-        lines = [
-            f"🪪 <b>{_profile_link(target_uid, target_name)}</b>{uname_str}",
-            f"🆔 <code>{target_uid}</code> · {status_lbl}{vip_mark}",
-            "",
-        ]
-        if gm_rec and gm_rec.get("first_seen_at"):
-            lines.append(f"📅 Guruhda: <b>{gm_rec['first_seen_at'][:10]}</b>")
-        if user_prof and user_prof.created_at:
-            lines.append(f"🤖 Botda: <b>{user_prof.created_at[:10]}</b>")
-        lines.append(f"⚠️ Warn: <b>{warns_cnt}/{MAX_WARNS}</b>")
-        if g_stats and g_stats["games_played"] > 0:
-            lines.append(
-                f"🎭 Guruhda: <b>{g_stats['games_played']}</b> o'yin "
-                f"(🏆 {g_stats['wins']} · 🔪 {g_stats['kills']})"
-            )
-        elif user_prof and user_prof.games_played > 0:
-            lines.append(
-                f"🎭 Umumiy: <b>{user_prof.games_played}</b> o'yin "
-                f"(🏆 {user_prof.wins} · 🔪 {user_prof.kills})"
-            )
-        if clan is not None:
-            lines.append(f"🏰 Klan: <b>[{escape(clan.tag)}] {escape(clan.name)}</b>")
-        if pair is not None:
-            lines.append(f"❤️ Para: {_profile_link(pair[0], pair[1])}")
-
-        await message.answer("\n".join(lines), parse_mode="HTML")
+        await _handle_info(message, db, args)
         return
 
     # -------- .warns (available to any group member) --------
@@ -526,7 +678,7 @@ async def on_chat_keeper_command(message: Message, config: Config, db: Database)
             )
             return
         added_links: List[str] = []
-        for uid, uname in targets_m:
+        for uid, uname, _uhandle in targets_m:
             await db.add_group_moder(message.chat.id, uid, uname, added_by=message.from_user.id)
             added_links.append(_profile_link(uid, uname))
         nf_note = f"\n<i>Topilmadi: {', '.join(escape(x) for x in not_found_m)}</i>" if not_found_m else ""
@@ -547,7 +699,7 @@ async def on_chat_keeper_command(message: Message, config: Config, db: Database)
             )
             return
         removed_links: List[str] = []
-        for uid, uname in targets_um:
+        for uid, uname, _uhandle in targets_um:
             if await db.remove_group_moder(message.chat.id, uid):
                 removed_links.append(_profile_link(uid, uname))
         if removed_links:
@@ -634,14 +786,14 @@ async def on_chat_keeper_command(message: Message, config: Config, db: Database)
             )
             return
         done_links: List[str] = []
-        for uid, uname in targets_ub:
+        for uid, uname, uhandle in targets_ub:
             try:
                 await message.bot.unban_chat_member(
                     chat_id=message.chat.id,
                     user_id=uid,
                     only_if_banned=True,
                 )
-                done_links.append(_profile_link(uid, uname))
+                done_links.append(_user_tag_id(uid, uname, uhandle))
             except TelegramAPIError:
                 pass
         if not done_links:
@@ -649,7 +801,7 @@ async def on_chat_keeper_command(message: Message, config: Config, db: Database)
             return
         nf_note = f"\n<i>Topilmadi: {', '.join(escape(x) for x in not_found_ub)}</i>" if not_found_ub else ""
         await message.answer(
-            f"🔓 {' · '.join(done_links)} bandan chiqarildi.{nf_note}",
+            f"{', '.join(done_links)} bandan chiqarildi 🔓{nf_note}",
             parse_mode="HTML",
         )
         return
@@ -682,19 +834,17 @@ async def on_chat_keeper_command(message: Message, config: Config, db: Database)
         )
         return
 
-    admin_link = _profile_link(message.from_user.id, message.from_user.full_name)
-
     # -------- .unmute (1 or many) --------
     if cmd == "unmute":
         done_links: List[str] = []
-        for uid, uname in targets:
+        for uid, uname, uhandle in targets:
             try:
                 await message.bot.restrict_chat_member(
                     chat_id=message.chat.id,
                     user_id=uid,
                     permissions=UNMUTED_PERMISSIONS,
                 )
-                done_links.append(_profile_link(uid, uname))
+                done_links.append(_user_tag_id(uid, uname, uhandle))
             except TelegramAPIError:
                 pass
         if not done_links:
@@ -702,7 +852,7 @@ async def on_chat_keeper_command(message: Message, config: Config, db: Database)
             return
         nf_note = f"\n<i>Topilmadi: {', '.join(escape(x) for x in not_found)}</i>" if not_found else ""
         await message.answer(
-            f"🔊 {' · '.join(done_links)} · <b>Unmute</b> · {actor_icon} {admin_link}{nf_note}",
+            f"{', '.join(done_links)} mute holatidan chiqarildi 🔊{nf_note}",
             parse_mode="HTML",
         )
         return
@@ -710,35 +860,35 @@ async def on_chat_keeper_command(message: Message, config: Config, db: Database)
     # -------- .unwarn (1 or many) --------
     if cmd == "unwarn":
         if len(targets) == 1:
-            uid, uname = targets[0]
+            uid, uname, uhandle = targets[0]
             new_count = await db.remove_warn(message.chat.id, uid)
             await message.answer(
-                f"↩️ {_profile_link(uid, uname)} · Warn <b>{new_count}/{MAX_WARNS}</b> · {actor_icon} {admin_link}",
+                f"{_user_tag_id(uid, uname, uhandle)} ogohlantirishi olindi ({new_count}/{MAX_WARNS}) ↩️",
                 parse_mode="HTML",
             )
             return
         parts_out: List[str] = []
-        for uid, uname in targets:
+        for uid, uname, uhandle in targets:
             nc = await db.remove_warn(message.chat.id, uid)
-            parts_out.append(f"{_profile_link(uid, uname)} ({nc}/{MAX_WARNS})")
+            parts_out.append(f"• {_user_tag_id(uid, uname, uhandle)} ({nc}/{MAX_WARNS})")
         nf_note = f"\n<i>Topilmadi: {', '.join(escape(x) for x in not_found)}</i>" if not_found else ""
         await message.answer(
-            f"↩️ <b>Unwarn</b> · {' · '.join(parts_out)}\n{actor_icon} {admin_link}{nf_note}",
+            "↩️ <b>Ogohlantirish olindi</b>\n" + "\n".join(parts_out) + nf_note,
             parse_mode="HTML",
         )
         return
 
     # Filter out protected targets (admins, bot, and moders when actor is moder)
-    actionable: List[Tuple[int, str]] = []
+    actionable: List[Tuple[int, str, Optional[str]]] = []
     skipped_protected: List[str] = []
-    for uid, uname in targets:
+    for uid, uname, uhandle in targets:
         if await _is_target_protected(message, uid):
             skipped_protected.append(uname)
             continue
         if not is_admin and await db.is_group_moder(message.chat.id, uid):
             skipped_protected.append(uname)
             continue
-        actionable.append((uid, uname))
+        actionable.append((uid, uname, uhandle))
 
     if not actionable:
         await message.answer("❌ Guruh admini, moderator yoki botni cheklab bo'lmaydi.")
@@ -766,8 +916,8 @@ async def on_chat_keeper_command(message: Message, config: Config, db: Database)
         reason = rest_args
 
         if len(actionable) == 1:
-            uid, uname = actionable[0]
-            target_link = _profile_link(uid, uname)
+            uid, uname, uhandle = actionable[0]
+            user_tag = _user_tag_id(uid, uname, uhandle)
             count = await db.add_warn(message.chat.id, uid, reason)
             if count >= MAX_WARNS:
                 await db.reset_warns(message.chat.id, uid)
@@ -783,35 +933,32 @@ async def on_chat_keeper_command(message: Message, config: Config, db: Database)
                     await message.bot.send_message(
                         chat_id=message.chat.id,
                         text=(
-                            f"⚠️ {target_link} · <b>{MAX_WARNS}/{MAX_WARNS}</b>\n"
+                            f"{user_tag} <b>{MAX_WARNS}°</b> marta ogohlantirildi ({MAX_WARNS}/{MAX_WARNS}).\n"
                             "<i>Auto-mute uchun botga cheklash huquqi kerak.</i>"
                         ),
                         parse_mode="HTML",
                     )
                     return
 
-                title = "🗑️🔇 <b>O'chirildi + Auto-Mute</b>" if delete_and_warn else "🔇 <b>Auto-Mute</b>"
+                del_prefix = "🗑️ " if delete_and_warn else ""
                 await message.bot.send_message(
                     chat_id=message.chat.id,
                     text=(
-                        f"{title} · <b>24 soat</b> ({MAX_WARNS}/{MAX_WARNS})\n"
-                        f"👤 {target_link}"
-                        f"{_reason_line(reason)}\n"
-                        f"{actor_icon} {admin_link}{footer_note}"
+                        f"{del_prefix}{user_tag} mute holatiga solindi 🔇\n"
+                        f"Muddat: <b>{_fmt_uz_dt(until_date)}</b> ({MAX_WARNS}/{MAX_WARNS})"
+                        f"{_reason_line(reason)}{footer_note}"
                     ),
                     parse_mode="HTML",
                     reply_markup=_cancel_action_kb("unmute", message.chat.id, uid),
                 )
                 return
 
-            title = "🗑️⚠️ <b>O'chirildi + Warn</b>" if delete_and_warn else "⚠️ <b>Warn</b>"
+            del_prefix = "🗑️ " if delete_and_warn else ""
             await message.bot.send_message(
                 chat_id=message.chat.id,
                 text=(
-                    f"{title} · <b>{count}/{MAX_WARNS}</b>\n"
-                    f"👤 {target_link}"
-                    f"{_reason_line(reason)}\n"
-                    f"{actor_icon} {admin_link}{footer_note}"
+                    f"{del_prefix}{user_tag} <b>{count}°</b> marta ogohlantirildi ({count}/{MAX_WARNS})."
+                    f"{_reason_line(reason)}{footer_note}"
                 ),
                 parse_mode="HTML",
                 reply_markup=_cancel_action_kb("unwarn", message.chat.id, uid),
@@ -819,10 +966,11 @@ async def on_chat_keeper_command(message: Message, config: Config, db: Database)
             return
 
         # Multi-warn
-        warned_parts: List[str] = []
+        warned_lines: List[str] = []
         warned_ids: List[int] = []
         until_24h = dt.datetime.now(dt.timezone.utc) + dt.timedelta(hours=24)
-        for uid, uname in actionable:
+        for uid, uname, uhandle in actionable:
+            user_tag = _user_tag_id(uid, uname, uhandle)
             cnt = await db.add_warn(message.chat.id, uid, reason)
             if cnt >= MAX_WARNS:
                 await db.reset_warns(message.chat.id, uid)
@@ -835,18 +983,17 @@ async def on_chat_keeper_command(message: Message, config: Config, db: Database)
                     )
                 except TelegramAPIError:
                     pass
-                warned_parts.append(f"{_profile_link(uid, uname)} (3/3🔇)")
+                warned_lines.append(f"• {user_tag} — 3/3 mute 🔇")
             else:
                 warned_ids.append(uid)
-                warned_parts.append(f"{_profile_link(uid, uname)} ({cnt}/{MAX_WARNS})")
+                warned_lines.append(f"• {user_tag} — <b>{cnt}°</b> ({cnt}/{MAX_WARNS})")
         markup = _bulk_cancel_kb("unwarn", message.chat.id, warned_ids) if warned_ids else None
         await message.bot.send_message(
             chat_id=message.chat.id,
             text=(
-                f"⚠️ <b>Multi-Warn</b> · <b>{len(actionable)} ta</b>\n"
-                f"👤 {' · '.join(warned_parts)}"
-                f"{_reason_line(reason)}\n"
-                f"{actor_icon} {admin_link}{footer_note}"
+                f"⚠️ <b>Ogohlantirildi</b> ({len(actionable)} ta)\n"
+                + "\n".join(warned_lines)
+                + f"{_reason_line(reason)}{footer_note}"
             ),
             parse_mode="HTML",
             reply_markup=markup,
@@ -855,15 +1002,15 @@ async def on_chat_keeper_command(message: Message, config: Config, db: Database)
 
     # -------- .mute [target(s)] [vaqt] [sabab] --------
     if cmd == "mute":
-        seconds, duration_label, reason = parse_mute_args(rest_args)
+        seconds, _duration_label, reason = parse_mute_args(rest_args)
         until_date = (
             dt.datetime.now(dt.timezone.utc) + dt.timedelta(seconds=seconds)
             if seconds is not None
             else None
         )
         muted_ids: List[int] = []
-        muted_links: List[str] = []
-        for uid, uname in actionable:
+        muted_tags: List[str] = []
+        for uid, uname, uhandle in actionable:
             try:
                 await message.bot.restrict_chat_member(
                     chat_id=message.chat.id,
@@ -872,19 +1019,24 @@ async def on_chat_keeper_command(message: Message, config: Config, db: Database)
                     until_date=until_date,
                 )
                 muted_ids.append(uid)
-                muted_links.append(_profile_link(uid, uname))
+                muted_tags.append(_user_tag_id(uid, uname, uhandle))
             except TelegramAPIError:
                 pass
         if not muted_ids:
             await message.answer("❌ Botga cheklash huquqi kerak.")
             return
 
-        hdr = f"🔇 <b>Multi-Mute</b> · <b>{len(muted_ids)} ta</b> · <b>{duration_label}</b>" if len(muted_ids) > 1 else f"🔇 <b>Mute</b> · <b>{duration_label}</b>"
+        until_line = f"\nMuddat: <b>{_fmt_uz_dt(until_date)}</b>" if until_date is not None else ""
+        if len(muted_ids) == 1:
+            body = f"{muted_tags[0]} mute holatiga solindi 🔇{until_line}{_reason_line(reason)}{footer_note}"
+        else:
+            body = (
+                f"🔇 <b>Mute holatiga solindi</b> ({len(muted_ids)} ta)\n"
+                + "\n".join(f"• {t}" for t in muted_tags)
+                + f"{until_line}{_reason_line(reason)}{footer_note}"
+            )
         await message.answer(
-            f"{hdr}\n"
-            f"👤 {' · '.join(muted_links)}"
-            f"{_reason_line(reason)}\n"
-            f"{actor_icon} {admin_link}{footer_note}",
+            body,
             parse_mode="HTML",
             reply_markup=_bulk_cancel_kb("unmute", message.chat.id, muted_ids),
         )
@@ -894,27 +1046,31 @@ async def on_chat_keeper_command(message: Message, config: Config, db: Database)
     if cmd in ("ban", "multiban", "mban"):
         reason = rest_args
         banned_ids: List[int] = []
-        banned_links: List[str] = []
-        for uid, uname in actionable:
+        banned_tags: List[str] = []
+        for uid, uname, uhandle in actionable:
             try:
                 await message.bot.ban_chat_member(
                     chat_id=message.chat.id,
                     user_id=uid,
                 )
                 banned_ids.append(uid)
-                banned_links.append(_profile_link(uid, uname))
+                banned_tags.append(_user_tag_id(uid, uname, uhandle))
             except TelegramAPIError:
                 pass
         if not banned_ids:
             await message.answer("❌ Botga ban qilish huquqi kerak.")
             return
 
-        hdr = f"🚫 <b>Multi-Ban</b> · <b>{len(banned_ids)} ta</b>" if len(banned_ids) > 1 else "🚫 <b>Ban</b>"
+        if len(banned_ids) == 1:
+            body = f"{banned_tags[0]} ban qilindi 🚫{_reason_line(reason)}{footer_note}"
+        else:
+            body = (
+                f"🚫 <b>Ban qilindi</b> ({len(banned_ids)} ta)\n"
+                + "\n".join(f"• {t}" for t in banned_tags)
+                + f"{_reason_line(reason)}{footer_note}"
+            )
         await message.answer(
-            f"{hdr}\n"
-            f"👤 {' · '.join(banned_links)}"
-            f"{_reason_line(reason)}\n"
-            f"👮 {admin_link}{footer_note}",
+            body,
             parse_mode="HTML",
             reply_markup=_bulk_cancel_kb("unban", message.chat.id, banned_ids),
         )
