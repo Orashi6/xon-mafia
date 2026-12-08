@@ -5,7 +5,7 @@ from html import escape
 from typing import Dict, Optional, Tuple
 
 from aiogram import Bot, F, Router
-from aiogram.exceptions import TelegramAPIError
+from aiogram.exceptions import TelegramAPIError, TelegramRetryAfter
 from aiogram.filters import Command, CommandObject
 from aiogram.types import CallbackQuery, Message
 
@@ -192,20 +192,31 @@ async def _run_broadcast(
     user_ids = await db.get_all_user_ids()
     sent = 0
     failed = 0
+
+    async def _deliver(uid: int) -> None:
+        if source_chat_id is not None and source_message_id is not None:
+            await bot.copy_message(
+                chat_id=uid,
+                from_chat_id=source_chat_id,
+                message_id=source_message_id,
+            )
+        elif text is not None:
+            await bot.send_message(chat_id=uid, text=text, parse_mode="HTML")
+
     for uid in user_ids:
         try:
-            if source_chat_id is not None and source_message_id is not None:
-                await bot.copy_message(
-                    chat_id=uid,
-                    from_chat_id=source_chat_id,
-                    message_id=source_message_id,
-                )
-            elif text is not None:
-                await bot.send_message(chat_id=uid, text=text, parse_mode="HTML")
+            await _deliver(uid)
             sent += 1
+        except TelegramRetryAfter as exc:
+            await asyncio.sleep(min(float(exc.retry_after) + 0.5, 30.0))
+            try:
+                await _deliver(uid)
+                sent += 1
+            except TelegramAPIError:
+                failed += 1
         except TelegramAPIError:
             failed += 1
-        await asyncio.sleep(0.05)
+        await asyncio.sleep(0.04)
     return sent, failed
 
 

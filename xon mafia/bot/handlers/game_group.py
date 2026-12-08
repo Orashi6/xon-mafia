@@ -40,6 +40,21 @@ FLOOD_MUTE_SECONDS = 300
 _tag_cooldowns: Dict[int, float] = {}
 _active_tag_tasks: Dict[int, asyncio.Task] = {}
 _flood_tracker: Dict[Tuple[int, int], Deque[float]] = {}
+_bg_tasks: Set[asyncio.Task] = set()
+
+
+def _spawn_bg(coro) -> asyncio.Task:
+    """Keep a strong reference to background tasks until completion."""
+    task = asyncio.create_task(coro)
+    _bg_tasks.add(task)
+
+    def _done(t: asyncio.Task) -> None:
+        _bg_tasks.discard(t)
+        if not t.cancelled():
+            t.exception()  # consume exception so asyncio doesn't warn on transient failures
+
+    task.add_done_callback(_done)
+    return task
 _MODE_ALIASES = {
     "classic": "classic",
     "klassik": "classic",
@@ -236,8 +251,8 @@ async def _is_group_admin(
         return True
     if bot is not None:
         try:
-            member = await bot.get_chat_member(chat_id, user_id)
-            if member.status in ("creator", "administrator"):
+            admin_ids = await _get_chat_admin_ids(bot, chat_id)
+            if user_id in admin_ids:
                 return True
         except Exception:
             pass
@@ -620,6 +635,12 @@ async def _run_group_tag(
         )
         return
 
+    if len(_tag_cooldowns) > 500:
+        stale_chats = [cid for cid, ts in _tag_cooldowns.items() if (now - ts) >= TAG_COOLDOWN_SECONDS]
+        for cid in stale_chats:
+            _tag_cooldowns.pop(cid, None)
+        if len(_tag_cooldowns) > 500:
+            _tag_cooldowns.clear()
     _tag_cooldowns[chat_id] = now
     header_text = escape(custom_note.strip()) if custom_note.strip() else "🎭 <b>O'yinga qo'shiling!</b>"
     lobby_open = game is not None and game.phase == GamePhase.LOBBY
@@ -649,7 +670,7 @@ async def _run_group_tag(
         finally:
             _active_tag_tasks.pop(chat_id, None)
 
-    _active_tag_tasks[chat_id] = asyncio.create_task(_tag_worker())
+    _active_tag_tasks[chat_id] = _spawn_bg(_tag_worker())
 
 
 @router.message(Command("tag", "call", "chaqir"))
@@ -790,7 +811,7 @@ async def cmd_group_drop(message: Message, command: CommandObject, db: Database)
         return
 
     drop.message_id = sent.message_id
-    drop.expire_task = asyncio.create_task(_expire_drop_later(message.bot, db, drop))
+    drop.expire_task = _spawn_bg(_expire_drop_later(message.bot, db, drop))
 
 
 @router.callback_query(F.data.startswith("drop:claim:"))
@@ -919,7 +940,7 @@ async def on_new_chat_members(message: Message, db: Database) -> None:
         "🎭 Mafia o'ynash uchun: <code>/game</code>",
         parse_mode="HTML",
     )
-    asyncio.create_task(_delete_message_later(sent, WELCOME_AUTO_DELETE_SECONDS))
+    _spawn_bg(_delete_message_later(sent, WELCOME_AUTO_DELETE_SECONDS))
 
 
 # ---------------- GROUP SECURITY (ANTI-LINK / ANTI-FLOOD) & IN-GAME SILENCE ----------------
@@ -937,7 +958,7 @@ async def on_group_game_chat_guard(
 
     # Passively track group member (0ms when already cached in memory!)
     if message.sender_chat is None:
-        asyncio.create_task(
+        _spawn_bg(
             db.record_group_member(
                 message.chat.id,
                 message.from_user.id,

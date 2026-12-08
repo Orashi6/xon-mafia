@@ -888,3 +888,111 @@ def test_pairs_zombie_para_clan_modes_and_group_security(tmp_path: Path):
             await db.close()
 
     _run(scenario())
+
+
+def test_optimizations_batch_finish_indexed_pairs_and_lobby_debounce(tmp_path: Path):
+    from bot.database import CLAN_CREATE_PRICE_COIN, REFERRAL_REWARD_COIN, REFERRAL_REWARD_OLMOS
+
+    async def scenario():
+        cfg = Config(bot_token="test", database_path=str(tmp_path / "opt.db"))
+        db = Database(cfg.database_path, cfg)
+        await db.init()
+        try:
+            for uid, name in [(1, "Ali"), (2, "Vali"), (3, "Sami"), (4, "Diyor")]:
+                await db.ensure_user(uid, name, username=f"u{uid}")
+
+            # Referrer(1) invited Player(2), and Player(1) owns a clan
+            assert await db.set_referrer(2, 1) is True
+            await db.add_balance(1, coin=CLAN_CREATE_PRICE_COIN + 1000, reason="test_clan_seed")
+            ok_c, _ = await db.create_clan(1, "XON", "XonClan")
+            assert ok_c is True
+
+            # Indexed get_pairs_for_users returns only pairs where BOTH members are in the query list
+            await db.create_pair(1, 2)
+            await db.create_pair(3, 4)
+            assert await db.get_pairs_for_users([1, 2, 3]) == [(1, 2)]
+            assert set(await db.get_pairs_for_users([1, 2, 3, 4])) == {(1, 2), (3, 4)}
+            assert await db.get_pairs_for_users([1]) == []
+
+            # Single-transaction finish_game_batch updates users, group_stats, clan score, and referral payouts
+            u1_before = await db.get_user(1)
+            u2_before = await db.get_user(2)
+            assert u1_before is not None and u2_before is not None
+
+            balances, ref_notifs = await db.finish_game_batch(
+                -10099,
+                [
+                    {
+                        "user_id": 1,
+                        "full_name": "Ali",
+                        "won": True,
+                        "kills": 2,
+                        "damage_dealt": 120,
+                        "damage_blocked": 30,
+                        "reward_coin": 1000,
+                        "reward_olmos": 2,
+                    },
+                    {
+                        "user_id": 2,
+                        "full_name": "Vali",
+                        "won": False,
+                        "kills": 0,
+                        "damage_dealt": 0,
+                        "damage_blocked": 0,
+                        "reward_coin": 200,
+                        "reward_olmos": 0,
+                    },
+                ],
+            )
+
+            assert len(ref_notifs) == 1
+            assert ref_notifs[0] == (1, REFERRAL_REWARD_COIN, REFERRAL_REWARD_OLMOS, "Vali")
+
+            # Referrer balance in returned map includes BOTH game reward AND referral bonus!
+            expected_u1_coin = u1_before.xon_coin + 1000 + REFERRAL_REWARD_COIN
+            expected_u1_olmos = u1_before.olmos + 2 + REFERRAL_REWARD_OLMOS
+            assert balances[1] == (expected_u1_coin, expected_u1_olmos)
+            assert balances[2] == (u2_before.xon_coin + 200, u2_before.olmos)
+
+            u1_after = await db.get_user(1)
+            assert u1_after is not None
+            assert u1_after.xon_coin == expected_u1_coin
+            assert u1_after.olmos == expected_u1_olmos
+            assert u1_after.wins == 1 and u1_after.kills == 2
+
+            gstats = await db.get_group_user_stats(-10099, 1)
+            assert gstats is not None and gstats["wins"] == 1 and gstats["kills"] == 2
+
+            clan_after = await db.get_user_clan(1)
+            assert clan_after is not None and clan_after.score == 16  # 10 (win) + 2*3 (kills)
+
+            # Lobby edit debounce collapses 5 rapid edits into 1 actual edit call + cleanup frees locks
+            class _FakeBot:
+                pass
+
+            gm = GameManager(bot=_FakeBot(), db=db, config=cfg)
+            edit_calls = []
+
+            async def fake_edit_lobby(g):
+                edit_calls.append(len(g.players))
+
+            gm._edit_lobby_message = fake_edit_lobby
+            game = GameState(chat_id=-10077, creator_id=1, phase=GamePhase.LOBBY, lobby_message_id=555)
+            gm.games[-10077] = game
+            _ = gm._chat_lock(-10077)
+            assert -10077 in gm._chat_locks
+
+            for i in range(5):
+                game.players[i + 1] = PlayerState(user_id=i + 1, full_name=f"P{i + 1}")
+                gm._schedule_lobby_edit(game, delay=0.04)
+
+            await asyncio.sleep(0.12)
+            assert edit_calls == [5]  # 5 rapid joins coalesced into 1 edit with final player count!
+
+            gm._cleanup_chat_resources(-10077)
+            assert -10077 not in gm._chat_locks
+            assert -10077 not in gm._lobby_edit_tasks
+        finally:
+            await db.close()
+
+    _run(scenario())

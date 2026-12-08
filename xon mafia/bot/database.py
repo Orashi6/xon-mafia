@@ -421,6 +421,7 @@ POSTGRES_SCHEMA_STATEMENTS = [
     "CREATE INDEX IF NOT EXISTS idx_clan_members_clan ON clan_members (clan_id)",
     "CREATE INDEX IF NOT EXISTS idx_clans_score ON clans (score DESC, wins DESC)",
     "CREATE INDEX IF NOT EXISTS idx_group_members_chat_seen ON group_members (chat_id, last_seen_at DESC)",
+    "CREATE INDEX IF NOT EXISTS idx_group_members_chat_username ON group_members (chat_id, LOWER(username))",
     "CREATE INDEX IF NOT EXISTS idx_group_stats_rank ON group_stats (chat_id, wins DESC, games_played DESC)",
     "CREATE INDEX IF NOT EXISTS idx_users_username_lower ON users (LOWER(username))",
     "CREATE INDEX IF NOT EXISTS idx_transactions_user_id ON transactions (user_id)",
@@ -610,6 +611,7 @@ CREATE INDEX IF NOT EXISTS idx_clan_members_clan ON clan_members (clan_id);
 CREATE INDEX IF NOT EXISTS idx_clans_score ON clans (score DESC, wins DESC);
 
 CREATE INDEX IF NOT EXISTS idx_group_members_chat_seen ON group_members (chat_id, last_seen_at DESC);
+CREATE INDEX IF NOT EXISTS idx_group_members_chat_username ON group_members (chat_id, LOWER(username));
 CREATE INDEX IF NOT EXISTS idx_group_stats_rank ON group_stats (chat_id, wins DESC, games_played DESC);
 
 CREATE UNIQUE INDEX IF NOT EXISTS idx_star_payments_charge_id ON star_payments (charge_id) WHERE charge_id <> '';
@@ -734,12 +736,25 @@ class Database:
         if self.backend == "postgres":
             if self._pool is None:
                 raise RuntimeError("Database is not initialized. Call await db.init() first.")
-            async with self._pool.acquire() as conn:
+            acq_ctx = self._pool.acquire()
+            try:
+                conn = await acq_ctx.__aenter__()
+            except Exception:
+                # Neon cold-start / auto-suspend reconnect guard: retry once on stale connection
+                acq_ctx = self._pool.acquire()
+                conn = await acq_ctx.__aenter__()
+            exc_info: Tuple[Any, Any, Any] = (None, None, None)
+            try:
                 if write:
                     async with conn.transaction():
                         yield _Session("postgres", conn)
                 else:
                     yield _Session("postgres", conn)
+            except BaseException as exc:
+                exc_info = (type(exc), exc, exc.__traceback__)
+                raise
+            finally:
+                await acq_ctx.__aexit__(*exc_info)
         else:
             if self._sqlite_conn is None:
                 raise RuntimeError("Database is not initialized. Call await db.init() first.")
@@ -3307,14 +3322,134 @@ class Database:
         return True, partner_id, partner_name
 
     async def get_pairs_for_users(self, user_ids: List[int]) -> List[Tuple[int, int]]:
-        """Return all active (u1, u2) pairs where BOTH users are in user_ids."""
-        if len(user_ids) < 2:
+        """Return all active (u1, u2) pairs where BOTH users are in user_ids (indexed query)."""
+        unique_ids = sorted({int(uid) for uid in user_ids})
+        if len(unique_ids) < 2:
             return []
-        id_set = set(user_ids)
+        placeholders = ", ".join("?" for _ in unique_ids)
+        sql = (
+            f"SELECT user1_id, user2_id FROM user_pairs "
+            f"WHERE user1_id IN ({placeholders}) AND user2_id IN ({placeholders})"
+        )
         async with self._session() as s:
-            rows = await s.fetchall("SELECT user1_id, user2_id FROM user_pairs")
-        return [
-            (int(r["user1_id"]), int(r["user2_id"]))
-            for r in rows
-            if int(r["user1_id"]) in id_set and int(r["user2_id"]) in id_set
-        ]
+            rows = await s.fetchall(sql, *unique_ids, *unique_ids)
+        return [(int(r["user1_id"]), int(r["user2_id"])) for r in rows]
+
+    async def finish_game_batch(
+        self,
+        chat_id: int,
+        player_results: List[Dict[str, Any]],
+    ) -> Tuple[Dict[int, Tuple[int, int]], List[Tuple[int, int, int, str]]]:
+        """Atomically persist ALL players' game results, group stats, clan scores, and referral payouts in 1 transaction.
+
+        Returns (balances_map[user_id -> (xon_coin, olmos)], ref_notifications[(ref_id, coin, olmos, friend_name)]).
+        """
+        if not player_results:
+            return {}, []
+
+        balances: Dict[int, Tuple[int, int]] = {}
+        ref_notifications: List[Tuple[int, int, int, str]] = []
+
+        async with self._session(write=True) as s:
+            for item in player_results:
+                uid = int(item["user_id"])
+                full_name = str(item.get("full_name") or f"Player {uid}").strip()[:64]
+                won = bool(item["won"])
+                kills = max(0, int(item.get("kills", 0)))
+                dmg_dealt = int(item.get("damage_dealt", 0))
+                dmg_blocked = int(item.get("damage_blocked", 0))
+                reward_coin = int(item.get("reward_coin", 0))
+                reward_olmos = int(item.get("reward_olmos", 0))
+                win_inc = 1 if won else 0
+
+                # 1. Update user stats & rewards
+                await s.execute(
+                    """
+                    UPDATE users
+                    SET games_played = games_played + 1,
+                        wins = wins + ?,
+                        kills = kills + ?,
+                        total_damage_dealt = total_damage_dealt + ?,
+                        total_damage_blocked = total_damage_blocked + ?,
+                        xon_coin = xon_coin + ?,
+                        olmos = olmos + ?
+                    WHERE user_id = ?
+                    """,
+                    win_inc,
+                    kills,
+                    dmg_dealt,
+                    dmg_blocked,
+                    reward_coin,
+                    reward_olmos,
+                    uid,
+                )
+                reason = "game_win" if won else "game_participation"
+                await self._log_tx(s, uid, "xon_coin", reward_coin, reason)
+                await self._log_tx(s, uid, "olmos", reward_olmos, reason)
+
+                # 2. Fetch updated balance & check first-game referral payout
+                urow = await s.fetchone(
+                    "SELECT xon_coin, olmos, referred_by, referral_rewarded FROM users WHERE user_id = ?",
+                    uid,
+                )
+                if urow is not None:
+                    balances[uid] = (int(urow["xon_coin"]), int(urow["olmos"]))
+                    if urow["referred_by"] is not None and int(urow["referral_rewarded"]) == 0:
+                        ref_id = int(urow["referred_by"])
+                        ref_exists = await s.fetchone("SELECT user_id FROM users WHERE user_id = ?", ref_id)
+                        if ref_exists is not None:
+                            await s.execute(
+                                "UPDATE users SET referral_rewarded = 1 WHERE user_id = ?",
+                                uid,
+                            )
+                            await s.execute(
+                                "UPDATE users SET xon_coin = xon_coin + ?, olmos = olmos + ? WHERE user_id = ?",
+                                REFERRAL_REWARD_COIN,
+                                REFERRAL_REWARD_OLMOS,
+                                ref_id,
+                            )
+                            await self._log_tx(s, ref_id, "xon_coin", REFERRAL_REWARD_COIN, f"referral:{uid}")
+                            await self._log_tx(s, ref_id, "olmos", REFERRAL_REWARD_OLMOS, f"referral:{uid}")
+                            if ref_id in balances:
+                                balances[ref_id] = (
+                                    balances[ref_id][0] + REFERRAL_REWARD_COIN,
+                                    balances[ref_id][1] + REFERRAL_REWARD_OLMOS,
+                                )
+                            ref_notifications.append(
+                                (ref_id, REFERRAL_REWARD_COIN, REFERRAL_REWARD_OLMOS, full_name)
+                            )
+
+                # 3. Update per-group leaderboard stats
+                await s.execute(
+                    """
+                    INSERT INTO group_stats (chat_id, user_id, full_name, games_played, wins, kills)
+                    VALUES (?, ?, ?, 1, ?, ?)
+                    ON CONFLICT(chat_id, user_id) DO UPDATE SET
+                        full_name = EXCLUDED.full_name,
+                        games_played = group_stats.games_played + 1,
+                        wins = group_stats.wins + EXCLUDED.wins,
+                        kills = group_stats.kills + EXCLUDED.kills
+                    """,
+                    chat_id,
+                    uid,
+                    full_name,
+                    win_inc,
+                    kills,
+                )
+
+                # 4. Update clan score if player belongs to a clan
+                mem = await s.fetchone("SELECT clan_id FROM clan_members WHERE user_id = ?", uid)
+                if mem is not None:
+                    score_delta = (10 if won else 2) + kills * 3
+                    await s.execute(
+                        """
+                        UPDATE clans
+                        SET score = score + ?, wins = wins + ?, games_played = games_played + 1
+                        WHERE id = ?
+                        """,
+                        score_delta,
+                        win_inc,
+                        int(mem["clan_id"]),
+                    )
+
+        return balances, ref_notifications

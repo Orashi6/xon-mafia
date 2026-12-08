@@ -6,10 +6,10 @@ import random
 import time
 from collections import Counter
 from html import escape
-from typing import Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Optional, Set, Tuple
 
 from aiogram import Bot
-from aiogram.exceptions import TelegramAPIError
+from aiogram.exceptions import TelegramAPIError, TelegramRetryAfter
 
 from bot.config import Config
 from bot.database import VALID_GAME_MODES, Database
@@ -41,7 +41,36 @@ class GameManager:
         self.config = config
         self.games: Dict[int, GameState] = {}
         self._chat_locks: Dict[int, asyncio.Lock] = {}
+        self._bg_tasks: Set[asyncio.Task] = set()
+        self._lobby_edit_tasks: Dict[int, asyncio.Task] = {}
         self.bot_username: Optional[str] = None
+
+    def _spawn_task(self, coro) -> asyncio.Task:
+        """Create a tracked background task so Python GC never collects it mid-flight."""
+        task = asyncio.create_task(coro)
+        self._bg_tasks.add(task)
+
+        def _done(t: asyncio.Task) -> None:
+            self._bg_tasks.discard(t)
+            if not t.cancelled():
+                exc = t.exception()
+                if exc is not None:
+                    logger.warning("Background task error: %s", exc)
+
+        task.add_done_callback(_done)
+        return task
+
+    def _cancel_lobby_edit(self, chat_id: int) -> None:
+        task = self._lobby_edit_tasks.pop(chat_id, None)
+        if task is not None and not task.done():
+            task.cancel()
+
+    def _cleanup_chat_resources(self, chat_id: int) -> None:
+        """Release per-chat debounce tasks and idle locks to keep RAM flat 24/7."""
+        self._cancel_lobby_edit(chat_id)
+        lock = self._chat_locks.get(chat_id)
+        if lock is not None and not lock.locked():
+            self._chat_locks.pop(chat_id, None)
 
     def _chat_lock(self, chat_id: int) -> asyncio.Lock:
         lock = self._chat_locks.get(chat_id)
@@ -86,6 +115,20 @@ class GameManager:
                 parse_mode="HTML",
                 reply_markup=reply_markup,
             )
+        except TelegramRetryAfter as exc:
+            wait_s = min(float(exc.retry_after) + 0.5, 5.0)
+            logger.warning("FloodWait on group %s, retrying in %.1fs", chat_id, wait_s)
+            await asyncio.sleep(wait_s)
+            try:
+                return await self.bot.send_message(
+                    chat_id=chat_id,
+                    text=text,
+                    parse_mode="HTML",
+                    reply_markup=reply_markup,
+                )
+            except TelegramAPIError as retry_exc:
+                logger.warning("Failed to send group message to %s after retry: %s", chat_id, retry_exc)
+                return None
         except TelegramAPIError as exc:
             logger.warning("Failed to send group message to %s: %s", chat_id, exc)
             return None
@@ -101,6 +144,21 @@ class GameManager:
                 reply_markup=reply_markup,
             )
             return True
+        except TelegramRetryAfter as exc:
+            wait_s = min(float(exc.retry_after) + 0.5, 5.0)
+            logger.warning("FloodWait on DM %s, retrying in %.1fs", user_id, wait_s)
+            await asyncio.sleep(wait_s)
+            try:
+                await self.bot.send_message(
+                    chat_id=user_id,
+                    text=text,
+                    parse_mode="HTML",
+                    reply_markup=reply_markup,
+                )
+                return True
+            except TelegramAPIError as retry_exc:
+                logger.warning("Failed to DM user %s after retry: %s", user_id, retry_exc)
+                return False
         except TelegramAPIError as exc:
             logger.warning("Failed to DM user %s: %s", user_id, exc)
             return False
@@ -154,6 +212,27 @@ class GameManager:
             )
         except TelegramAPIError:
             pass
+
+    def _schedule_lobby_edit(self, game: GameState, delay: float = 1.2) -> None:
+        """Debounce rapid lobby joins/leaves into a single Telegram edit_message_text call."""
+        if self.bot is None or game.lobby_message_id is None:
+            return
+        existing = self._lobby_edit_tasks.get(game.chat_id)
+        if existing is not None and not existing.done():
+            return
+
+        async def _debounced() -> None:
+            try:
+                await asyncio.sleep(delay)
+                if game.phase == GamePhase.LOBBY and self.games.get(game.chat_id) is game:
+                    await self._edit_lobby_message(game)
+            except asyncio.CancelledError:
+                pass
+            finally:
+                if self._lobby_edit_tasks.get(game.chat_id) is asyncio.current_task():
+                    self._lobby_edit_tasks.pop(game.chat_id, None)
+
+        self._lobby_edit_tasks[game.chat_id] = self._spawn_task(_debounced())
 
     # ---------------- LOBBY MANAGEMENT ----------------
 
@@ -288,7 +367,7 @@ class GameManager:
         game.players[user_id] = player
 
         if not silent_edit and self.bot is not None:
-            asyncio.create_task(self._edit_lobby_message(game))
+            self._schedule_lobby_edit(game)
 
         return True, "✅ <b>O'yinga qo'shildingiz!</b>\nGuruhga qaytib o'yin boshlanishini kuting."
 
@@ -299,7 +378,7 @@ class GameManager:
         if user_id not in game.players:
             return False, "Siz ro'yxatda yo'qsiz."
         del game.players[user_id]
-        await self._edit_lobby_message(game)
+        self._schedule_lobby_edit(game)
         return True, "🚪 O'yindan chiqdingiz."
 
     async def extend_lobby(self, chat_id: int, seconds: int = 30) -> Tuple[bool, str]:
@@ -329,6 +408,7 @@ class GameManager:
             return False, "❌ Bu guruhda faol o'yin yo'q."
         game.phase = GamePhase.FINISHED
         game.last_will_deadlines.clear()
+        self._cleanup_chat_resources(chat_id)
         await self._clear_reply_markup(chat_id, game.lobby_message_id)
         await self._unpin_message(chat_id, game.lobby_message_id)
         await self._clear_reply_markup(chat_id, game.lynch_message_id)
@@ -743,6 +823,7 @@ class GameManager:
             except asyncio.TimeoutError:
                 remaining -= step
 
+        self._cancel_lobby_edit(game.chat_id)
         await self._clear_reply_markup(game.chat_id, game.lobby_message_id)
 
         min_req = max(self.config.min_players, game.min_players)
@@ -754,6 +835,7 @@ class GameManager:
             )
             game.phase = GamePhase.FINISHED
             self.games.pop(game.chat_id, None)
+            self._cleanup_chat_resources(game.chat_id)
             return False
         return True
 
@@ -1658,8 +1740,8 @@ class GameManager:
 
         winners_lines: List[str] = []
         losers_lines: List[str] = []
-        dm_payloads: List[Tuple[int, str]] = []
-        ref_notifications: List[Tuple[int, int, int, str]] = []
+        batch_payload: List[Dict[str, Any]] = []
+        player_dm_meta: List[Tuple[PlayerState, bool, int, int]] = []
 
         for p in game.players.values():
             won = (
@@ -1685,29 +1767,19 @@ class GameManager:
                 await self.db.consume_item(p.user_id, "double_reward")
                 coin_reward *= 2
 
-            ref_payout = await self.db.record_game_result(
-                user_id=p.user_id,
-                won=won,
-                kills=p.kills,
-                damage_dealt=p.damage_dealt,
-                damage_blocked=p.damage_blocked,
-                reward_coin=coin_reward,
-                reward_olmos=olmos_reward,
+            batch_payload.append(
+                {
+                    "user_id": p.user_id,
+                    "full_name": p.full_name,
+                    "won": won,
+                    "kills": p.kills,
+                    "damage_dealt": p.damage_dealt,
+                    "damage_blocked": p.damage_blocked,
+                    "reward_coin": coin_reward,
+                    "reward_olmos": olmos_reward,
+                }
             )
-            await self.db.record_group_game_result(
-                game.chat_id,
-                p.user_id,
-                p.full_name,
-                won=won,
-                kills=p.kills,
-            )
-            await self.db.record_clan_game_result(
-                p.user_id,
-                won=won,
-                kills=p.kills,
-            )
-            if ref_payout is not None:
-                ref_notifications.append((ref_payout[0], ref_payout[1], ref_payout[2], p.full_name))
+            player_dm_meta.append((p, won, coin_reward, olmos_reward))
 
             role_disp = "🧟 Zombi" if (game.mode == "zombie" and p.is_zombie) else p.role.label
             if game.mode == "clan" and p.team:
@@ -1720,8 +1792,14 @@ class GameManager:
                 icon = "💀" if not p.alive else "❌"
                 losers_lines.append(f"{icon} {p.mention_html} — {role_disp}")
 
+        balances_map, ref_notifications = await self.db.finish_game_batch(
+            game.chat_id,
+            batch_payload,
+        )
+
+        dm_payloads: List[Tuple[int, str]] = []
+        for p, won, coin_reward, olmos_reward in player_dm_meta:
             # Build personal DM reward message (never shown in group)
-            updated = await self.db.get_user(p.user_id)
             if winner_side == "draw":
                 dm_title = "🤝 <b>Durrang!</b>"
             elif won:
@@ -1734,10 +1812,11 @@ class GameManager:
                 reward_lines.append(f"💎 Olmos: <b>+{olmos_reward:,}</b>")
 
             balance_line = ""
-            if updated is not None:
+            bal = balances_map.get(p.user_id)
+            if bal is not None:
                 balance_line = (
-                    f"\n\n💳 Balansingiz: <b>{updated.xon_coin:,} 💵</b> · "
-                    f"<b>{updated.olmos:,} 💎</b>"
+                    f"\n\n💳 Balansingiz: <b>{bal[0]:,} 💵</b> · "
+                    f"<b>{bal[1]:,} 💎</b>"
                 )
 
             dm_text = (
@@ -1781,6 +1860,7 @@ class GameManager:
         )
 
         self.games.pop(game.chat_id, None)
+        self._cleanup_chat_resources(game.chat_id)
 
     def format_alive_list(self, game: GameState) -> str:
         alive = game.alive_players()
@@ -1883,3 +1963,4 @@ class GameManager:
                 "⚠️ O'yinda texnik xatolik yuz berdi. O'yin to'xtatildi.",
             )
             self.games.pop(game.chat_id, None)
+            self._cleanup_chat_resources(game.chat_id)
