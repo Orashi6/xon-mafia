@@ -21,6 +21,7 @@ from bot.keyboards.builders import (
     admin_home_kb,
     admin_item_prices_kb,
     admin_other_prices_kb,
+    admin_phase_media_kb,
     admin_prices_hub_kb,
     admin_promos_kb,
     admin_rates_kb,
@@ -1237,6 +1238,32 @@ async def on_admin_pending_input(message: Message, db: Database, config: Config)
         )
         return
 
+    if action in ("set_media:night", "set_media:day"):
+        phase = action.split(":", 1)[1]
+        extracted = extract_phase_media(message)
+        if extracted is None:
+            _pending_admin_action[message.from_user.id] = action
+            await message.answer(
+                "❌ Iltimos, <b>rasm</b>, <b>GIF</b> yoki <b>qisqa video</b> yuboring.",
+                parse_mode="HTML",
+                reply_markup=admin_cancel_input_kb(),
+            )
+            return
+        mtype, fid = extracted
+        await db.set_phase_media(phase, mtype, fid)
+        await db.log_admin_action(message.from_user.id, f"set_media_{phase}", details=mtype)
+        media_map = await db.get_all_phase_media()
+        label = "🌃 Tun" if phase == "night" else "🌅 Kun"
+        await message.answer(
+            f"✅ <b>{label}</b> rasmi saqlandi!\n\n" + await _build_phase_media_admin_text(db),
+            parse_mode="HTML",
+            reply_markup=admin_phase_media_kb(
+                has_night=media_map["night"] is not None,
+                has_day=media_map["day"] is not None,
+            ),
+        )
+        return
+
     raw = (message.text or "").strip()
 
     if action == "add_promo":
@@ -1779,3 +1806,159 @@ async def cb_admin_edit_other_price(cb: CallbackQuery, db: Database, config: Con
         prompt = f"🏰 <b>Klan ochish</b> (hozir: {cp:,} 💵)\n\nYangi narxni 💵 Xon Coin da yuboring:"
     await _safe_edit(cb, prompt, reply_markup=admin_cancel_input_kb())
     await cb.answer()
+
+
+# ---------------- NIGHT / DAY PHASE MEDIA MANAGER ----------------
+
+_MEDIA_TYPE_LABELS = {
+    "photo": "🖼️ Rasm",
+    "animation": "🎞️ GIF",
+    "video": "🎬 Video",
+}
+
+
+def extract_phase_media(message: Message) -> Optional[Tuple[str, str]]:
+    """Extract (media_type, file_id) from a message (or its replied message) for Night/Day media."""
+    candidates = [message]
+    if message.reply_to_message is not None:
+        candidates.append(message.reply_to_message)
+    for msg in candidates:
+        if msg.photo:
+            return "photo", msg.photo[-1].file_id
+        if msg.animation:
+            return "animation", msg.animation.file_id
+        if msg.video:
+            return "video", msg.video.file_id
+    return None
+
+
+async def _build_phase_media_admin_text(db: Database) -> str:
+    media_map = await db.get_all_phase_media()
+    n_val = media_map["night"]
+    d_val = media_map["day"]
+    n_status = f"✅ {_MEDIA_TYPE_LABELS.get(n_val[0], n_val[0])}" if n_val else "⚪ O'rnatilmagan"
+    d_status = f"✅ {_MEDIA_TYPE_LABELS.get(d_val[0], d_val[0])}" if d_val else "⚪ O'rnatilmagan"
+    return (
+        "🖼️ <b>TUN VA KUN RASMLARI</b>\n\n"
+        f"🌃 <b>Tun rasmi:</b> {n_status}\n"
+        f"🌅 <b>Kun rasmi:</b> {d_status}\n\n"
+        "<i>Tun kirganda va tong otganda ushbu rasm / GIF / video xabar bilan birga guruhga yuboriladi.</i>\n"
+        "Guruhlarda alohida rasm qo'yish: rasmga reply qilib <code>/setnight</code> yoki <code>/setday</code>"
+    )
+
+
+@router.callback_query(F.data == "adm:media")
+async def cb_admin_phase_media(cb: CallbackQuery, db: Database, config: Config) -> None:
+    if not _is_admin_id(cb.from_user.id, config):
+        await cb.answer("❌ Faqat adminlar uchun!", show_alert=True)
+        return
+    media_map = await db.get_all_phase_media()
+    await _safe_edit(
+        cb,
+        await _build_phase_media_admin_text(db),
+        reply_markup=admin_phase_media_kb(
+            has_night=media_map["night"] is not None,
+            has_day=media_map["day"] is not None,
+        ),
+    )
+    await cb.answer()
+
+
+@router.callback_query(F.data.in_({"adm:media:set:night", "adm:media:set:day"}))
+async def cb_admin_phase_media_set(cb: CallbackQuery, config: Config) -> None:
+    if not _is_admin_id(cb.from_user.id, config):
+        await cb.answer("❌ Faqat adminlar uchun!", show_alert=True)
+        return
+    phase = (cb.data or "").split(":")[-1]
+    _pending_admin_action[cb.from_user.id] = f"set_media:{phase}"
+    label = "🌃 TUN" if phase == "night" else "🌅 KUN (TONG)"
+    await _safe_edit(
+        cb,
+        f"🖼️ <b>{label} RASMINI O'RNATISH</b>\n\n"
+        "Shu chatga <b>rasm</b>, <b>GIF</b> yoki <b>qisqa video</b> yuboring.",
+        reply_markup=admin_cancel_input_kb(),
+    )
+    await cb.answer()
+
+
+@router.callback_query(F.data.in_({"adm:media:view:night", "adm:media:view:day"}))
+async def cb_admin_phase_media_view(cb: CallbackQuery, db: Database, config: Config) -> None:
+    if not _is_admin_id(cb.from_user.id, config) or cb.bot is None or cb.message is None:
+        await cb.answer("❌ Faqat adminlar uchun!", show_alert=True)
+        return
+    phase = (cb.data or "").split(":")[-1]
+    media = await db.get_phase_media(phase)
+    if media is None:
+        await cb.answer("⚪ Hali o'rnatilmagan.", show_alert=True)
+        return
+    mtype, fid = media
+    sample = (
+        "🌃 <b>1-TUN KIRIB KELDI</b>  ·  ⏳ 45s\n\n<i>Ko'chalar jimjit... Shahar uyquga ketdi.</i>"
+        if phase == "night"
+        else "🌅 <b>1-TONG OTDI</b>\n\n<i>Quyosh chiqdi, shahar uyg'onmoqda...</i>"
+    )
+    try:
+        if mtype == "photo":
+            await cb.bot.send_photo(cb.message.chat.id, photo=fid, caption=sample, parse_mode="HTML")
+        elif mtype == "animation":
+            await cb.bot.send_animation(cb.message.chat.id, animation=fid, caption=sample, parse_mode="HTML")
+        else:
+            await cb.bot.send_video(cb.message.chat.id, video=fid, caption=sample, parse_mode="HTML")
+    except TelegramAPIError:
+        await cb.answer("❌ Media yuborishda xatolik.", show_alert=True)
+        return
+    await cb.answer()
+
+
+@router.callback_query(F.data.in_({"adm:media:del:night", "adm:media:del:day"}))
+async def cb_admin_phase_media_del(cb: CallbackQuery, db: Database, config: Config) -> None:
+    if not _is_admin_id(cb.from_user.id, config):
+        await cb.answer("❌ Faqat adminlar uchun!", show_alert=True)
+        return
+    phase = (cb.data or "").split(":")[-1]
+    await db.clear_phase_media(phase)
+    await db.log_admin_action(cb.from_user.id, f"del_media_{phase}")
+    media_map = await db.get_all_phase_media()
+    await cb.answer("🗑️ O'chirildi.")
+    await _safe_edit(
+        cb,
+        await _build_phase_media_admin_text(db),
+        reply_markup=admin_phase_media_kb(
+            has_night=media_map["night"] is not None,
+            has_day=media_map["day"] is not None,
+        ),
+    )
+
+
+@router.message(Command("set_night_media", "set_day_media"))
+async def cmd_admin_set_phase_media(message: Message, db: Database, config: Config) -> None:
+    if not _is_admin(message, config):
+        return
+    cmd = ((message.text or message.caption or "").split()[0].lstrip("/").split("@")[0]).lower()
+    phase = "night" if "night" in cmd else "day"
+    extracted = extract_phase_media(message)
+    if extracted is None:
+        await message.answer(
+            f"🖼️ Rasm, GIF yoki videoga reply qilib <code>/{cmd}</code> yozing.",
+            parse_mode="HTML",
+        )
+        return
+    mtype, fid = extracted
+    await db.set_phase_media(phase, mtype, fid)
+    await db.log_admin_action(message.from_user.id, f"set_media_{phase}", details=mtype)
+    label = "🌃 Tun" if phase == "night" else "🌅 Kun"
+    await message.answer(f"✅ Global <b>{label}</b> rasmi saqlandi!", parse_mode="HTML")
+
+
+@router.message(Command("del_night_media", "del_day_media"))
+async def cmd_admin_del_phase_media(message: Message, db: Database, config: Config) -> None:
+    if not _is_admin(message, config):
+        return
+    cmd = ((message.text or "").split()[0].lstrip("/").split("@")[0]).lower()
+    phase = "night" if "night" in cmd else "day"
+    removed = await db.clear_phase_media(phase)
+    label = "🌃 Tun" if phase == "night" else "🌅 Kun"
+    await message.answer(
+        f"🗑️ Global <b>{label}</b> rasmi o'chirildi." if removed else f"⚪ {label} rasmi o'rnatilmagan edi.",
+        parse_mode="HTML",
+    )

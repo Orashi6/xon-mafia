@@ -640,6 +640,8 @@ class Database:
         self._cache_vip_price: Optional[int] = None
         self._cache_exchange_rates: Optional[Tuple[int, int]] = None
         self._cache_custom_prices: Optional[Dict[str, Any]] = None
+        self._cache_phase_media: Optional[Dict[str, Tuple[str, str]]] = None
+        self._cache_group_phase_media: Dict[int, Dict[str, Tuple[str, str]]] = {}
         self._cache_group_settings: Dict[int, GroupSettings] = {}
         self._cache_group_moders: Dict[int, set[int]] = {}
         self._seen_group_members: set[tuple[int, int]] = set()
@@ -2048,6 +2050,129 @@ class Database:
             )
         self._cache_maintenance = enabled
         return enabled
+
+    # ---------------- NIGHT / DAY PHASE MEDIA ----------------
+
+    @staticmethod
+    def _parse_phase_media_json(raw: Optional[str]) -> Dict[str, Tuple[str, str]]:
+        if not raw:
+            return {}
+        try:
+            data = json.loads(raw)
+        except (ValueError, TypeError):
+            return {}
+        if not isinstance(data, dict):
+            return {}
+        result: Dict[str, Tuple[str, str]] = {}
+        for phase in ("night", "day"):
+            entry = data.get(phase)
+            if isinstance(entry, dict):
+                mtype = str(entry.get("type") or "")
+                fid = str(entry.get("file_id") or "")
+                if mtype in ("photo", "animation", "video") and fid:
+                    result[phase] = (mtype, fid)
+        return result
+
+    async def _load_phase_media_map(self, chat_id: Optional[int] = None) -> Dict[str, Tuple[str, str]]:
+        if chat_id is None:
+            if self._cache_phase_media is not None:
+                return dict(self._cache_phase_media)
+            key = "phase_media"
+        else:
+            cached = self._cache_group_phase_media.get(chat_id)
+            if cached is not None:
+                return dict(cached)
+            key = f"gmedia:{chat_id}"
+
+        async with self._session() as s:
+            row = await s.fetchone("SELECT value FROM bot_settings WHERE key = ?", key)
+        parsed = self._parse_phase_media_json(str(row["value"]) if row else None)
+        if chat_id is None:
+            self._cache_phase_media = dict(parsed)
+        else:
+            if len(self._cache_group_phase_media) > 500:
+                self._cache_group_phase_media.clear()
+            self._cache_group_phase_media[chat_id] = dict(parsed)
+        return dict(parsed)
+
+    async def get_phase_media(
+        self,
+        phase: str,
+        chat_id: Optional[int] = None,
+    ) -> Optional[Tuple[str, str]]:
+        """Return (media_type, file_id) for 'night' or 'day'. Checks per-group override first, then global default."""
+        clean_phase = phase.strip().lower()
+        if clean_phase not in ("night", "day"):
+            return None
+        if chat_id is not None:
+            grp_map = await self._load_phase_media_map(chat_id)
+            if clean_phase in grp_map:
+                return grp_map[clean_phase]
+        global_map = await self._load_phase_media_map(None)
+        return global_map.get(clean_phase)
+
+    async def get_all_phase_media(
+        self,
+        chat_id: Optional[int] = None,
+    ) -> Dict[str, Optional[Tuple[str, str]]]:
+        """Return {'night': ..., 'day': ...} for the requested scope (global if chat_id is None)."""
+        data = await self._load_phase_media_map(chat_id)
+        return {"night": data.get("night"), "day": data.get("day")}
+
+    async def set_phase_media(
+        self,
+        phase: str,
+        media_type: str,
+        file_id: str,
+        chat_id: Optional[int] = None,
+    ) -> None:
+        clean_phase = phase.strip().lower()
+        if clean_phase not in ("night", "day"):
+            raise ValueError("Phase must be 'night' or 'day'")
+        if media_type not in ("photo", "animation", "video"):
+            raise ValueError("Unsupported media_type")
+        cur = await self._load_phase_media_map(chat_id)
+        cur[clean_phase] = (media_type, file_id)
+        payload = json.dumps({k: {"type": v[0], "file_id": v[1]} for k, v in cur.items()})
+        key = "phase_media" if chat_id is None else f"gmedia:{chat_id}"
+        async with self._session(write=True) as s:
+            await s.execute(
+                """
+                INSERT INTO bot_settings (key, value) VALUES (?, ?)
+                ON CONFLICT(key) DO UPDATE SET value = EXCLUDED.value
+                """,
+                key,
+                payload,
+            )
+        if chat_id is None:
+            self._cache_phase_media = dict(cur)
+        else:
+            self._cache_group_phase_media[chat_id] = dict(cur)
+
+    async def clear_phase_media(self, phase: str, chat_id: Optional[int] = None) -> bool:
+        clean_phase = phase.strip().lower()
+        if clean_phase not in ("night", "day"):
+            return False
+        cur = await self._load_phase_media_map(chat_id)
+        if clean_phase not in cur:
+            return False
+        cur.pop(clean_phase, None)
+        payload = json.dumps({k: {"type": v[0], "file_id": v[1]} for k, v in cur.items()})
+        key = "phase_media" if chat_id is None else f"gmedia:{chat_id}"
+        async with self._session(write=True) as s:
+            await s.execute(
+                """
+                INSERT INTO bot_settings (key, value) VALUES (?, ?)
+                ON CONFLICT(key) DO UPDATE SET value = EXCLUDED.value
+                """,
+                key,
+                payload,
+            )
+        if chat_id is None:
+            self._cache_phase_media = dict(cur)
+        else:
+            self._cache_group_phase_media[chat_id] = dict(cur)
+        return True
 
     # ---------------- ADMIN AUDIT LOG ----------------
 

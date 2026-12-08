@@ -156,6 +156,7 @@ class GameState:
     # Lobby & async coordination
     lobby_message_id: Optional[int] = None
     lobby_extra_seconds: int = 0
+    started_at: Optional[float] = None
     phase_seq: int = 0
     start_now_event: asyncio.Event = field(default_factory=asyncio.Event)
     phase_done_event: asyncio.Event = field(default_factory=asyncio.Event)

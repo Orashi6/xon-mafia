@@ -19,6 +19,7 @@ from bot.config import Config
 from bot.database import VALID_GAME_MODES, Database, GroupSettings
 from bot.game.engine import GameManager
 from bot.game.state import GamePhase
+from bot.handlers.admin import extract_phase_media
 from bot.handlers.chat_keeper import MUTED_PERMISSIONS, _get_chat_admin_ids
 from bot.keyboards.builders import group_roles_kb, group_settings_kb, lobby_kb
 
@@ -512,6 +513,69 @@ async def cb_group_role_toggle(cb: CallbackQuery, db: Database, config: Config) 
             pass
     status_lbl = "❌ O'chirildi" if role_val in gs.disabled_roles else "✅ Yoqildi"
     await cb.answer(status_lbl)
+
+
+# ---------------- PER-GROUP NIGHT / DAY MEDIA (/setnight, /setday) ----------------
+
+@router.message(Command("setnight", "setday"))
+async def cmd_group_set_phase_media(message: Message, db: Database, config: Config) -> None:
+    if not _is_group(message) or message.from_user is None:
+        await message.answer("🖼️ Bu buyruq guruh ichida ishlaydi (global sozlash uchun: /admin → 🖼️ Tun / Kun rasmi).")
+        return
+    sender_chat_id = message.sender_chat.id if message.sender_chat else None
+    if not await _is_group_admin(
+        message.bot,
+        message.chat.id,
+        message.from_user.id,
+        config,
+        sender_chat_id=sender_chat_id,
+    ):
+        await message.answer("❌ Faqat guruh adminlari tun/kun rasmini o'zgartira oladi.")
+        return
+
+    raw_cmd = ((message.text or message.caption or "").split()[0].lstrip("/").split("@")[0]).lower()
+    phase = "night" if raw_cmd == "setnight" else "day"
+    extracted = extract_phase_media(message)
+    if extracted is None:
+        await message.answer(
+            f"🖼️ Rasm, GIF yoki videoga <b>reply</b> qilib <code>/{raw_cmd}</code> yozing "
+            f"(yoki rasm captioniga <code>/{raw_cmd}</code> yozib yuboring).",
+            parse_mode="HTML",
+        )
+        return
+    mtype, fid = extracted
+    await db.set_phase_media(phase, mtype, fid, chat_id=message.chat.id)
+    label = "🌃 Tun" if phase == "night" else "🌅 Kun"
+    await message.answer(
+        f"✅ Ushbu guruh uchun <b>{label}</b> rasmi o'rnatildi!\n"
+        f"<i>Bekor qilish: <code>/del{phase}</code></i>",
+        parse_mode="HTML",
+    )
+
+
+@router.message(Command("delnight", "delday"))
+async def cmd_group_del_phase_media(message: Message, db: Database, config: Config) -> None:
+    if not _is_group(message) or message.from_user is None:
+        return
+    sender_chat_id = message.sender_chat.id if message.sender_chat else None
+    if not await _is_group_admin(
+        message.bot,
+        message.chat.id,
+        message.from_user.id,
+        config,
+        sender_chat_id=sender_chat_id,
+    ):
+        return
+    raw_cmd = ((message.text or "").split()[0].lstrip("/").split("@")[0]).lower()
+    phase = "night" if raw_cmd == "delnight" else "day"
+    removed = await db.clear_phase_media(phase, chat_id=message.chat.id)
+    label = "🌃 Tun" if phase == "night" else "🌅 Kun"
+    await message.answer(
+        f"🗑️ Guruhning shaxsiy <b>{label}</b> rasmi o'chirildi."
+        if removed
+        else f"⚪ Ushbu guruhda shaxsiy {label} rasmi o'rnatilmagan.",
+        parse_mode="HTML",
+    )
 
 
 # ---------------- LOBBY CALLBACKS ----------------

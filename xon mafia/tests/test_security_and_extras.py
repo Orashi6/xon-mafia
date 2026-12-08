@@ -996,3 +996,73 @@ def test_optimizations_batch_finish_indexed_pairs_and_lobby_debounce(tmp_path: P
             await db.close()
 
     _run(scenario())
+
+
+def test_phase_media_global_group_override_and_game_duration_format(tmp_path: Path):
+    from bot.game.engine import format_game_duration
+
+    assert format_game_duration(45) == "45 son."
+    assert format_game_duration(117) == "1 daq. 57 son."
+    assert format_game_duration(3665) == "1 soat 1 daq. 5 son."
+
+    async def scenario():
+        cfg = Config(bot_token="test", database_path=str(tmp_path / "media.db"))
+        db = Database(cfg.database_path, cfg)
+        await db.init()
+        try:
+            # Initially no media
+            assert await db.get_phase_media("night", chat_id=-10010) is None
+            assert await db.get_phase_media("day", chat_id=-10010) is None
+
+            # Global admin default media
+            await db.set_phase_media("night", "photo", "global_night_file_1")
+            await db.set_phase_media("day", "animation", "global_day_gif_1")
+            assert await db.get_phase_media("night", chat_id=-10010) == ("photo", "global_night_file_1")
+            assert await db.get_phase_media("day", chat_id=-10010) == ("animation", "global_day_gif_1")
+
+            # Per-group override takes priority over global default
+            await db.set_phase_media("night", "video", "group_night_vid_9", chat_id=-10010)
+            assert await db.get_phase_media("night", chat_id=-10010) == ("video", "group_night_vid_9")
+            assert await db.get_phase_media("night", chat_id=-10020) == ("photo", "global_night_file_1")
+
+            # Reload from DB (bypass cache)
+            db._cache_phase_media = None
+            db._cache_group_phase_media.clear()
+            assert await db.get_phase_media("night", chat_id=-10010) == ("video", "group_night_vid_9")
+            assert await db.get_phase_media("day", chat_id=-10010) == ("animation", "global_day_gif_1")
+
+            # Engine sends photo/animation/video with caption for Night/Day phases
+            sent_events = []
+
+            class _MediaBot:
+                async def send_photo(self, chat_id, photo, caption=None, parse_mode=None, reply_markup=None):
+                    sent_events.append(("photo", chat_id, photo, caption))
+
+                async def send_animation(self, chat_id, animation, caption=None, parse_mode=None, reply_markup=None):
+                    sent_events.append(("animation", chat_id, animation, caption))
+
+                async def send_video(self, chat_id, video, caption=None, parse_mode=None, reply_markup=None):
+                    sent_events.append(("video", chat_id, video, caption))
+
+                async def send_message(self, chat_id, text, parse_mode=None, reply_markup=None):
+                    sent_events.append(("text", chat_id, None, text))
+
+            gm = GameManager(bot=_MediaBot(), db=db, config=cfg)
+            await gm._send_group_phase_media(-10010, "night", "🌃 1-TUN")
+            await gm._send_group_phase_media(-10010, "day", "🌅 1-TONG")
+            await gm._send_group_phase_media(-10020, "night", "🌃 1-TUN")
+
+            assert sent_events[0] == ("video", -10010, "group_night_vid_9", "🌃 1-TUN")
+            assert sent_events[1] == ("animation", -10010, "global_day_gif_1", "🌅 1-TONG")
+            assert sent_events[2] == ("photo", -10020, "global_night_file_1", "🌃 1-TUN")
+
+            # Clearing per-group override falls back to global default; clearing global falls back to text
+            assert await db.clear_phase_media("night", chat_id=-10010) is True
+            assert await db.get_phase_media("night", chat_id=-10010) == ("photo", "global_night_file_1")
+            assert await db.clear_phase_media("night") is True
+            await gm._send_group_phase_media(-10010, "night", "🌃 2-TUN")
+            assert sent_events[3] == ("text", -10010, None, "🌃 2-TUN")
+        finally:
+            await db.close()
+
+    _run(scenario())

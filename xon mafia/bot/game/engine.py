@@ -34,6 +34,18 @@ logger = logging.getLogger(__name__)
 LAST_WILL_DURATION = 45
 
 
+def format_game_duration(seconds: float) -> str:
+    """Format elapsed seconds as compact Uzbek duration (e.g. '1 daq. 57 son.')."""
+    total = max(0, int(round(seconds)))
+    hours, rem = divmod(total, 3600)
+    minutes, secs = divmod(rem, 60)
+    if hours > 0:
+        return f"{hours} soat {minutes} daq. {secs} son."
+    if minutes > 0:
+        return f"{minutes} daq. {secs} son."
+    return f"{secs} son."
+
+
 class GameManager:
     def __init__(self, bot: Optional[Bot], db: Database, config: Config) -> None:
         self.bot = bot
@@ -132,6 +144,77 @@ class GameManager:
         except TelegramAPIError as exc:
             logger.warning("Failed to send group message to %s: %s", chat_id, exc)
             return None
+
+    async def _send_group_phase_media(
+        self,
+        chat_id: int,
+        phase: str,
+        text: str,
+        reply_markup=None,
+    ):
+        """Send Night/Day phase banner with configured photo/GIF/video if set, falling back to text."""
+        if self.bot is None:
+            return await self._send_group(chat_id, text, reply_markup=reply_markup)
+
+        media = await self.db.get_phase_media(phase, chat_id=chat_id)
+        if media is None:
+            return await self._send_group(chat_id, text, reply_markup=reply_markup)
+
+        media_type, file_id = media
+        caption = text
+        overflow_text: Optional[str] = None
+        if len(text) > 1024:
+            split_idx = text.find("\n\n👥 ")
+            if 0 < split_idx <= 1024:
+                caption = text[:split_idx]
+                overflow_text = text[split_idx + 2:]
+            else:
+                caption = text[:1020] + "..."
+
+        async def _send_once():
+            if media_type == "photo":
+                return await self.bot.send_photo(
+                    chat_id=chat_id,
+                    photo=file_id,
+                    caption=caption,
+                    parse_mode="HTML",
+                    reply_markup=None if overflow_text else reply_markup,
+                )
+            if media_type == "animation":
+                return await self.bot.send_animation(
+                    chat_id=chat_id,
+                    animation=file_id,
+                    caption=caption,
+                    parse_mode="HTML",
+                    reply_markup=None if overflow_text else reply_markup,
+                )
+            return await self.bot.send_video(
+                chat_id=chat_id,
+                video=file_id,
+                caption=caption,
+                parse_mode="HTML",
+                reply_markup=None if overflow_text else reply_markup,
+            )
+
+        sent = None
+        try:
+            sent = await _send_once()
+        except TelegramRetryAfter as exc:
+            wait_s = min(float(exc.retry_after) + 0.5, 5.0)
+            logger.warning("FloodWait on phase media (%s) in %s, retrying in %.1fs", phase, chat_id, wait_s)
+            await asyncio.sleep(wait_s)
+            try:
+                sent = await _send_once()
+            except TelegramAPIError as retry_exc:
+                logger.warning("Phase media failed after retry (%s, %s): %s", phase, chat_id, retry_exc)
+                return await self._send_group(chat_id, text, reply_markup=reply_markup)
+        except TelegramAPIError as exc:
+            logger.warning("Phase media fallback to text (%s, %s): %s", phase, chat_id, exc)
+            return await self._send_group(chat_id, text, reply_markup=reply_markup)
+
+        if overflow_text:
+            await self._send_group(chat_id, overflow_text, reply_markup=reply_markup)
+        return sent
 
     async def _send_dm(self, user_id: int, text: str, reply_markup=None) -> bool:
         if self.bot is None:
@@ -238,9 +321,12 @@ class GameManager:
 
     def format_lobby_text(self, game: GameState) -> str:
         if game.players:
-            players_block = "\n".join(p.mention_html for p in game.players.values())
+            players_block = "\n".join(
+                f"    {idx}. {p.mention_html}"
+                for idx, p in enumerate(game.players.values(), start=1)
+            )
         else:
-            players_block = "<i>Hali hech kim qo'shilmadi</i>"
+            players_block = "    <i>Hali hech kim qo'shilmadi</i>"
 
         mode_banners = {
             "fast": "⚡ <b>Tezkor rejim</b>\n",
@@ -252,10 +338,10 @@ class GameManager:
 
         return (
             f"{mode_line}"
-            "<b>Ro'yxatdan o'tish davom etmoqda!</b>\n"
-            "Ro'yhatdan o'tganlar:\n\n"
+            "🎭 <b>Ro'yxatdan o'tish davom etmoqda!</b>\n\n"
+            "<b>Ro'yhatdan o'tganlar:</b>\n"
             f"{players_block}\n\n"
-            f"Jami: {len(game.players)} ta"
+            f"👥 Jami: {len(game.players)} ta"
         )
 
     def _phase_durations(self, game: GameState) -> Tuple[int, int, int, int]:
@@ -1598,8 +1684,8 @@ class GameManager:
         _, _, vote_dur, lynch_dur = self._phase_durations(game)
         await self._send_group(
             game.chat_id,
-            f"🗳️ <b>OVOZ BERISH</b> · {vote_dur}s\n"
-            "Bot lichkasida shubhali o'yinchiga ovoz bering.",
+            f"🗳️ <b>OVOZ BERISH</b>  ·  ⏳ {vote_dur}s\n\n"
+            "<i>Bot lichkasida shubhali o'yinchiga ovoz bering.</i>",
         )
 
         await asyncio.gather(
@@ -1661,9 +1747,9 @@ class GameManager:
 
         lynch_msg = await self._send_group(
             game.chat_id,
-            f"⚖️ <b>HUKM</b> · {lynch_dur}s\n\n"
-            f"Nomzod: {candidate.mention_html} ({vote_num} ovoz)\n"
-            "Osilsinmi?",
+            f"⚖️ <b>SHAHAR HUKMI</b>  ·  ⏳ {lynch_dur}s\n\n"
+            f"👤 Nomzod: {candidate.mention_html}  ·  <b>{vote_num} ovoz</b>\n"
+            "<i>Ushbu o'yinchi osilsinmi?</i>",
             reply_markup=lynch_kb(game.chat_id, 0, 0, day_number=game.day_number),
         )
         if lynch_msg is not None:
@@ -1724,19 +1810,19 @@ class GameManager:
         game.phase = GamePhase.FINISHED
         game.last_will_deadlines.clear()
 
-        banner_map = {
-            "peaceful": "👨🏼 <b>Tinch aholi g'alaba qozondi!</b>",
-            "mafia": "🤵🏼‍♂️ <b>Mafiya g'alaba qozondi!</b>",
-            "maniac": "🔪 <b>Manyak g'alaba qozondi!</b>",
-            "suicide": "🃏 <b>Suidsid yolg'iz g'alaba qozondi!</b>",
-            "zombies": "🧟 <b>Zombilar butun shaharni egalladi!</b>",
-            "humans": "👨🏼 <b>Insonlar barcha zombilarni yo'q qildi!</b>",
-            "pair": "💞 <b>G'olib para (juftlik) aniqlandi!</b>",
-            "clan_red": "🔴 <b>Qizil klan g'alaba qozondi!</b>",
-            "clan_blue": "🔵 <b>Ko'k klan g'alaba qozondi!</b>",
-            "draw": "🤝 <b>Durrang!</b>",
+        winner_labels = {
+            "peaceful": "👨🏼 Tinch aholi",
+            "mafia": "🤵🏼‍♂️ Mafiya",
+            "maniac": "🔪 Manyak",
+            "suicide": "🃏 Suidsid",
+            "zombies": "🧟 Zombilar",
+            "humans": "👨🏼 Insonlar",
+            "pair": "💞 G'olib juftlik",
+            "clan_red": "🔴 Qizil klan",
+            "clan_blue": "🔵 Ko'k klan",
+            "draw": "🤝 Durrang",
         }
-        subtitle = banner_map.get(winner_side, "")
+        winner_title = winner_labels.get(winner_side, "")
 
         winners_lines: List[str] = []
         losers_lines: List[str] = []
@@ -1785,12 +1871,11 @@ class GameManager:
             if game.mode == "clan" and p.team:
                 team_dot = "🔴" if p.team == "red" else "🔵"
                 role_disp = f"{team_dot} {role_disp}"
+            entry_line = f"    {p.mention_html} — {role_disp}"
             if won:
-                icon = "✅" if p.alive else "🏅"
-                winners_lines.append(f"{icon} {p.mention_html} — {role_disp}")
+                winners_lines.append(entry_line)
             else:
-                icon = "💀" if not p.alive else "❌"
-                losers_lines.append(f"{icon} {p.mention_html} — {role_disp}")
+                losers_lines.append(entry_line)
 
         balances_map, ref_notifications = await self.db.finish_game_batch(
             game.chat_id,
@@ -1827,17 +1912,25 @@ class GameManager:
             )
             dm_payloads.append((p.user_id, dm_text))
 
-        group_lines: List[str] = ["🏁 <b>O'YIN TUGADI!</b>"]
-        if subtitle:
-            group_lines.append(subtitle)
+        group_lines: List[str] = ["🏁 <b>O'yin tugadi!</b>"]
+        if winner_side == "draw":
+            group_lines.append("🤝 Natija: <b>Durrang</b>")
+        elif winner_title:
+            group_lines.append(f"🏆 G'olib: <b>{winner_title}</b>")
+
         if winners_lines:
             group_lines.append("")
-            group_lines.append("🏆 <b>G'oliblar:</b>")
+            group_lines.append("<b>G'oliblar:</b>")
             group_lines.extend(winners_lines)
         if losers_lines:
             group_lines.append("")
-            group_lines.append("❌ <b>Mag'lublar:</b>")
+            label_other = "<b>Ishtirokchilar:</b>" if winner_side == "draw" else "<b>Boshqa ishtirokchilar:</b>"
+            group_lines.append(label_other)
             group_lines.extend(losers_lines)
+
+        elapsed_s = (time.monotonic() - game.started_at) if game.started_at is not None else 0.0
+        group_lines.append("")
+        group_lines.append(f"⏱️ O'yin davomiyligi: <b>{format_game_duration(elapsed_s)}</b>")
 
         await self._unpin_message(game.chat_id, game.lobby_message_id)
         await self._send_group(
@@ -1866,7 +1959,7 @@ class GameManager:
         alive = game.alive_players()
         lines = [f"👥 <b>Tirik o'yinchilar ({len(alive)}):</b>"]
         for idx, p in enumerate(alive, start=1):
-            lines.append(f"{idx}. {p.mention_html}")
+            lines.append(f"    {idx}. {p.mention_html}")
         return "\n".join(lines)
 
     async def _run_game_loop(self, game: GameState) -> None:
@@ -1875,12 +1968,15 @@ class GameManager:
             if not started:
                 return
 
+            game.started_at = time.monotonic()
             await self.assign_roles(game)
             await self._send_role_briefings(game)
 
             await self._send_group(
                 game.chat_id,
-                f"🎭 <b>O'YIN BOSHLANDI!</b>\nRollar barcha o'yinchilarga lichkada yuborildi.",
+                "🎭 <b>O'YIN BOSHLANDI!</b>\n\n"
+                "Rollar barcha o'yinchilarga bot lichkasida yuborildi.\n"
+                "<i>Shaharda tun yaqinlashmoqda...</i>",
             )
 
             while game.phase != GamePhase.FINISHED:
@@ -1892,23 +1988,25 @@ class GameManager:
                 night_event = game.begin_phase(GamePhase.NIGHT)
 
                 night_text = (
-                    f"🌙 <b>{game.day_number}-TUN</b> · {night_dur}s\n"
-                    "Shahar uyquga ketdi. Aktiv rollar lichkada tanlov qiling."
+                    f"🌃 <b>{game.day_number}-TUN KIRIB KELDI</b>  ·  ⏳ {night_dur}s\n\n"
+                    "<i>Ko'chalar jimjit... Shahar uyquga ketdi.\n"
+                    "Aktiv rollar bot lichkasida tanlov qiling.</i>"
                 )
                 if game.day_number == 1:
                     night_text += "\n\n" + self.format_alive_list(game)
 
-                await self._send_group(game.chat_id, night_text)
+                await self._send_group_phase_media(game.chat_id, "night", night_text)
                 await self._send_night_prompts(game)
                 await self._wait_event(night_event, night_dur)
 
                 # -------- MORNING (SEPARATE MESSAGES PER EVENT) --------
                 alive_before_night = {p.user_id for p in game.alive_players()}
                 morning_reports = await self.resolve_night(game)
-                await self._send_group(
-                    game.chat_id,
-                    f"☀️ <b>{game.day_number}-TONG OTDI</b>",
+                morning_text = (
+                    f"🌅 <b>{game.day_number}-TONG OTDI</b>\n\n"
+                    "<i>Quyosh chiqdi, shahar uyg'onmoqda...</i>"
                 )
+                await self._send_group_phase_media(game.chat_id, "day", morning_text)
                 for report in morning_reports:
                     if self.bot is not None:
                         await asyncio.sleep(0.2)
@@ -1933,8 +2031,8 @@ class GameManager:
                 game.begin_phase(GamePhase.DAY)
                 await self._send_group(
                     game.chat_id,
-                    f"💬 <b>MUHOKAMA</b> · {day_dur}s\n"
-                    "Mafiyani aniqlash uchun muhokama qiling.",
+                    f"💬 <b>MUHOKAMA VAQTI</b>  ·  ⏳ {day_dur}s\n\n"
+                    "<i>Tungi voqealarni muhokama qiling va mafiyani aniqlang!</i>",
                 )
                 await asyncio.sleep(day_dur)
 

@@ -260,8 +260,10 @@ def test_finish_game_winners_losers_in_group_and_rewards_in_dm(tmp_path: Path):
 
             assert len(group_msgs) == 1
             group_txt = group_msgs[0][1]
-            assert "G'oliblar" in group_txt
-            assert "Mag'lublar" in group_txt
+            assert "O'yin tugadi!" in group_txt
+            assert "G'oliblar:" in group_txt
+            assert "Boshqa ishtirokchilar:" in group_txt
+            assert "O'yin davomiyligi:" in group_txt
             assert "Doc" in group_txt and "Civ" in group_txt and "Don" in group_txt
             # Rewards must NOT be shown in group summary, only sent in DMs
             assert f"+{cfg.win_coin_reward}" not in group_txt

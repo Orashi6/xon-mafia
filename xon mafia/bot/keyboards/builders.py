@@ -405,23 +405,50 @@ def admin_home_kb(maintenance: bool = False) -> InlineKeyboardMarkup:
     )
     kb.row(
         InlineKeyboardButton(text="💰 Barcha narxlar", callback_data="adm:prices"),
+        InlineKeyboardButton(text="🖼️ Tun / Kun rasmi", callback_data="adm:media"),
+    )
+    kb.row(
         InlineKeyboardButton(text="📣 Obuna kanallar", callback_data="adm:channels"),
-    )
-    kb.row(
         InlineKeyboardButton(text="🎁 Welcome", callback_data="adm:welcome"),
+    )
+    kb.row(
         InlineKeyboardButton(text="💱 Kurs", callback_data="adm:rates"),
-    )
-    kb.row(
         InlineKeyboardButton(text=maint_label, callback_data="adm:maint"),
+    )
+    kb.row(
         InlineKeyboardButton(text="🧾 Audit log", callback_data="adm:audit"),
-    )
-    kb.row(
         InlineKeyboardButton(text="🎮 Faol o'yinlar", callback_data="adm:games"),
-        InlineKeyboardButton(text="🔄 Yangilash", callback_data="adm:home"),
     )
     kb.row(
+        InlineKeyboardButton(text="🔄 Yangilash", callback_data="adm:home"),
         InlineKeyboardButton(text="🏠 Menyu", callback_data="menu:home"),
     )
+    return kb.as_markup()
+
+
+def admin_phase_media_kb(has_night: bool = False, has_day: bool = False) -> InlineKeyboardMarkup:
+    kb = InlineKeyboardBuilder()
+    kb.row(
+        InlineKeyboardButton(text="🌃 Tun rasmini qo'yish", callback_data="adm:media:set:night"),
+        InlineKeyboardButton(text="🌅 Kun rasmini qo'yish", callback_data="adm:media:set:day"),
+    )
+    view_row: List[InlineKeyboardButton] = []
+    if has_night:
+        view_row.append(InlineKeyboardButton(text="👁️ Tunni ko'rish", callback_data="adm:media:view:night"))
+    if has_day:
+        view_row.append(InlineKeyboardButton(text="👁️ Kunni ko'rish", callback_data="adm:media:view:day"))
+    if view_row:
+        kb.row(*view_row)
+
+    del_row: List[InlineKeyboardButton] = []
+    if has_night:
+        del_row.append(InlineKeyboardButton(text="🗑️ Tunni o'chirish", callback_data="adm:media:del:night"))
+    if has_day:
+        del_row.append(InlineKeyboardButton(text="🗑️ Kunni o'chirish", callback_data="adm:media:del:day"))
+    if del_row:
+        kb.row(*del_row)
+
+    kb.row(InlineKeyboardButton(text="⬅️ Admin panel", callback_data="adm:home"))
     return kb.as_markup()
 
 
