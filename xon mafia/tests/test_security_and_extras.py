@@ -919,7 +919,7 @@ def test_optimizations_batch_finish_indexed_pairs_and_lobby_debounce(tmp_path: P
             u2_before = await db.get_user(2)
             assert u1_before is not None and u2_before is not None
 
-            balances, ref_notifs = await db.finish_game_batch(
+            balances, ref_notifs, _ = await db.finish_game_batch(
                 -10099,
                 [
                     {
@@ -1115,3 +1115,142 @@ def test_bonus_removed_from_menu_and_private_handlers():
         assert all("<tg-spoiler>" in txt and "<blockquote>" in txt for _, txt in dms)
 
     _run(check_noir_ui())
+
+
+def test_hero_second_target_strike_xp_auto_level_and_olmos_discount(tmp_path: Path):
+    from bot.models.heroes import get_upgrade_cost, get_xp_for_next_level
+
+    async def scenario():
+        cfg = Config(bot_token="test", database_path=str(tmp_path / "hero_xp.db"))
+        db = Database(cfg.database_path, cfg)
+        await db.init()
+        try:
+            await db.ensure_user(1, "XonPlayer")
+            await db.set_balance(1, coin=1000, olmos=300)
+            ok_b, _ = await db.buy_hero(1, "great_xon")
+            assert ok_b is True
+
+            h1 = await db.get_owned_hero(1, "great_xon")
+            assert h1 is not None and h1.level == 1 and h1.xp == 0
+            # Base Olmos cost for Lv.1 -> Lv.2 is 15 💎 (0 coin)
+            assert get_upgrade_cost(h1.hero, 1, current_xp=0) == (0, 15)
+            assert get_upgrade_cost(h1.hero, 2, current_xp=0) == (0, 25)
+            assert get_xp_for_next_level(1) == 100
+
+            # Game 1 win + 1 kill + dmg -> 25 + 35 + 15 + 10 = 85 XP (still Lv.1, 85/100 XP!)
+            _, _, xp_map1 = await db.finish_game_batch(
+                -10055,
+                [
+                    {
+                        "user_id": 1,
+                        "full_name": "XonPlayer",
+                        "won": True,
+                        "kills": 1,
+                        "damage_dealt": 50,
+                        "damage_blocked": 0,
+                        "reward_coin": 200,
+                        "reward_olmos": 2,
+                        "hero_id": "great_xon",
+                    }
+                ],
+            )
+            assert xp_map1[1] == (85, 1, 85, 100, False)
+            # Partial XP discounts Olmos upgrade cost proportionally! (15 * 0.15 = 2 💎)
+            assert get_upgrade_cost(h1.hero, 1, current_xp=85) == (0, 2)
+
+            # Game 2 participation (+25 XP -> 85+25=110 XP -> auto-levels up to Lv.2 with 10 XP left!)
+            _, _, xp_map2 = await db.finish_game_batch(
+                -10055,
+                [
+                    {
+                        "user_id": 1,
+                        "full_name": "XonPlayer",
+                        "won": False,
+                        "kills": 0,
+                        "damage_dealt": 0,
+                        "damage_blocked": 0,
+                        "reward_coin": 50,
+                        "reward_olmos": 0,
+                        "hero_id": "great_xon",
+                    }
+                ],
+            )
+            assert xp_map2[1] == (25, 2, 10, 180, True)
+
+            h2 = await db.get_owned_hero(1, "great_xon")
+            assert h2 is not None and h2.level == 2 and h2.xp == 10
+
+            # Now upgrade Lv.2 -> Lv.3 using discounted Olmos; XP resets to 0!
+            bal_before = (await db.get_user(1)).olmos
+            expected_cost = get_upgrade_cost(h2.hero, 2, current_xp=10)[1]
+            ok_up, _ = await db.upgrade_hero(1, "great_xon")
+            assert ok_up is True
+            h3 = await db.get_owned_hero(1, "great_xon")
+            assert h3 is not None and h3.level == 3 and h3.xp == 0
+            assert (await db.get_user(1)).olmos == bal_before - expected_cost
+
+            # Verify cannot pick primary target as 2nd hero target
+            gm = GameManager(bot=None, db=db, config=cfg)
+            g = GameState(chat_id=-10055, creator_id=1, phase=GamePhase.NIGHT, day_number=1)
+            gm.games[-10055] = g
+            g.players = {
+                1: PlayerState(user_id=1, full_name="Don", role_id=RoleId.DON, hero=h3.hero, hero_level=3),
+                2: PlayerState(user_id=2, full_name="Civ1", role_id=RoleId.CIVILIAN),
+                3: PlayerState(user_id=3, full_name="Civ2", role_id=RoleId.CIVILIAN),
+            }
+            assert gm.submit_night_action(-10055, 1, "mafia", 2)[0] is True
+            # Still prompted for 2nd hero target -> cannot pick 2 again, can pick 3
+            assert gm.submit_night_action(-10055, 1, "hero", 2)[0] is False
+            assert gm.submit_night_action(-10055, 1, "hero", 3)[0] is True
+            assert 1 in g.night.acted_users
+        finally:
+            await db.close()
+
+    _run(scenario())
+
+
+def test_admin_only_start_setting_and_drop_pin_unpin(tmp_path: Path):
+    from bot.handlers.game_group import _pin_drop_message, _unpin_drop_message
+    from bot.keyboards.builders import group_settings_kb
+
+    async def scenario():
+        cfg = Config(bot_token="test", database_path=str(tmp_path / "admin_start.db"))
+        db = Database(cfg.database_path, cfg)
+        await db.init()
+        try:
+            gs0 = await db.get_group_settings(-10088)
+            assert gs0.admin_only_start is False
+
+            gs1 = await db.update_group_settings(-10088, admin_only_start=True)
+            assert gs1.admin_only_start is True
+
+            # Persist across cache clear
+            db._cache_group_settings.clear()
+            gs_re = await db.get_group_settings(-10088)
+            assert gs_re.admin_only_start is True
+
+            kb = group_settings_kb(gs_re)
+            cbs = [b.callback_data for row in kb.inline_keyboard for b in row]
+            assert "gset:-10088:adminstart" in cbs
+
+            # Pin / Unpin helpers for /drop
+            pin_log = []
+
+            class _PinBot:
+                async def pin_chat_message(self, chat_id, message_id, disable_notification=True):
+                    pin_log.append(("pin", chat_id, message_id, disable_notification))
+
+                async def unpin_chat_message(self, chat_id, message_id):
+                    pin_log.append(("unpin", chat_id, message_id))
+
+            bot = _PinBot()
+            await _pin_drop_message(bot, -10088, 777)
+            await _unpin_drop_message(bot, -10088, 777)
+            assert pin_log == [
+                ("pin", -10088, 777, True),
+                ("unpin", -10088, 777),
+            ]
+        finally:
+            await db.close()
+
+    _run(scenario())

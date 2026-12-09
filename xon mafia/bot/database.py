@@ -11,7 +11,14 @@ from typing import Any, AsyncIterator, Dict, List, Mapping, Optional, Tuple, Uni
 from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 
 from bot.config import Config
-from bot.models.heroes import MAX_HERO_LEVEL, Hero, get_hero, get_upgrade_cost
+from bot.models.heroes import (
+    MAX_HERO_LEVEL,
+    Hero,
+    calculate_game_hero_xp,
+    get_hero,
+    get_upgrade_cost,
+    get_xp_for_next_level,
+)
 from bot.models.items import get_item
 
 logger = logging.getLogger(__name__)
@@ -149,6 +156,7 @@ class GroupSettings:
     welcome_enabled: bool = True
     anti_link: bool = False
     anti_flood: bool = False
+    admin_only_start: bool = False
     min_players: int = 4
     disabled_roles: Tuple[str, ...] = ()
 
@@ -200,10 +208,15 @@ class OwnedHero:
     hero: Hero
     level: int
     is_equipped: bool = False
+    xp: int = 0
 
     @property
     def damage_bonus_pct(self) -> int:
         return self.hero.damage_bonus_pct(self.level)
+
+    @property
+    def next_level_xp(self) -> Optional[int]:
+        return get_xp_for_next_level(self.level)
 
     def defense_pct(self, active: bool = True) -> int:
         return self.hero.defense_pct(self.level, active=active)
@@ -264,6 +277,7 @@ POSTGRES_SCHEMA_STATEMENTS = [
         user_id BIGINT NOT NULL REFERENCES users(user_id) ON DELETE CASCADE,
         hero_id TEXT NOT NULL,
         level INTEGER NOT NULL DEFAULT 1,
+        xp INTEGER NOT NULL DEFAULT 0,
         acquired_at TEXT NOT NULL,
         PRIMARY KEY (user_id, hero_id)
     )
@@ -435,7 +449,9 @@ POSTGRES_SCHEMA_STATEMENTS = [
     "ALTER TABLE group_settings ADD COLUMN IF NOT EXISTS anti_link INTEGER NOT NULL DEFAULT 0",
     "ALTER TABLE group_settings ADD COLUMN IF NOT EXISTS anti_flood INTEGER NOT NULL DEFAULT 0",
     "ALTER TABLE group_settings ADD COLUMN IF NOT EXISTS disabled_roles TEXT NOT NULL DEFAULT '[]'",
+    "ALTER TABLE group_settings ADD COLUMN IF NOT EXISTS admin_only_start INTEGER NOT NULL DEFAULT 0",
     "ALTER TABLE group_members ADD COLUMN IF NOT EXISTS first_seen_at TEXT NOT NULL DEFAULT ''",
+    "ALTER TABLE user_heroes ADD COLUMN IF NOT EXISTS xp INTEGER NOT NULL DEFAULT 0",
 ]
 
 SQLITE_SCHEMA_SCRIPT = """
@@ -461,6 +477,7 @@ CREATE TABLE IF NOT EXISTS user_heroes (
     user_id INTEGER NOT NULL,
     hero_id TEXT NOT NULL,
     level INTEGER NOT NULL DEFAULT 1,
+    xp INTEGER NOT NULL DEFAULT 0,
     acquired_at TEXT NOT NULL,
     PRIMARY KEY (user_id, hero_id),
     FOREIGN KEY (user_id) REFERENCES users(user_id) ON DELETE CASCADE
@@ -716,11 +733,21 @@ class Database:
                 await self._sqlite_conn.execute(
                     "ALTER TABLE group_settings ADD COLUMN disabled_roles TEXT NOT NULL DEFAULT '[]'"
                 )
+            if "admin_only_start" not in gs_cols:
+                await self._sqlite_conn.execute(
+                    "ALTER TABLE group_settings ADD COLUMN admin_only_start INTEGER NOT NULL DEFAULT 0"
+                )
             cur_gm = await self._sqlite_conn.execute("PRAGMA table_info(group_members)")
             gm_cols = {r["name"] for r in await cur_gm.fetchall()}
             if "first_seen_at" not in gm_cols:
                 await self._sqlite_conn.execute(
                     "ALTER TABLE group_members ADD COLUMN first_seen_at TEXT NOT NULL DEFAULT ''"
+                )
+            cur_uh = await self._sqlite_conn.execute("PRAGMA table_info(user_heroes)")
+            uh_cols = {r["name"] for r in await cur_uh.fetchall()}
+            if "xp" not in uh_cols:
+                await self._sqlite_conn.execute(
+                    "ALTER TABLE user_heroes ADD COLUMN xp INTEGER NOT NULL DEFAULT 0"
                 )
             await self._sqlite_conn.commit()
             logger.info("Connected to local SQLite database: %s", self.target)
@@ -1246,7 +1273,7 @@ class Database:
             )
             active_id = user_row["active_hero_id"] if user_row else None
             rows = await s.fetchall(
-                "SELECT hero_id, level FROM user_heroes WHERE user_id = ? ORDER BY level DESC, acquired_at ASC",
+                "SELECT hero_id, level, xp FROM user_heroes WHERE user_id = ? ORDER BY level DESC, acquired_at ASC",
                 user_id,
             )
         result: List[OwnedHero] = []
@@ -1258,6 +1285,7 @@ class Database:
                         hero=hero,
                         level=int(row["level"]),
                         is_equipped=(hero.id == active_id),
+                        xp=int(row.get("xp", 0) or 0),
                     )
                 )
         return result
@@ -1274,7 +1302,7 @@ class Database:
             if user_row is None:
                 return None
             row = await s.fetchone(
-                "SELECT level FROM user_heroes WHERE user_id = ? AND hero_id = ?",
+                "SELECT level, xp FROM user_heroes WHERE user_id = ? AND hero_id = ?",
                 user_id,
                 hero_id,
             )
@@ -1284,6 +1312,7 @@ class Database:
                 hero=hero,
                 level=int(row["level"]),
                 is_equipped=(user_row["active_hero_id"] == hero_id),
+                xp=int(row.get("xp", 0) or 0),
             )
 
     async def get_active_hero(self, user_id: int) -> Optional[OwnedHero]:
@@ -1388,14 +1417,15 @@ class Database:
 
         async with self._session(write=True) as s:
             owned = await s.fetchone(
-                "SELECT level FROM user_heroes WHERE user_id = ? AND hero_id = ?",
+                "SELECT level, xp FROM user_heroes WHERE user_id = ? AND hero_id = ?",
                 user_id,
                 hero_id,
             )
             if owned is None:
                 return False, "Sizda bu geroy yo'q."
             current_level = int(owned["level"])
-            cost = get_upgrade_cost(hero, current_level)
+            current_xp = int(owned.get("xp", 0) or 0)
+            cost = get_upgrade_cost(hero, current_level, current_xp=current_xp)
             if cost is None:
                 return False, f"{hero.label} allaqachon maksimal darajada (Lv.{MAX_HERO_LEVEL})!"
 
@@ -1423,7 +1453,7 @@ class Database:
                 user_id,
             )
             await s.execute(
-                "UPDATE user_heroes SET level = ? WHERE user_id = ? AND hero_id = ?",
+                "UPDATE user_heroes SET level = ?, xp = 0 WHERE user_id = ? AND hero_id = ?",
                 new_level,
                 user_id,
                 hero_id,
@@ -1436,8 +1466,59 @@ class Database:
         return (
             True,
             f"⬆️ {hero.label} Lv.{new_level} ga ko'tarildi!\n"
-            f"⚔️ Damage bonusi: +{dmg}%\n🛡️ Himoya kuchi: {dfn}%",
+            f"⚔️ Geroy zarbasi (2-nishon): {dmg}%\n🛡️ Himoya kuchi: {dfn}%",
         )
+
+    @staticmethod
+    def _apply_hero_xp_progression(level: int, xp: int, xp_gain: int) -> Tuple[int, int, Optional[int], bool]:
+        """Advance hero level/xp by `xp_gain`, returning (new_level, new_xp, next_req, leveled_up)."""
+        cur_lvl = max(1, min(level, MAX_HERO_LEVEL))
+        if cur_lvl >= MAX_HERO_LEVEL:
+            return MAX_HERO_LEVEL, 0, None, False
+        cur_xp = max(0, xp) + max(0, xp_gain)
+        leveled_up = False
+        while cur_lvl < MAX_HERO_LEVEL:
+            req = get_xp_for_next_level(cur_lvl)
+            if req is None or cur_xp < req:
+                break
+            cur_xp -= req
+            cur_lvl += 1
+            leveled_up = True
+        if cur_lvl >= MAX_HERO_LEVEL:
+            return MAX_HERO_LEVEL, 0, None, leveled_up
+        return cur_lvl, cur_xp, get_xp_for_next_level(cur_lvl), leveled_up
+
+    async def add_hero_xp(
+        self,
+        user_id: int,
+        hero_id: str,
+        xp_gain: int,
+    ) -> Optional[Tuple[int, int, int, Optional[int], bool]]:
+        """Award XP to a user's hero and auto-level up if threshold is reached.
+
+        Returns (xp_gained, new_level, new_xp, next_req, leveled_up) or None if hero not owned.
+        """
+        if xp_gain <= 0 or get_hero(hero_id) is None:
+            return None
+        async with self._session(write=True) as s:
+            row = await s.fetchone(
+                "SELECT level, xp FROM user_heroes WHERE user_id = ? AND hero_id = ?",
+                user_id,
+                hero_id,
+            )
+            if row is None:
+                return None
+            cur_lvl = int(row["level"])
+            cur_xp = int(row.get("xp", 0) or 0)
+            new_lvl, new_xp, next_req, leveled = self._apply_hero_xp_progression(cur_lvl, cur_xp, xp_gain)
+            await s.execute(
+                "UPDATE user_heroes SET level = ?, xp = ? WHERE user_id = ? AND hero_id = ?",
+                new_lvl,
+                new_xp,
+                user_id,
+                hero_id,
+            )
+            return xp_gain, new_lvl, new_xp, next_req, leveled
 
     async def equip_hero(self, user_id: int, hero_id: str) -> Tuple[bool, str]:
         owned = await self.get_owned_hero(user_id, hero_id)
@@ -2370,7 +2451,7 @@ class Database:
             row = await s.fetchone(
                 """
                 SELECT chat_id, mode, night_silence, dead_silence, spectator_silence,
-                       welcome_enabled, anti_link, anti_flood, min_players, disabled_roles
+                       welcome_enabled, anti_link, anti_flood, admin_only_start, min_players, disabled_roles
                 FROM group_settings WHERE chat_id = ?
                 """,
                 chat_id,
@@ -2394,6 +2475,7 @@ class Database:
                 welcome_enabled=bool(int(row.get("welcome_enabled", 1))),
                 anti_link=bool(int(row.get("anti_link", 0))),
                 anti_flood=bool(int(row.get("anti_flood", 0))),
+                admin_only_start=bool(int(row.get("admin_only_start", 0))),
                 min_players=max(4, min(10, int(row["min_players"]))),
                 disabled_roles=disabled_tuple,
             )
@@ -2413,6 +2495,7 @@ class Database:
         welcome_enabled: Optional[bool] = None,
         anti_link: Optional[bool] = None,
         anti_flood: Optional[bool] = None,
+        admin_only_start: Optional[bool] = None,
         min_players: Optional[int] = None,
         disabled_roles: Optional[List[str]] = None,
     ) -> GroupSettings:
@@ -2424,6 +2507,7 @@ class Database:
         new_welc = cur.welcome_enabled if welcome_enabled is None else welcome_enabled
         new_link = cur.anti_link if anti_link is None else anti_link
         new_flood = cur.anti_flood if anti_flood is None else anti_flood
+        new_admin_start = cur.admin_only_start if admin_only_start is None else admin_only_start
         new_min = max(4, min(10, min_players)) if min_players is not None else cur.min_players
         new_dis = (
             tuple(sorted({str(x) for x in disabled_roles if str(x) not in ("don", "civilian")}))
@@ -2436,9 +2520,9 @@ class Database:
                 """
                 INSERT INTO group_settings (
                     chat_id, mode, night_silence, dead_silence, spectator_silence,
-                    welcome_enabled, anti_link, anti_flood, min_players, disabled_roles
+                    welcome_enabled, anti_link, anti_flood, admin_only_start, min_players, disabled_roles
                 )
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT(chat_id) DO UPDATE SET
                     mode = EXCLUDED.mode,
                     night_silence = EXCLUDED.night_silence,
@@ -2447,6 +2531,7 @@ class Database:
                     welcome_enabled = EXCLUDED.welcome_enabled,
                     anti_link = EXCLUDED.anti_link,
                     anti_flood = EXCLUDED.anti_flood,
+                    admin_only_start = EXCLUDED.admin_only_start,
                     min_players = EXCLUDED.min_players,
                     disabled_roles = EXCLUDED.disabled_roles
                 """,
@@ -2458,6 +2543,7 @@ class Database:
                 1 if new_welc else 0,
                 1 if new_link else 0,
                 1 if new_flood else 0,
+                1 if new_admin_start else 0,
                 new_min,
                 json.dumps(list(new_dis)),
             )
@@ -2470,6 +2556,7 @@ class Database:
             welcome_enabled=new_welc,
             anti_link=new_link,
             anti_flood=new_flood,
+            admin_only_start=new_admin_start,
             min_players=new_min,
             disabled_roles=new_dis,
         )
@@ -3464,16 +3551,21 @@ class Database:
         self,
         chat_id: int,
         player_results: List[Dict[str, Any]],
-    ) -> Tuple[Dict[int, Tuple[int, int]], List[Tuple[int, int, int, str]]]:
-        """Atomically persist ALL players' game results, group stats, clan scores, and referral payouts in 1 transaction.
+    ) -> Tuple[
+        Dict[int, Tuple[int, int]],
+        List[Tuple[int, int, int, str]],
+        Dict[int, Tuple[int, int, int, Optional[int], bool]],
+    ]:
+        """Atomically persist ALL players' game results, group stats, clan scores, referral payouts, and Hero XP in 1 transaction.
 
-        Returns (balances_map[user_id -> (xon_coin, olmos)], ref_notifications[(ref_id, coin, olmos, friend_name)]).
+        Returns (balances_map, ref_notifications, hero_xp_map[uid -> (xp_gained, new_lvl, new_xp, next_req, leveled_up)]).
         """
         if not player_results:
-            return {}, []
+            return {}, [], {}
 
         balances: Dict[int, Tuple[int, int]] = {}
         ref_notifications: List[Tuple[int, int, int, str]] = []
+        hero_xp_map: Dict[int, Tuple[int, int, int, Optional[int], bool]] = {}
 
         async with self._session(write=True) as s:
             for item in player_results:
@@ -3577,4 +3669,36 @@ class Database:
                         int(mem["clan_id"]),
                     )
 
-        return balances, ref_notifications
+                # 5. Award Hero XP from playing the game & auto-level up!
+                hero_id = item.get("hero_id")
+                if hero_id and get_hero(str(hero_id)) is not None:
+                    hrow = await s.fetchone(
+                        "SELECT level, xp FROM user_heroes WHERE user_id = ? AND hero_id = ?",
+                        uid,
+                        str(hero_id),
+                    )
+                    if hrow is not None:
+                        cur_lvl = int(hrow["level"])
+                        cur_xp = int(hrow.get("xp", 0) or 0)
+                        if cur_lvl < MAX_HERO_LEVEL:
+                            xp_gain = calculate_game_hero_xp(
+                                won=won,
+                                kills=kills,
+                                damage_dealt=dmg_dealt,
+                                damage_blocked=dmg_blocked,
+                            )
+                            new_lvl, new_xp, next_req, leveled = self._apply_hero_xp_progression(
+                                cur_lvl,
+                                cur_xp,
+                                xp_gain,
+                            )
+                            await s.execute(
+                                "UPDATE user_heroes SET level = ?, xp = ? WHERE user_id = ? AND hero_id = ?",
+                                new_lvl,
+                                new_xp,
+                                uid,
+                                str(hero_id),
+                            )
+                            hero_xp_map[uid] = (xp_gain, new_lvl, new_xp, next_req, leveled)
+
+        return balances, ref_notifications, hero_xp_map

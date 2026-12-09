@@ -16,7 +16,9 @@ from bot.database import VALID_GAME_MODES, Database
 from bot.game.combat import (
     CombatOutcome,
     calculate_attack_damage,
+    calculate_hero_strike_damage,
     resolve_attack,
+    resolve_hero_strike,
 )
 from bot.game.state import GamePhase, GameState, PlayerState
 from bot.keyboards.builders import (
@@ -504,6 +506,57 @@ class GameManager:
 
     # ---------------- PLAYER INPUT HANDLERS ----------------
 
+    def get_hero_strike_targets(self, chat_id: int, user_id: int) -> List[PlayerState]:
+        """Return eligible 2nd targets for a damage-role player's Hero % strike."""
+        game = self.games.get(chat_id)
+        if game is None or game.phase != GamePhase.NIGHT:
+            return []
+        player = game.players.get(user_id)
+        if (
+            player is None
+            or not player.alive
+            or player.hero is None
+            or player.hero_level <= 0
+            or (game.mode == "zombie" and player.is_zombie)
+        ):
+            return []
+        eff_role = get_role(player.effective_role_id)
+        if not eff_role.can_deal_damage:
+            return []
+
+        primary_tid = game.night.primary_targets.get(user_id)
+        targets: List[PlayerState] = []
+        for t in game.alive_players():
+            if t.user_id == user_id or t.user_id == primary_tid:
+                continue
+            if game.mode == "para" and t.user_id == player.partner_id:
+                continue
+            if game.mode == "clan" and t.team == player.team:
+                continue
+            if (
+                player.effective_role_id in (RoleId.DON, RoleId.MAFIA)
+                and game.mode in ("classic", "fast")
+                and t.role.faction == Faction.MAFIA
+            ):
+                continue
+            if (
+                player.effective_role_id in (RoleId.DON, RoleId.MAFIA)
+                and game.mode == "zombie"
+                and (not t.is_zombie)
+                and t.role.faction == Faction.MAFIA
+            ):
+                continue
+            targets.append(t)
+        return targets
+
+    def _finish_primary_damage_action(self, game: GameState, user_id: int, target_id: int) -> None:
+        game.night.primary_targets[user_id] = target_id
+        if self.get_hero_strike_targets(game.chat_id, user_id):
+            game.night.hero_prompted.add(user_id)
+        else:
+            game.night.acted_users.add(user_id)
+            self._check_night_complete(game)
+
     def submit_night_action(
         self,
         chat_id: int,
@@ -529,13 +582,28 @@ class GameManager:
             return True, f"🛡️ Geroy himoyasi yoqildi ({pct}%)."
 
         if action == "skip":
+            was_hero_prompt = user_id in game.night.hero_prompted
+            game.night.hero_prompted.discard(user_id)
             game.night.acted_users.add(user_id)
             self._check_night_complete(game)
+            if was_hero_prompt:
+                return True, "⏭️ Geroy qo'shimcha zarbasi o'tkazib yuborildi."
             return True, "⏭️ Bu kecha harakat o'tkazib yuborildi."
 
         target = game.players.get(target_id)
         if target is None or not target.alive:
             return False, "❌ Tanlangan o'yinchi topilmadi yoki tirik emas."
+
+        if action == "hero":
+            eligible_ids = {t.user_id for t in self.get_hero_strike_targets(chat_id, user_id)}
+            if target_id not in eligible_ids:
+                return False, "❌ Geroy zarbasi uchun boshqa tirik o'yinchini tanlang."
+            game.night.hero_strikes[user_id] = target_id
+            game.night.hero_prompted.discard(user_id)
+            game.night.acted_users.add(user_id)
+            self._check_night_complete(game)
+            _, hero_pct = calculate_hero_strike_damage(player)
+            return True, f"👑 Geroy zarbasi: <b>{target.full_name}</b> ({hero_pct}% zarar)"
 
         if action == "zombie" and game.mode == "zombie" and player.is_zombie:
             if target.is_zombie:
@@ -562,16 +630,14 @@ class GameManager:
             if game.mode == "zombie" and (not target.is_zombie) and target.role.faction == Faction.MAFIA:
                 return False, "❌ O'z mafiya sherigingizga hujum qila olmaysiz."
             game.night.mafia_votes[user_id] = target_id
-            game.night.acted_users.add(user_id)
-            self._check_night_complete(game)
+            self._finish_primary_damage_action(game, user_id, target_id)
             return True, f"🔫 Nishon tanlandi: <b>{target.full_name}</b>"
 
         if action == "maniac" and eff_role == RoleId.MANIAC:
             if target_id == user_id:
                 return False, "❌ O'zingizga hujum qila olmaysiz."
             game.night.maniac_target = target_id
-            game.night.acted_users.add(user_id)
-            self._check_night_complete(game)
+            self._finish_primary_damage_action(game, user_id, target_id)
             return True, f"🔪 Nishon tanlandi: <b>{target.full_name}</b>"
 
         if action == "sniper" and eff_role == RoleId.SNIPER:
@@ -580,8 +646,7 @@ class GameManager:
             if target_id == user_id:
                 return False, "❌ O'zingizga ota olmaysiz."
             game.night.sniper_target = target_id
-            game.night.acted_users.add(user_id)
-            self._check_night_complete(game)
+            self._finish_primary_damage_action(game, user_id, target_id)
             return True, f"🎯 Nishon tanlandi: <b>{target.full_name}</b>"
 
         if action == "doctor" and eff_role == RoleId.DOCTOR:
@@ -604,8 +669,7 @@ class GameManager:
                 return False, "❌ O'zingizga ota olmaysiz."
             game.night.commissar_mode = "shoot"
             game.night.commissar_target = target_id
-            game.night.acted_users.add(user_id)
-            self._check_night_complete(game)
+            self._finish_primary_damage_action(game, user_id, target_id)
             return True, f"🔫 O'q uziladi: <b>{target.full_name}</b>"
 
         if action == "lover" and eff_role == RoleId.LOVER:
@@ -1024,11 +1088,11 @@ class GameManager:
             hero_info = ""
             if p.hero is not None:
                 if role.can_deal_damage:
-                    _, bonus = calculate_attack_damage(p)
-                    hero_info = f"\n🦸 Geroy: <b>{p.hero.label}</b> (Lv.{p.hero_level} · ⚔️ +{bonus}%)"
+                    _, hero_pct = calculate_hero_strike_damage(p)
+                    hero_info = f"\n👑 Geroy: <b>{p.hero.label}</b> (Lv.{p.hero_level} · ⚔️ 2-nishonga {hero_pct}% zarba)"
                 else:
                     def_pct = p.hero.defense_pct(p.hero_level, active=True)
-                    hero_info = f"\n🦸 Geroy: <b>{p.hero.label}</b> (Lv.{p.hero_level} · 🛡️ {def_pct}%)"
+                    hero_info = f"\n👑 Geroy: <b>{p.hero.label}</b> (Lv.{p.hero_level} · 🛡️ {def_pct}% himoya)"
 
             if game.mode == "zombie" and p.is_zombie:
                 text = (
@@ -1327,7 +1391,7 @@ class GameManager:
         if outcome.saved_by_doctor:
             return (
                 f"<blockquote>🩺 <b>QUTQARILDI:</b> <b>{defender.mention_html}</b>\n"
-                f"<i>{attacker_label} hujum qildi, ammo <b>Doktor</b> so'nggi soniyada hayotini saqlab qoldi.</i></blockquote>"
+                f"<i>{attacker_label} hujum qildi, ammo <b>Doktor</b> hayotini saqlab qoldi.</i></blockquote>"
             )
 
         if outcome.saved_by_shield_item:
@@ -1336,48 +1400,50 @@ class GameManager:
                 f"<i>{attacker_label} zarba berdi, ammo <b>Himoya buyumi</b> hujumni qaytardi.</i></blockquote>"
             )
 
-        # No Hero involved -> clean classic noir Mafia message (NO HP shown)
-        if not outcome.hero_involved:
+        if outcome.used_medkit and not outcome.killed:
+            return (
+                f"<blockquote>💊 <b>OMON QOLDI:</b> <b>{defender.mention_html}</b>\n"
+                f"<i>{attacker_label} hujum qildi, ammo <b>Dorixona</b> uni o'limdan qutqarib qoldi.</i></blockquote>"
+            )
+
+        # Secondary Hero-only percentage strike on 2nd target (no HP bar)
+        if outcome.is_hero_strike:
+            hero_tag = (
+                f"{outcome.attacker_hero_name} (Lv.{outcome.attacker_hero_level} · {outcome.hero_damage_bonus_pct}%)"
+                if outcome.attacker_hero_name
+                else attacker_label
+            )
             if outcome.killed:
                 return (
-                    f"<blockquote>🔪 <b>QURBON:</b> <b>{defender.mention_html}</b> ({defender.role.label})\n"
-                    f"<i>{attacker_label} qorong'ida iz qoldirmay ishni yakunladi.</i></blockquote>"
+                    f"<blockquote>👑 <b>GEROY QURBONI:</b> <b>{defender.mention_html}</b> ({defender.role.label})\n"
+                    f"<i><b>{hero_tag}</b> qo'shimcha zarbasi bilan uni yo'q qildi.</i></blockquote>"
                 )
-            return f"<blockquote>🩸 <b>{defender.mention_html}</b> hujumdan tirik qoldi.</blockquote>"
-
-        # Hero combat occurred -> show Hero % and HP cleanly
-        bonus_str = (
-            f" ({outcome.attacker_hero_name} Lv.{outcome.attacker_hero_level} +{outcome.hero_damage_bonus_pct}%)"
-            if outcome.hero_damage_bonus_pct > 0 and outcome.attacker_hero_name
-            else ""
-        )
-
-        if outcome.killed:
-            if outcome.used_hero_defense and outcome.defender_hero_name:
+            if outcome.saved_by_hero_defense and outcome.defender_hero_name:
                 return (
-                    f"<blockquote>💀 <b>QURBON:</b> <b>{defender.mention_html}</b> ({defender.role.label})\n"
-                    f"⚔️ {attacker_label}{bonus_str} — <b>{outcome.defender_hero_name}</b> "
-                    f"(Lv.{outcome.defender_hero_level}, {outcome.defense_pct}%) qalqonini yorib o'tdi "
-                    f"(<b>-{outcome.effective_damage} HP</b>).</blockquote>"
+                    f"<blockquote>🛡️ <b>GEROY ZARBASI QAYTARILDI:</b> <b>{defender.mention_html}</b>\n"
+                    f"<i><b>{hero_tag}</b> hujum qildi, ammo <b>{outcome.defender_hero_name}</b> "
+                    f"(Lv.{outcome.defender_hero_level}) qalqoni uni saqlab qoldi.</i></blockquote>"
                 )
             return (
-                f"<blockquote>💀 <b>QURBON:</b> <b>{defender.mention_html}</b> ({defender.role.label})\n"
-                f"⚔️ {attacker_label}{bonus_str}  ·  <b>-{outcome.effective_damage} HP</b></blockquote>"
+                f"<blockquote>👑 <b>GEROY ZARBASI QAYTARILDI:</b> <b>{defender.mention_html}</b>\n"
+                f"<i><b>{hero_tag}</b> qo'shimcha zarbasi nishonga tegmadi — omon qoldi.</i></blockquote>"
             )
 
-        medkit_txt = " (+40 HP 💊)" if outcome.used_medkit else ""
-        if outcome.used_hero_defense and outcome.defender_hero_name:
+        # Primary character attack (1-shot kill unless blocked by Hero shield)
+        if outcome.saved_by_hero_defense and outcome.defender_hero_name:
             return (
                 f"<blockquote>🛡️ <b>OMON QOLDI:</b> <b>{defender.mention_html}</b>\n"
-                f"<i>{attacker_label}{bonus_str} hujum qildi, ammo <b>{outcome.defender_hero_name}</b> "
-                f"(Lv.{outcome.defender_hero_level}, -{outcome.defense_pct}%) zarbani to'sdi.</i>\n"
-                f"❤️ Jon: <b>{defender.hp}/{defender.max_hp} HP</b>{medkit_txt}</blockquote>"
+                f"<i>{attacker_label} hujum qildi, ammo <b>{outcome.defender_hero_name}</b> "
+                f"(Lv.{outcome.defender_hero_level}, {outcome.defense_pct}%) qalqoni zarbani to'sdi.</i></blockquote>"
             )
 
-        return (
-            f"<blockquote>🩸 <b>YARALANDI:</b> <b>{defender.mention_html}</b> (-{outcome.effective_damage} HP)\n"
-            f"❤️ Jon: <b>{defender.hp}/{defender.max_hp} HP</b>{medkit_txt}</blockquote>"
-        )
+        if outcome.killed:
+            return (
+                f"<blockquote>🔪 <b>QURBON:</b> <b>{defender.mention_html}</b> ({defender.role.label})\n"
+                f"<i>{attacker_label} qorong'ida iz qoldirmay ishni yakunladi.</i></blockquote>"
+            )
+
+        return f"<blockquote>🛡️ <b>{defender.mention_html}</b> hujumdan omon qoldi.</blockquote>"
 
     def _apply_para_linked_deaths(self, game: GameState) -> List[str]:
         """In Para mode, whenever one partner dies, the other automatically dies too."""
@@ -1605,6 +1671,47 @@ class GameManager:
 
             reports.append(intercept_note + self._format_combat_report(outcome, label, actual_defender))
 
+        # 5b. Secondary Hero-only percentage strikes (2nd target chosen by Hero-owning damage roles)
+        for attacker_uid, target_uid in game.night.hero_strikes.items():
+            h_attacker = game.players.get(attacker_uid)
+            h_defender = game.players.get(target_uid)
+            if (
+                h_attacker is None
+                or not h_attacker.alive
+                or h_attacker.blocked_this_night
+                or h_attacker.hero is None
+                or h_defender is None
+                or not h_defender.alive
+            ):
+                continue
+
+            actual_def = h_defender
+            bg_note = ""
+            if (
+                guarded_id is not None
+                and h_defender.user_id == guarded_id
+                and bodyguard_actor is not None
+                and bodyguard_actor.alive
+                and bodyguard_actor.user_id != h_attacker.user_id
+            ):
+                actual_def = bodyguard_actor
+                bg_note = f"🛡️ <b>Qorovul</b> {h_defender.mention_html} ni geroy zarbasidan to'sib qoldi!\n"
+
+            attacked_ids.add(actual_def.user_id)
+            h_outcome = resolve_hero_strike(
+                h_attacker,
+                actual_def,
+                is_healed_by_doctor=(actual_def.user_id == doctor_healed_id),
+            )
+            if h_outcome.consumed_super_shield:
+                await self.db.consume_item(actual_def.user_id, "super_shield")
+            elif h_outcome.saved_by_shield_item and "shield" in actual_def.used_items:
+                await self.db.consume_item(actual_def.user_id, "shield")
+            if h_outcome.used_medkit:
+                await self.db.consume_item(actual_def.user_id, "medkit")
+
+            reports.append(bg_note + self._format_combat_report(h_outcome, h_attacker.hero.label, actual_def))
+
         # 6. Zombie mode: Zombies bite target (infect non-immune; kill Don/Maniac instead of infecting)
         if game.mode == "zombie" and game.night.zombie_votes:
             active_z_votes = {
@@ -1679,16 +1786,6 @@ class GameManager:
 
         # Para mode: linked partner deaths after night kills
         reports.extend(self._apply_para_linked_deaths(game))
-
-        # Doctor heals wounded survivor who wasn't attacked tonight
-        if doctor_healed_id is not None and doctor_healed_id not in attacked_ids:
-            healed = game.players.get(doctor_healed_id)
-            if healed and healed.alive and healed.hp < healed.max_hp:
-                healed.hp = min(healed.max_hp, healed.hp + 40)
-                await self._send_dm(
-                    healed.user_id,
-                    f"🩺 Doktor sizni davoladi! Hozirgi joningiz: ❤️ {healed.hp}/{healed.max_hp} HP",
-                )
 
         # Expire Dublyor stolen role after performing it for 1 night, then apply tonight's new steals for tomorrow
         for dp in dublyors_acting_tonight:
@@ -1898,6 +1995,7 @@ class GameManager:
                     "damage_blocked": p.damage_blocked,
                     "reward_coin": coin_reward,
                     "reward_olmos": olmos_reward,
+                    "hero_id": p.hero.id if p.hero is not None else None,
                 }
             )
             player_dm_meta.append((p, won, coin_reward, olmos_reward))
@@ -1912,7 +2010,7 @@ class GameManager:
                 name_disp = f"<s>{escape(p.full_name)}</s>" if not p.alive else p.mention_html
                 losers_lines.append(f"    ▪ {name_disp} — {role_disp}")
 
-        balances_map, ref_notifications = await self.db.finish_game_batch(
+        balances_map, ref_notifications, hero_xp_map = await self.db.finish_game_batch(
             game.chat_id,
             batch_payload,
         )
@@ -1933,6 +2031,20 @@ class GameManager:
             reward_lines = [f"💵 Xon Coin: <b>+{coin_reward:,}</b>"]
             if olmos_reward > 0:
                 reward_lines.append(f"💎 Olmos: <b>+{olmos_reward:,}</b>")
+
+            hero_xp_info = hero_xp_map.get(p.user_id)
+            if hero_xp_info is not None and p.hero is not None:
+                xp_g, new_lvl, new_xp, next_req, leveled = hero_xp_info
+                if leveled:
+                    reward_lines.append(
+                        f"👑 {p.hero.label}: <b>+{xp_g} XP</b> → ⬆️ <b>Lv.{new_lvl}!</b>"
+                    )
+                elif next_req is not None:
+                    reward_lines.append(
+                        f"👑 {p.hero.label}: <b>+{xp_g} XP</b> <i>({new_xp}/{next_req})</i>"
+                    )
+                else:
+                    reward_lines.append(f"👑 {p.hero.label}: <b>MAX Lv.{new_lvl}</b>")
 
             balance_line = ""
             bal = balances_map.get(p.user_id)

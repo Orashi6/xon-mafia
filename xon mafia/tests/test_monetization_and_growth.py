@@ -5,7 +5,11 @@ from pathlib import Path
 
 from bot.config import Config
 from bot.database import Database
-from bot.game.combat import calculate_attack_damage, calculate_defense_pct, resolve_attack
+from bot.game.combat import (
+    calculate_defense_pct,
+    calculate_hero_strike_damage,
+    resolve_attack,
+)
 from bot.game.engine import GameManager
 from bot.game.state import GamePhase, GameState, PlayerState
 from bot.handlers.admin import _run_broadcast
@@ -63,8 +67,8 @@ def test_vip_combat_super_shield_and_double_reward(tmp_path: Path):
     assert hero is not None
     don_normal = PlayerState(user_id=1, full_name="Don", role_id=RoleId.DON, hero=hero, hero_level=1, is_vip=False)
     don_vip = PlayerState(user_id=2, full_name="DonVIP", role_id=RoleId.DON, hero=hero, hero_level=1, is_vip=True)
-    _, pct_norm = calculate_attack_damage(don_normal)
-    _, pct_vip = calculate_attack_damage(don_vip)
+    _, pct_norm = calculate_hero_strike_damage(don_normal)
+    _, pct_vip = calculate_hero_strike_damage(don_vip)
     assert pct_vip == pct_norm + 5
 
     civ_norm = PlayerState(user_id=3, full_name="C", role_id=RoleId.CIVILIAN, hero=hero, hero_level=1, hero_shield_active=True, is_vip=False)

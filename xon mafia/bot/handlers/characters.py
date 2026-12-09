@@ -36,15 +36,15 @@ def build_roles_list_text() -> str:
         "⚔️ <b>Damage beruvchi rollar</b> <i>(Geroy = +% Hujum bonusi)</i>:",
     ]
     for r in damage_roles:
-        ammo_note = f", {r.initial_ammo} o'q" if r.initial_ammo > 0 else ""
+        ammo_note = f" ({r.initial_ammo} o'q)" if r.initial_ammo > 0 else ""
         lines.append(
-            f"• <b>{r.label}</b> ({r.faction_label}) — Asosiy zarar: <b>{r.base_damage}</b>{ammo_note}"
+            f"▪ <b>{r.label}</b> — <i>{r.faction_label}</i>{ammo_note}"
         )
 
     lines.append("")
     lines.append("🛡️ <b>Tinch / Himoyaviy rollar</b> <i>(Geroy = % Himoya qalqoni)</i>:")
     for r in peaceful_roles:
-        lines.append(f"• <b>{r.label}</b> ({r.faction_label}) — ❤️ {r.base_hp} HP")
+        lines.append(f"▪ <b>{r.label}</b> — <i>{r.faction_label}</i>")
 
     lines.append("")
     lines.append("👇 Batafsil ma'lumot uchun pastdagi rol tugmasini bosing:")
@@ -55,23 +55,23 @@ def build_role_detail_text(role_id: RoleId) -> str:
     role = ROLES[role_id]
     if role.can_deal_damage:
         hero_mode = (
-            f"⚔️ <b>Hujum rejimi:</b> Geroyingiz darajasiga qarab asosiy "
-            f"<b>{role.base_damage}</b> zarbangiz <b>+%</b> kuchayadi!"
+            "⚔️ <b>2-nishon zarbasi:</b> Asosiy nishoningizni bitta zarbada o'ldirgach, "
+            "<b>👑 Buyuk Xon</b> bilan yana bir nishonni tanlab darajasiga qarab "
+            "<b>20%–92%</b> kuch bilan zarba berasiz!"
         )
     else:
         hero_mode = (
-            "🛡️ <b>Himoya rejimi:</b> Kechasi geroy qalqonini yoqib, kelgan zarbani "
-            "geroy darajasiga qarab <b>foizda kamaytirasiz</b>!"
+            "🛡️ <b>Himoya rejimi:</b> Kechasi geroy qalqonini yoqib, kelgan hujumni "
+            "geroy darajasiga qarab <b>% ehtimol bilan</b> qaytarasiz!"
         )
 
-    ammo_line = f"\n🔫 O'qlar soni: <b>{role.initial_ammo} ta</b>" if role.initial_ammo > 0 else ""
+    ammo_line = f"🔫 O'qlar soni: <b>{role.initial_ammo} ta</b>\n\n" if role.initial_ammo > 0 else ""
 
     return (
         f"🎭 <b>{role.label}</b>\n"
         f"<i>{role.faction_label}</i>\n\n"
         "<blockquote>"
-        f"❤️ Jon: <b>{role.base_hp} HP</b>  ·  ⚔️ Zarar: <b>{role.base_damage}</b>{ammo_line}\n\n"
-        f"{role.description}"
+        f"{ammo_line}{role.description}"
         "</blockquote>\n\n"
         f"🦸 <b>Geroy bilan ishlashi</b>\n"
         f"<blockquote>{hero_mode}</blockquote>"
@@ -93,7 +93,8 @@ def build_heroes_catalog_text(
         c, o = (hero_prices or {}).get(h.id, (h.price_coin, h.price_olmos))
         lines.append(
             f"<b>{h.label}</b> ({h.rarity.label}) — {format_price_pair(c, o)}\n"
-            f"   ⚔️ Damage: <b>+{d1}% ➜ +{d10}%</b> | 🛡️ Himoya: <b>{s1}% ➜ {s10}%</b>"
+            f"   ⚔️ 2-nishon zarbasi: <b>{d1}% ➜ {d10}%</b> | 🛡️ Himoya: <b>{s1}% ➜ {s10}%</b>\n"
+            "   ⬆️ Daraja: <i>O'yin o'ynab XP yig'ing yoki 💎 Olmos bilan oshiring</i>"
         )
     lines.append("\n🛒 Sotib olish uchun shaxsiy chatda <code>/shop</code> yozing.")
     return "\n".join(lines)

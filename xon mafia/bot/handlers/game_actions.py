@@ -4,6 +4,7 @@ from aiogram import F, Router
 from aiogram.exceptions import TelegramAPIError
 from aiogram.types import CallbackQuery, Message
 
+from bot.game.combat import calculate_hero_strike_damage
 from bot.game.engine import GameManager
 from bot.game.state import GamePhase
 from bot.keyboards.builders import commissar_mode_kb, lynch_kb, night_targets_kb
@@ -85,6 +86,26 @@ async def cb_night_action(cb: CallbackQuery, game_manager: GameManager) -> None:
 
     ok, msg = game_manager.submit_night_action(chat_id, cb.from_user.id, action, target_id)
     await cb.answer(msg, show_alert=not ok)
+
+    if ok and action in ("mafia", "maniac", "sniper", "comm_shoot") and cb.message is not None:
+        hero_targets = game_manager.get_hero_strike_targets(chat_id, cb.from_user.id)
+        if hero_targets:
+            game = game_manager.get_game(chat_id)
+            player = game.players.get(cb.from_user.id) if game else None
+            if player is not None and player.hero is not None:
+                _, hero_pct = calculate_hero_strike_damage(player)
+                try:
+                    await cb.message.edit_text(
+                        f"✅ {msg}\n\n"
+                        f"👑 <b>{player.hero.label} · Lv.{player.hero_level} (⚔️ {hero_pct}%)</b>\n"
+                        "<blockquote><i>Geroy qo'shimcha zarbasi uchun 2-nishonni tanlang "
+                        "(faqat geroy % zarar beradi):</i></blockquote>",
+                        parse_mode="HTML",
+                        reply_markup=night_targets_kb(chat_id, "hero", hero_targets, allow_skip=True),
+                    )
+                except TelegramAPIError:
+                    pass
+                return
 
     if ok and action == "journ1" and cb.message is not None:
         game = game_manager.get_game(chat_id)

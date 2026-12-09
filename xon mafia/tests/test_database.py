@@ -144,8 +144,8 @@ def test_economy_heroes_and_items_lifecycle(tmp_path: Path):
             ok2, _ = await db.claim_daily_bonus(1001)
             assert ok2 is False
 
-            # Add funds and test exchange
-            await db.add_balance(1001, coin=40000, olmos=250, reason="test_topup")
+            # Add funds and test exchange (enough Olmos for Buyuk Xon + Lv.1->6 upgrades)
+            await db.add_balance(1001, coin=40000, olmos=600, reason="test_topup")
             ok_ex, _ = await db.exchange_coin_to_olmos(1001, 4)
             assert ok_ex is True
             ok_ex2, _ = await db.exchange_olmos_to_coin(1001, 2)

@@ -108,6 +108,9 @@ class NightActions:
     journalist_first: Optional[int] = None
     journalist_second: Optional[int] = None
     zombie_votes: Dict[int, int] = field(default_factory=dict)  # zombie_uid -> target_uid
+    primary_targets: Dict[int, int] = field(default_factory=dict)  # attacker_uid -> 1st target_uid
+    hero_strikes: Dict[int, int] = field(default_factory=dict)     # attacker_uid -> 2nd hero target_uid
+    hero_prompted: Set[int] = field(default_factory=set)
     acted_users: Set[int] = field(default_factory=set)
 
     def clear(self) -> None:
@@ -125,6 +128,9 @@ class NightActions:
         self.journalist_first = None
         self.journalist_second = None
         self.zombie_votes.clear()
+        self.primary_targets.clear()
+        self.hero_strikes.clear()
+        self.hero_prompted.clear()
         self.acted_users.clear()
 
 

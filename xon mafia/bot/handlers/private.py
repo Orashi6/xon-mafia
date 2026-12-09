@@ -62,9 +62,11 @@ async def _build_profile_text(db: Database, user_id: int) -> str:
         return "❌ Profil topilmadi. <code>/start</code> bosing."
 
     if active_hero:
+        req_xp = active_hero.next_level_xp
+        xp_note = f"  ·  📊 {active_hero.xp}/{req_xp} XP" if req_xp is not None else "  ·  🏆 MAX"
         hero_line = (
-            f"▪ <b>{active_hero.hero.label}</b> · Lv.{active_hero.level}\n"
-            f"    ⚔️ Hujum: <b>+{active_hero.damage_bonus_pct}%</b>  ·  "
+            f"▪ <b>{active_hero.hero.label}</b> · Lv.{active_hero.level}{xp_note}\n"
+            f"    ⚔️ 2-nishon: <b>{active_hero.damage_bonus_pct}%</b>  ·  "
             f"🛡️ Himoya: <b>{active_hero.defense_pct(True)}%</b>"
         )
     else:
@@ -121,7 +123,8 @@ def _rules_text() -> str:
         "<b>3. Valyutalar va 👑 Buyuk Xon</b>\n"
         "<blockquote>▪ 💵 <b>Xon Coin</b> — o'yinlar, sandiqlar va almashish orqali topiladi.\n"
         "▪ 💎 <b>Olmos</b> — g'alabalar, sandiqlar, referal va Stars orqali olinadi.\n"
-        "▪ 👑 <b>Buyuk Xon</b> — yagona afsonaviy geroy: hujumchi rollarda <b>+% zarar</b>, tinch rollarda <b>% himoya</b> beradi.</blockquote>\n\n"
+        "▪ 👑 <b>Buyuk Xon</b> — hujumchi rollarda asosiy o'ldirishdan keyin <b>2-nishonga</b> darajaga qarab faqat geroy % zarbasi beradi; tinch rollarda <b>% himoya</b> qiladi.\n"
+        "▪ ⬆️ Geroy darajasini <b>o'yin o'ynab XP yig'ib</b> yoki <b>💎 Olmos</b> evaziga oshirish mumkin.</blockquote>\n\n"
         "<b>4. Asosiy buyruqlar</b>\n"
         "<code>/profile</code> · <code>/characters</code> · <code>/shop</code> · "
         "<code>/heroes</code> · <code>/case</code> · <code>/clan</code> · "

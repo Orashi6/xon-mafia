@@ -1,6 +1,12 @@
 from __future__ import annotations
 
-from bot.game.combat import calculate_attack_damage, calculate_defense_pct, resolve_attack
+from bot.game.combat import (
+    calculate_attack_damage,
+    calculate_defense_pct,
+    calculate_hero_strike_damage,
+    resolve_attack,
+    resolve_hero_strike,
+)
 from bot.game.state import PlayerState
 from bot.models.heroes import get_hero
 from bot.models.roles import RoleId
@@ -14,22 +20,25 @@ def test_damage_role_hero_scales_percentage_with_level():
     dmg0, pct0 = calculate_attack_damage(don_no_hero)
     assert dmg0 == 100
     assert pct0 == 0
+    assert calculate_hero_strike_damage(don_no_hero) == (0, 0)
 
+    # Primary attack stays 100 base kill; Hero strike on 2nd target scales 20% -> 92% by level
     don_lv1 = PlayerState(user_id=2, full_name="Don1", role_id=RoleId.DON, hero=hero, hero_level=1)
-    dmg1, pct1 = calculate_attack_damage(don_lv1)
-    assert pct1 == 45
-    assert dmg1 == 145
+    assert calculate_attack_damage(don_lv1) == (100, 0)
+    dmg1, pct1 = calculate_hero_strike_damage(don_lv1)
+    assert pct1 == 20
+    assert dmg1 == 20
 
     don_lv5 = PlayerState(user_id=3, full_name="Don5", role_id=RoleId.DON, hero=hero, hero_level=5)
-    dmg5, pct5 = calculate_attack_damage(don_lv5)
-    assert pct5 == 89
-    assert dmg5 == 189
+    dmg5, pct5 = calculate_hero_strike_damage(don_lv5)
+    assert pct5 == 52
+    assert dmg5 == 52
 
     don_lv10 = PlayerState(user_id=4, full_name="Don10", role_id=RoleId.DON, hero=hero, hero_level=10)
-    dmg10, pct10 = calculate_attack_damage(don_lv10)
-    assert pct10 == 144
-    assert dmg10 == 244
-    assert dmg0 < dmg1 < dmg5 < dmg10
+    dmg10, pct10 = calculate_hero_strike_damage(don_lv10)
+    assert pct10 == 92
+    assert dmg10 == 92
+    assert dmg1 < dmg5 < dmg10
 
 
 def test_peaceful_role_cannot_deal_damage_but_defends_with_hero():
@@ -83,17 +92,22 @@ def test_civilian_with_hero_shield_survives_basic_don_attack():
         full_name="Ali",
         role_id=RoleId.CIVILIAN,
         hero=get_hero("great_xon"),
-        hero_level=1,  # 45% defense
+        hero_level=1,  # 45% block chance
         hero_shield_active=True,
     )
-    outcome = resolve_attack(don, civ)
+    # Roll 0.20 < 0.45 -> Hero shield blocks lethal 1-shot attack completely!
+    outcome = resolve_attack(don, civ, rng_roll=0.20)
     assert outcome.killed is False
+    assert outcome.saved_by_hero_defense is True
     assert outcome.used_hero_defense is True
     assert outcome.defense_pct == 45
-    assert outcome.effective_damage == 55
-    assert civ.hp == 45
     assert civ.alive is True
-    assert civ.damage_blocked == 45
+    assert civ.damage_blocked == 100
+
+    # Roll 0.90 >= 0.45 -> Hero shield fails -> 1-shot instant kill!
+    outcome_kill = resolve_attack(don, civ, rng_roll=0.90)
+    assert outcome_kill.killed is True
+    assert civ.alive is False
 
 
 def test_high_level_hero_breaks_through_low_level_hero_defense():
@@ -102,36 +116,43 @@ def test_high_level_hero_breaks_through_low_level_hero_defense():
         full_name="Don",
         role_id=RoleId.DON,
         hero=get_hero("great_xon"),
-        hero_level=10,  # +144% -> 244 raw damage
+        hero_level=10,  # 92% hero strike on 2nd target
     )
     civ = PlayerState(
         user_id=2,
         full_name="Vali",
         role_id=RoleId.CIVILIAN,
         hero=get_hero("great_xon"),
-        hero_level=1,  # 45% defense -> 244 * 0.55 = 134 dmg
+        hero_level=1,  # 45% defense -> net strike chance = round(92 * 0.55) = 51%
         hero_shield_active=True,
     )
-    outcome = resolve_attack(don, civ)
-    assert outcome.raw_damage == 244
-    assert outcome.effective_damage == 134
+    # Roll 0.30 < 0.51 -> Hero 2nd-target strike pierces defense and kills!
+    outcome = resolve_hero_strike(don, civ, rng_roll=0.30)
+    assert outcome.is_hero_strike is True
+    assert outcome.raw_damage == 92
+    assert outcome.effective_damage == 51
     assert outcome.killed is True
     assert civ.alive is False
-    assert civ.hp == 0
     assert don.kills == 1
 
 
 def test_doctor_heal_and_shop_items_work():
     don = PlayerState(user_id=1, full_name="Don", role_id=RoleId.DON)
-    civ = PlayerState(user_id=2, full_name="Saved", role_id=RoleId.CIVILIAN, hp=50)
+    civ = PlayerState(user_id=2, full_name="Saved", role_id=RoleId.CIVILIAN)
 
-    # Doctor heal saves and restores HP
+    # Doctor heal saves completely from 1-shot kill
     out_doc = resolve_attack(don, civ, is_healed_by_doctor=True)
     assert out_doc.saved_by_doctor is True
     assert out_doc.killed is False
-    assert civ.hp == 100
+    assert civ.alive is True
 
-    # Shield item saves lethal attack
+    # Unprotected target dies in 1 shot!
+    civ_bare = PlayerState(user_id=9, full_name="Bare", role_id=RoleId.CIVILIAN)
+    out_bare = resolve_attack(don, civ_bare)
+    assert out_bare.killed is True
+    assert civ_bare.alive is False
+
+    # Shield item saves from lethal attack
     civ_shield = PlayerState(
         user_id=3,
         full_name="Shielded",
@@ -144,18 +165,15 @@ def test_doctor_heal_and_shop_items_work():
     assert civ_shield.alive is True
     assert civ_shield.items["shield"] == 0
 
-    # Medkit auto-heals wounded hero-defender survivor
+    # Medkit emergency 50% save on lethal attack (no HP bar)
     civ_med = PlayerState(
         user_id=4,
         full_name="Medkit",
         role_id=RoleId.CIVILIAN,
-        hero=get_hero("great_xon"),
-        hero_level=1,  # 45% defense -> 55 dmg -> 45 HP -> +40 = 85 HP
-        hero_shield_active=True,
         items={"medkit": 1},
     )
-    out_med = resolve_attack(don, civ_med)
+    out_med = resolve_attack(don, civ_med, rng_roll=0.10)
     assert out_med.killed is False
     assert out_med.used_medkit is True
-    assert civ_med.hp == 85
+    assert civ_med.alive is True
     assert civ_med.items["medkit"] == 0

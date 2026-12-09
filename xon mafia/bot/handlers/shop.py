@@ -16,7 +16,14 @@ from bot.keyboards.builders import (
     my_hero_detail_kb,
     my_heroes_kb,
 )
-from bot.models.heroes import MAX_HERO_LEVEL, Hero, get_hero, get_upgrade_cost
+from bot.models.heroes import (
+    MAX_HERO_LEVEL,
+    Hero,
+    get_hero,
+    get_upgrade_cost,
+    get_xp_for_next_level,
+    render_xp_bar,
+)
 from bot.models.items import list_items
 
 router = Router(name="shop")
@@ -53,24 +60,29 @@ def _hero_card_text(
 
     extra_upgrade = ""
     if owned:
-        cost = get_upgrade_cost(hero, owned.level)
-        if cost:
+        req_xp = get_xp_for_next_level(owned.level)
+        cost = get_upgrade_cost(hero, owned.level, current_xp=owned.xp)
+        if cost and req_xp is not None:
             c_cost, o_cost = cost
-            parts = [f"{c_cost:,} 💵"]
+            parts = []
+            if c_cost > 0:
+                parts.append(f"{c_cost:,} 💵")
             if o_cost > 0:
                 parts.append(f"{o_cost:,} 💎")
             next_dmg = hero.damage_bonus_pct(owned.level + 1)
             next_def = hero.defense_pct(owned.level + 1, active=True)
+            bar = render_xp_bar(owned.xp, req_xp)
             extra_upgrade = (
                 f"\n\n⬆️ <b>Keyingi daraja (Lv.{owned.level + 1})</b>\n"
                 "<blockquote>"
-                f"⚔️ Zarar: +{dmg_now}% ➜ <b>+{next_dmg}%</b>\n"
+                f"📊 Tajriba: <code>{bar}</code> <b>{owned.xp}/{req_xp} XP</b>\n"
+                f"⚔️ 2-nishon zarbasi: {dmg_now}% ➜ <b>{next_dmg}%</b>\n"
                 f"🛡️ Himoya: {def_now}% ➜ <b>{next_def}%</b>\n"
-                f"💰 Narxi: <b>{' + '.join(parts)}</b>"
+                f"💎 Tez oshirish: <b>{' + '.join(parts)}</b> <i>(yoki o'yin o'ynab XP yig'ing)</i>"
                 "</blockquote>"
             )
         else:
-            extra_upgrade = "\n\n🏆 <b>Maksimal darajaga yetgan!</b>"
+            extra_upgrade = "\n\n🏆 <b>Maksimal darajaga yetgan (Lv.10)!</b>"
 
     return (
         f"🦸 <b>{hero.label}</b>  ·  <i>{hero.rarity.label}</i>\n\n"
@@ -78,8 +90,8 @@ def _hero_card_text(
         f"{status_line}\n\n"
         f"📊 <b>Qobiliyatlar (Lv.{lvl})</b>\n"
         "<blockquote>"
-        f"⚔️ Hujum rollarda: <b>+{dmg_now}%</b> <i>(max: +{dmg_max}%)</i>\n"
-        f"🛡️ Tinch rollarda: <b>{def_now}%</b> <i>(max: {def_max}%)</i>"
+        f"⚔️ Hujum rollarda (2-nishon): <b>{dmg_now}%</b> <i>(max: {dmg_max}%)</i>\n"
+        f"🛡️ Tinch rollarda himoya: <b>{def_now}%</b> <i>(max: {def_max}%)</i>"
         "</blockquote>"
         f"{extra_upgrade}\n\n"
         f"💳 Balans: <b>{coin:,} 💵</b>  ·  <b>{olmos:,} 💎</b>"

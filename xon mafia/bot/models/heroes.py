@@ -8,6 +8,32 @@ from typing import Dict, List, Optional, Tuple
 MAX_HERO_LEVEL = 10
 MAX_DEFENSE_PCT = 85  # Cap so high-level heroes cannot become 100% invincible
 
+# XP required to advance from current_level -> current_level + 1 (by playing games)
+HERO_XP_THRESHOLDS: Dict[int, int] = {
+    1: 100,
+    2: 180,
+    3: 280,
+    4: 400,
+    5: 550,
+    6: 750,
+    7: 1000,
+    8: 1300,
+    9: 1700,
+}
+
+# Base Olmos cost to instantly upgrade from current_level -> current_level + 1 (scales by level)
+HERO_OLMOS_UPGRADE_COSTS: Dict[int, int] = {
+    1: 15,
+    2: 25,
+    3: 40,
+    4: 60,
+    5: 85,
+    6: 115,
+    7: 150,
+    8: 190,
+    9: 240,
+}
+
 
 class HeroRarity(str, Enum):
     COMMON = "common"
@@ -90,11 +116,15 @@ HEROES: Dict[str, Hero] = {
         rarity=HeroRarity.MYTHIC,
         price_coin=0,
         price_olmos=180,
-        base_damage_pct=45,
-        damage_pct_per_level=11,
+        base_damage_pct=20,
+        damage_pct_per_level=8,
         base_defense_pct=45,
         defense_pct_per_level=5,
-        description="Soya imperiyasining yagona afsonaviy hukmdori — hujumda halokatli kuch, himoyada yengilmas qalqon.",
+        description=(
+            "Soya imperiyasining yagona afsonaviy hukmdori. "
+            "Hujumchi rollarda 2-nishonga darajaga qarab faqat geroy % zarbasi beradi; "
+            "tinch rollarda yengilmas qalqon bo'ladi."
+        ),
     ),
 }
 
@@ -107,18 +137,54 @@ def list_heroes() -> List[Hero]:
     return list(HEROES.values())
 
 
-def get_upgrade_cost(hero: Hero, current_level: int) -> Optional[Tuple[int, int]]:
-    """Return (coin_cost, olmos_cost) to upgrade from current_level -> current_level + 1.
+def get_xp_for_next_level(current_level: int) -> Optional[int]:
+    """Return XP required to advance from current_level -> current_level + 1, or None at max."""
+    if current_level >= MAX_HERO_LEVEL:
+        return None
+    return HERO_XP_THRESHOLDS.get(max(1, current_level), 1700)
 
+
+def calculate_game_hero_xp(
+    *,
+    won: bool,
+    kills: int = 0,
+    damage_dealt: int = 0,
+    damage_blocked: int = 0,
+) -> int:
+    """Compute Hero XP earned from finishing a game."""
+    xp = 25  # base game participation XP
+    if won:
+        xp += 35
+    xp += max(0, kills) * 15
+    if damage_dealt > 0 or damage_blocked > 0:
+        xp += 10
+    return xp
+
+
+def render_xp_bar(xp: int, req: int, width: int = 10) -> str:
+    if req <= 0:
+        return "█" * width
+    filled = max(0, min(width, int(round((xp / req) * width))))
+    return "█" * filled + "░" * (width - filled)
+
+
+def get_upgrade_cost(
+    hero: Hero,
+    current_level: int,
+    current_xp: int = 0,
+) -> Optional[Tuple[int, int]]:
+    """Return (coin_cost, olmos_cost) to instantly upgrade from current_level -> current_level + 1.
+
+    Upgrading with Olmos scales purely with hero level, and is discounted proportionally
+    by any XP already earned from playing games toward the next level.
     Returns None if already at MAX_HERO_LEVEL.
-    Levels 1->5 cost Xon Coin; levels 5->10 cost Xon Coin + Olmos.
     """
     if current_level >= MAX_HERO_LEVEL:
         return None
-    next_level = current_level + 1
-    mult = hero.rarity.upgrade_multiplier
-    coin_cost = int(round((350 * next_level * mult) / 50.0) * 50)
-    olmos_cost = 0
-    if next_level >= 6:
-        olmos_cost = max(3, int(round((next_level - 4) * 3 * mult)))
-    return coin_cost, olmos_cost
+    lvl = max(1, current_level)
+    base_olmos = HERO_OLMOS_UPGRADE_COSTS.get(lvl, 240)
+    req_xp = get_xp_for_next_level(lvl) or 100
+    clamped_xp = max(0, min(current_xp, req_xp - 1))
+    remaining_ratio = (req_xp - clamped_xp) / float(req_xp)
+    olmos_cost = max(1, int(round(base_olmos * remaining_ratio)))
+    return 0, olmos_cost

@@ -301,6 +301,7 @@ def _settings_text(gs: GroupSettings) -> str:
         f"👋 Welcome: <b>{'✅' if gs.welcome_enabled else '❌'}</b>  ·  "
         f"🔗 Anti-link: <b>{'✅' if gs.anti_link else '❌'}</b>  ·  "
         f"🌊 Anti-flood: <b>{'✅' if gs.anti_flood else '❌'}</b>\n"
+        f"👑 Faqat admin boshlaydi: <b>{'✅' if gs.admin_only_start else '❌'}</b>  ·  "
         f"👥 Min. o'yinchi: <b>{gs.min_players}</b>"
         f"{disabled_note}"
         "</blockquote>\n\n"
@@ -319,7 +320,13 @@ def _group_roles_text(gs: GroupSettings) -> str:
 
 
 @router.message(Command("game"))
-async def cmd_game(message: Message, command: CommandObject, game_manager: GameManager) -> None:
+async def cmd_game(
+    message: Message,
+    command: CommandObject,
+    db: Database,
+    game_manager: GameManager,
+    config: Config,
+) -> None:
     if not _is_group(message):
         await message.answer(
             "👥 Mafia o'yinini faqat <b>guruhda</b> boshlash mumkin!\n"
@@ -329,6 +336,19 @@ async def cmd_game(message: Message, command: CommandObject, game_manager: GameM
         return
     if message.from_user is None:
         return
+
+    gs = await db.get_group_settings(message.chat.id)
+    if gs.admin_only_start:
+        sender_chat_id = message.sender_chat.id if message.sender_chat else None
+        if not await _is_group_admin(
+            message.bot,
+            message.chat.id,
+            message.from_user.id,
+            config,
+            sender_chat_id=sender_chat_id,
+        ):
+            await message.answer("❌ Bu guruhda o'yinni faqat guruh adminlari boshlay oladi.")
+            return
 
     raw_arg = (command.args or "").strip().lower().split()[0] if (command.args or "").strip() else ""
     mode_override = _MODE_ALIASES.get(raw_arg) if raw_arg else None
@@ -478,6 +498,8 @@ async def cb_group_settings(cb: CallbackQuery, db: Database, config: Config) -> 
         gs = await db.update_group_settings(chat_id, anti_link=not gs.anti_link)
     elif field == "flood":
         gs = await db.update_group_settings(chat_id, anti_flood=not gs.anti_flood)
+    elif field == "adminstart":
+        gs = await db.update_group_settings(chat_id, admin_only_start=not gs.admin_only_start)
     elif field == "minp":
         next_min = {4: 5, 5: 6, 6: 4}.get(gs.min_players, 4)
         gs = await db.update_group_settings(chat_id, min_players=next_min)
@@ -612,7 +634,12 @@ async def cb_game_start(cb: CallbackQuery, game_manager: GameManager) -> None:
 
 
 @router.callback_query(F.data.startswith("game:again:"))
-async def cb_game_again(cb: CallbackQuery, game_manager: GameManager) -> None:
+async def cb_game_again(
+    cb: CallbackQuery,
+    db: Database,
+    game_manager: GameManager,
+    config: Config,
+) -> None:
     parts = (cb.data or "").split(":")
     if len(parts) != 3:
         await cb.answer()
@@ -622,6 +649,12 @@ async def cb_game_again(cb: CallbackQuery, game_manager: GameManager) -> None:
     except ValueError:
         await cb.answer()
         return
+
+    gs = await db.get_group_settings(chat_id)
+    if gs.admin_only_start:
+        if not await _is_group_admin(cb.bot, chat_id, cb.from_user.id, config):
+            await cb.answer("❌ Bu guruhda o'yinni faqat guruh adminlari boshlay oladi.", show_alert=True)
+            return
 
     ok, msg = await game_manager.create_lobby(
         chat_id=chat_id,
@@ -794,6 +827,31 @@ async def on_at_all_tag(
 
 # ---------------- GROUP GIVEAWAY (/drop) ----------------
 
+async def _pin_drop_message(bot, chat_id: int, message_id: Optional[int]) -> None:
+    if bot is None or message_id is None:
+        return
+    try:
+        await bot.pin_chat_message(
+            chat_id=chat_id,
+            message_id=message_id,
+            disable_notification=True,
+        )
+    except TelegramAPIError:
+        pass
+
+
+async def _unpin_drop_message(bot, chat_id: int, message_id: Optional[int]) -> None:
+    if bot is None or message_id is None:
+        return
+    try:
+        await bot.unpin_chat_message(
+            chat_id=chat_id,
+            message_id=message_id,
+        )
+    except TelegramAPIError:
+        pass
+
+
 async def _expire_drop_later(bot, db: Database, drop: ActiveDrop) -> None:
     try:
         await asyncio.sleep(DROP_EXPIRE_SECONDS)
@@ -813,6 +871,7 @@ async def _expire_drop_later(bot, db: Database, drop: ActiveDrop) -> None:
         else:
             await db.add_balance(drop.creator_id, coin=unclaimed, reason=f"drop_refund:{drop.drop_id}")
 
+    await _unpin_drop_message(bot, drop.chat_id, drop.message_id)
     if bot is not None and drop.message_id is not None:
         try:
             await bot.edit_message_text(
@@ -880,6 +939,7 @@ async def cmd_group_drop(message: Message, command: CommandObject, db: Database)
         return
 
     drop.message_id = sent.message_id
+    await _pin_drop_message(message.bot, message.chat.id, sent.message_id)
     drop.expire_task = _spawn_bg(_expire_drop_later(message.bot, db, drop))
 
 
@@ -924,6 +984,9 @@ async def cb_drop_claim(cb: CallbackQuery, db: Database) -> None:
 
     emoji, name = _drop_currency_meta(drop.currency)
     await cb.answer(f"🎉 +{share:,} {emoji} {name} hisobingizga tushdi!", show_alert=True)
+
+    if finished_now:
+        await _unpin_drop_message(cb.bot, drop.chat_id, drop.message_id)
 
     if cb.message is not None:
         try:

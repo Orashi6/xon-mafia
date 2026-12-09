@@ -50,7 +50,7 @@ ITEMS: Dict[str, ShopItem] = {
         emoji="💊",
         price_coin=300,
         price_olmos=0,
-        description="Tungi hujumdan tirik qolganingizda avtomatik +40 HP tiklaydi (1 marta).",
+        description="Tungi o'limli hujumda 50% ehtimol bilan jon saqlab qoladi (1 marta).",
     ),
     "active_role": ShopItem(
         id="active_role",

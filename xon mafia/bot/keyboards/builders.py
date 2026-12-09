@@ -156,10 +156,12 @@ def my_hero_detail_kb(owned: OwnedHero) -> InlineKeyboardMarkup:
             )
         )
 
-    upgrade = get_upgrade_cost(owned.hero, owned.level)
+    upgrade = get_upgrade_cost(owned.hero, owned.level, current_xp=owned.xp)
     if upgrade is not None:
         c_cost, o_cost = upgrade
-        cost_parts = [f"{c_cost:,}💵"]
+        cost_parts = []
+        if c_cost > 0:
+            cost_parts.append(f"{c_cost:,}💵")
         if o_cost > 0:
             cost_parts.append(f"{o_cost:,}💎")
         kb.row(
@@ -698,8 +700,10 @@ def group_settings_kb(gs: GroupSettings) -> InlineKeyboardMarkup:
     welc_lbl = "👋 Welcome: ON" if gs.welcome_enabled else "👋 Welcome: OFF"
     link_lbl = "🔗 Anti-link: ON" if gs.anti_link else "🔗 Anti-link: OFF"
     flood_lbl = "🌊 Anti-flood: ON" if gs.anti_flood else "🌊 Anti-flood: OFF"
+    admin_start_lbl = "👑 Faqat admin boshlaydi: ON" if gs.admin_only_start else "👑 Faqat admin boshlaydi: OFF"
     kb = InlineKeyboardBuilder()
     kb.row(InlineKeyboardButton(text=mode_lbl, callback_data=f"gset:{gs.chat_id}:mode"))
+    kb.row(InlineKeyboardButton(text=admin_start_lbl, callback_data=f"gset:{gs.chat_id}:adminstart"))
     kb.row(
         InlineKeyboardButton(text=night_lbl, callback_data=f"gset:{gs.chat_id}:night"),
         InlineKeyboardButton(text=dead_lbl, callback_data=f"gset:{gs.chat_id}:dead"),

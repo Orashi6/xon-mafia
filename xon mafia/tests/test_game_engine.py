@@ -37,7 +37,7 @@ def test_night_resolution_with_hero_combat_and_win_check(tmp_path: Path):
             for uid, name in [(1, "Don"), (2, "Doc"), (3, "Comm"), (4, "Civ"), (5, "Manyak")]:
                 await db.ensure_user(uid, name)
             await db.add_balance(4, coin=2000, reason="test")
-            await db.buy_item(4, "medkit", qty=1)
+            await db.buy_item(4, "shield", qty=1)
 
             gm = GameManager(bot=None, db=db, config=cfg)
             game = GameState(chat_id=-100123, creator_id=1, phase=GamePhase.NIGHT, day_number=1)
@@ -51,45 +51,42 @@ def test_night_resolution_with_hero_combat_and_win_check(tmp_path: Path):
                     user_id=4,
                     full_name="Civ",
                     role_id=RoleId.CIVILIAN,
-                    hero=get_hero("great_xon"),
-                    hero_level=2,  # 45 + 1*5 = 50% active defense
-                    items={"medkit": 1},
+                    items={"shield": 1},
                 ),
                 5: PlayerState(
                     user_id=5,
                     full_name="Manyak",
                     role_id=RoleId.MANIAC,
                     hero=get_hero("great_xon"),
-                    hero_level=3,  # +67% -> 167 dmg
+                    hero_level=3,  # 2nd target hero strike: 20 + 2*8 = 36%
                 ),
             }
 
-            # Civilian activates Hero Shield, Don attacks Civilian, Manyak attacks Comm, Doc heals Doc
-            ok_sh, _ = gm.submit_night_action(-100123, 4, "shield", 0)
-            assert ok_sh is True
+            # Don attacks Shielded Civ(4), Manyak kills Comm(3) & hero-strikes Don(1), Doc heals Don(1)
             ok_m, _ = gm.submit_night_action(-100123, 1, "mafia", 4)
             assert ok_m is True
             ok_mn, _ = gm.submit_night_action(-100123, 5, "maniac", 3)
             assert ok_mn is True
-            ok_d, _ = gm.submit_night_action(-100123, 2, "doctor", 2)
+            ok_hs, _ = gm.submit_night_action(-100123, 5, "hero", 1)
+            assert ok_hs is True
+            ok_d, _ = gm.submit_night_action(-100123, 2, "doctor", 1)
             assert ok_d is True
 
             reports = await gm.resolve_night(game)
-            assert len(reports) == 2
+            assert len(reports) == 3  # Don->Civ, Manyak->Comm, Manyak Hero->Don (all separate!)
+            assert all("HP" not in r for r in reports)  # Zero HP numbers anywhere!
 
-            # Civilian took 50 dmg (50% blocked by Buyuk Xon Lv.2) -> 50 HP -> +40 Medkit = 90 HP!
+            # Civilian saved by Shield item; Shield consumed from DB
             assert game.players[4].alive is True
-            assert game.players[4].hp == 90
-            assert game.players[4].damage_blocked == 50
+            inv4 = await db.get_user_items(4)
+            assert inv4.get("shield", 0) == 0
 
-            # Commissar had no Hero/Doctor -> eliminated by Manyak (167 dmg)
+            # Commissar had no Doctor/Shield/Bodyguard -> 1-shot instant kill by Manyak!
             assert game.players[3].alive is False
             assert game.players[5].kills == 1
-            assert game.players[5].damage_dealt == 167
 
-            # Medkit consumed from DB
-            inv4 = await db.get_user_items(4)
-            assert inv4.get("medkit", 0) == 0
+            # Don saved by Doctor from Manyak's Hero strike!
+            assert game.players[1].alive is True
 
             # Game continues (Don, Doc, Civ, Manyak alive)
             assert game.check_winner() is None
