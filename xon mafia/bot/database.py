@@ -5,9 +5,10 @@ import json
 import logging
 import random
 import ssl
+import time
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
-from typing import Any, AsyncIterator, Dict, List, Mapping, Optional, Tuple, Union
+from typing import Any, AsyncIterator, Dict, List, Mapping, Optional, Set, Tuple, Union
 from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 
 from bot.config import Config
@@ -108,6 +109,9 @@ class UserProfile:
     referred_by: Optional[int] = None
     referral_rewarded: bool = False
     created_at: str = ""
+    queued_role: Optional[str] = None
+    vip_badge: str = "👑"
+    last_words: str = ""
 
     @property
     def is_vip(self) -> bool:
@@ -143,13 +147,25 @@ class PromoCode:
     created_at: str
 
 
-VALID_GAME_MODES = ("classic", "fast", "zombie", "para", "clan")
+VALID_GAME_MODES = ("classic", "fast", "mega", "zombie", "para", "clan")
+VIP_BADGES: Tuple[str, ...] = ("👑", "⚡", "🔥", "💎", "🦅", "🦁", "🌟", "☠️", "🎭")
+CLAN_MAX_LEVEL = 10
+
+
+def clan_xp_for_next_level(level: int) -> Optional[int]:
+    if level >= CLAN_MAX_LEVEL:
+        return None
+    return 100 * max(1, level)
+
+
+def clan_max_members_for_level(level: int) -> int:
+    return CLAN_MAX_MEMBERS + (max(1, level) - 1) * 5
 
 
 @dataclass(frozen=True)
 class GroupSettings:
     chat_id: int
-    mode: str = "classic"  # "classic" | "fast" | "zombie" | "para" | "clan"
+    mode: str = "classic"  # "classic" | "fast" | "mega" | "zombie" | "para" | "clan"
     night_silence: bool = True
     dead_silence: bool = True
     spectator_silence: bool = True
@@ -159,6 +175,12 @@ class GroupSettings:
     admin_only_start: bool = False
     min_players: int = 4
     disabled_roles: Tuple[str, ...] = ()
+    lobby_time: int = 0
+    night_time: int = 0
+    day_time: int = 0
+    vote_time: int = 0
+    allow_items: bool = True
+    allow_heroes: bool = True
 
 
 @dataclass(frozen=True)
@@ -182,6 +204,19 @@ class ClanInfo:
     games_played: int = 0
     member_count: int = 1
     created_at: str = ""
+    level: int = 1
+    xp: int = 0
+    treasury_coin: int = 0
+    treasury_olmos: int = 0
+    is_open: bool = True
+
+    @property
+    def max_members(self) -> int:
+        return clan_max_members_for_level(self.level)
+
+    @property
+    def next_level_xp(self) -> Optional[int]:
+        return clan_xp_for_next_level(self.level)
 
 
 DEFAULT_STAR_PACKAGES: List[Tuple[int, int]] = [
@@ -452,6 +487,49 @@ POSTGRES_SCHEMA_STATEMENTS = [
     "ALTER TABLE group_settings ADD COLUMN IF NOT EXISTS admin_only_start INTEGER NOT NULL DEFAULT 0",
     "ALTER TABLE group_members ADD COLUMN IF NOT EXISTS first_seen_at TEXT NOT NULL DEFAULT ''",
     "ALTER TABLE user_heroes ADD COLUMN IF NOT EXISTS xp INTEGER NOT NULL DEFAULT 0",
+    "ALTER TABLE users ADD COLUMN IF NOT EXISTS queued_role TEXT",
+    "ALTER TABLE users ADD COLUMN IF NOT EXISTS vip_badge TEXT NOT NULL DEFAULT '👑'",
+    "ALTER TABLE users ADD COLUMN IF NOT EXISTS last_words TEXT NOT NULL DEFAULT ''",
+    "ALTER TABLE group_settings ADD COLUMN IF NOT EXISTS lobby_time INTEGER NOT NULL DEFAULT 0",
+    "ALTER TABLE group_settings ADD COLUMN IF NOT EXISTS night_time INTEGER NOT NULL DEFAULT 0",
+    "ALTER TABLE group_settings ADD COLUMN IF NOT EXISTS day_time INTEGER NOT NULL DEFAULT 0",
+    "ALTER TABLE group_settings ADD COLUMN IF NOT EXISTS vote_time INTEGER NOT NULL DEFAULT 0",
+    "ALTER TABLE group_settings ADD COLUMN IF NOT EXISTS allow_items INTEGER NOT NULL DEFAULT 1",
+    "ALTER TABLE group_settings ADD COLUMN IF NOT EXISTS allow_heroes INTEGER NOT NULL DEFAULT 1",
+    "ALTER TABLE clans ADD COLUMN IF NOT EXISTS level INTEGER NOT NULL DEFAULT 1",
+    "ALTER TABLE clans ADD COLUMN IF NOT EXISTS xp INTEGER NOT NULL DEFAULT 0",
+    "ALTER TABLE clans ADD COLUMN IF NOT EXISTS treasury_coin BIGINT NOT NULL DEFAULT 0",
+    "ALTER TABLE clans ADD COLUMN IF NOT EXISTS treasury_olmos BIGINT NOT NULL DEFAULT 0",
+    "ALTER TABLE clans ADD COLUMN IF NOT EXISTS is_open INTEGER NOT NULL DEFAULT 1",
+    """
+    CREATE TABLE IF NOT EXISTS clan_requests (
+        clan_id BIGINT NOT NULL REFERENCES clans(id) ON DELETE CASCADE,
+        user_id BIGINT NOT NULL,
+        full_name TEXT NOT NULL,
+        created_at TEXT NOT NULL,
+        PRIMARY KEY (clan_id, user_id)
+    )
+    """,
+    """
+    CREATE TABLE IF NOT EXISTS activity_logs (
+        id BIGSERIAL PRIMARY KEY,
+        user_id BIGINT NOT NULL,
+        chat_id BIGINT NOT NULL,
+        points INTEGER NOT NULL DEFAULT 0,
+        won INTEGER NOT NULL DEFAULT 0,
+        kills INTEGER NOT NULL DEFAULT 0,
+        created_at TEXT NOT NULL
+    )
+    """,
+    "CREATE INDEX IF NOT EXISTS idx_activity_logs_time ON activity_logs (created_at DESC, user_id)",
+    """
+    CREATE TABLE IF NOT EXISTS sub_admins (
+        user_id BIGINT PRIMARY KEY,
+        added_by BIGINT NOT NULL DEFAULT 0,
+        permissions TEXT NOT NULL DEFAULT 'all',
+        created_at TEXT NOT NULL
+    )
+    """,
 ]
 
 SQLITE_SCHEMA_SCRIPT = """
@@ -632,6 +710,34 @@ CREATE INDEX IF NOT EXISTS idx_group_members_chat_username ON group_members (cha
 CREATE INDEX IF NOT EXISTS idx_group_stats_rank ON group_stats (chat_id, wins DESC, games_played DESC);
 
 CREATE UNIQUE INDEX IF NOT EXISTS idx_star_payments_charge_id ON star_payments (charge_id) WHERE charge_id <> '';
+
+CREATE TABLE IF NOT EXISTS clan_requests (
+    clan_id INTEGER NOT NULL,
+    user_id INTEGER NOT NULL,
+    full_name TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    PRIMARY KEY (clan_id, user_id),
+    FOREIGN KEY (clan_id) REFERENCES clans(id) ON DELETE CASCADE
+);
+
+CREATE TABLE IF NOT EXISTS activity_logs (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    user_id INTEGER NOT NULL,
+    chat_id INTEGER NOT NULL,
+    points INTEGER NOT NULL DEFAULT 0,
+    won INTEGER NOT NULL DEFAULT 0,
+    kills INTEGER NOT NULL DEFAULT 0,
+    created_at TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_activity_logs_time ON activity_logs (created_at DESC, user_id);
+
+CREATE TABLE IF NOT EXISTS sub_admins (
+    user_id INTEGER PRIMARY KEY,
+    added_by INTEGER NOT NULL DEFAULT 0,
+    permissions TEXT NOT NULL DEFAULT 'all',
+    created_at TEXT NOT NULL
+);
 """
 
 
@@ -652,6 +758,9 @@ class Database:
         self._known_users: Dict[int, Tuple[str, Optional[str]]] = {}
         self._cache_channels: Optional[List[RequiredChannel]] = None
         self._cache_maintenance: Optional[bool] = None
+        self._cache_double_event: Optional[bool] = None
+        self._cache_sub_admins: Optional[Set[int]] = None
+        self._cache_admin_log_chat: Optional[Tuple[bool, Optional[int]]] = None
         self._cache_welcome: Optional[Tuple[int, int]] = None
         self._cache_star_packages: Optional[List[StarPackage]] = None
         self._cache_vip_price: Optional[int] = None
@@ -711,6 +820,16 @@ class Database:
                 await self._sqlite_conn.execute(
                     "ALTER TABLE users ADD COLUMN referral_rewarded INTEGER NOT NULL DEFAULT 0"
                 )
+            if "queued_role" not in cols:
+                await self._sqlite_conn.execute("ALTER TABLE users ADD COLUMN queued_role TEXT")
+            if "vip_badge" not in cols:
+                await self._sqlite_conn.execute(
+                    "ALTER TABLE users ADD COLUMN vip_badge TEXT NOT NULL DEFAULT '👑'"
+                )
+            if "last_words" not in cols:
+                await self._sqlite_conn.execute(
+                    "ALTER TABLE users ADD COLUMN last_words TEXT NOT NULL DEFAULT ''"
+                )
             cur_gs = await self._sqlite_conn.execute("PRAGMA table_info(group_settings)")
             gs_cols = {r["name"] for r in await cur_gs.fetchall()}
             if "spectator_silence" not in gs_cols:
@@ -737,6 +856,31 @@ class Database:
                 await self._sqlite_conn.execute(
                     "ALTER TABLE group_settings ADD COLUMN admin_only_start INTEGER NOT NULL DEFAULT 0"
                 )
+            for col_name, col_def in (
+                ("lobby_time", "INTEGER NOT NULL DEFAULT 0"),
+                ("night_time", "INTEGER NOT NULL DEFAULT 0"),
+                ("day_time", "INTEGER NOT NULL DEFAULT 0"),
+                ("vote_time", "INTEGER NOT NULL DEFAULT 0"),
+                ("allow_items", "INTEGER NOT NULL DEFAULT 1"),
+                ("allow_heroes", "INTEGER NOT NULL DEFAULT 1"),
+            ):
+                if col_name not in gs_cols:
+                    await self._sqlite_conn.execute(
+                        f"ALTER TABLE group_settings ADD COLUMN {col_name} {col_def}"
+                    )
+            cur_cl = await self._sqlite_conn.execute("PRAGMA table_info(clans)")
+            cl_cols = {r["name"] for r in await cur_cl.fetchall()}
+            for col_name, col_def in (
+                ("level", "INTEGER NOT NULL DEFAULT 1"),
+                ("xp", "INTEGER NOT NULL DEFAULT 0"),
+                ("treasury_coin", "INTEGER NOT NULL DEFAULT 0"),
+                ("treasury_olmos", "INTEGER NOT NULL DEFAULT 0"),
+                ("is_open", "INTEGER NOT NULL DEFAULT 1"),
+            ):
+                if col_name not in cl_cols:
+                    await self._sqlite_conn.execute(
+                        f"ALTER TABLE clans ADD COLUMN {col_name} {col_def}"
+                    )
             cur_gm = await self._sqlite_conn.execute("PRAGMA table_info(group_members)")
             gm_cols = {r["name"] for r in await cur_gm.fetchall()}
             if "first_seen_at" not in gm_cols:
@@ -822,6 +966,9 @@ class Database:
             referred_by=int(row["referred_by"]) if row.get("referred_by") is not None else None,
             referral_rewarded=bool(row.get("referral_rewarded", 0)),
             created_at=str(row.get("created_at") or ""),
+            queued_role=row.get("queued_role"),
+            vip_badge=str(row.get("vip_badge") or "👑"),
+            last_words=str(row.get("last_words") or ""),
         )
 
     async def _log_tx(
@@ -2451,7 +2598,8 @@ class Database:
             row = await s.fetchone(
                 """
                 SELECT chat_id, mode, night_silence, dead_silence, spectator_silence,
-                       welcome_enabled, anti_link, anti_flood, admin_only_start, min_players, disabled_roles
+                       welcome_enabled, anti_link, anti_flood, admin_only_start, min_players, disabled_roles,
+                       lobby_time, night_time, day_time, vote_time, allow_items, allow_heroes
                 FROM group_settings WHERE chat_id = ?
                 """,
                 chat_id,
@@ -2478,6 +2626,12 @@ class Database:
                 admin_only_start=bool(int(row.get("admin_only_start", 0))),
                 min_players=max(4, min(10, int(row["min_players"]))),
                 disabled_roles=disabled_tuple,
+                lobby_time=max(0, int(row.get("lobby_time", 0) or 0)),
+                night_time=max(0, int(row.get("night_time", 0) or 0)),
+                day_time=max(0, int(row.get("day_time", 0) or 0)),
+                vote_time=max(0, int(row.get("vote_time", 0) or 0)),
+                allow_items=bool(int(row.get("allow_items", 1))),
+                allow_heroes=bool(int(row.get("allow_heroes", 1))),
             )
         if len(self._cache_group_settings) > 500:
             self._cache_group_settings.clear()
@@ -2498,6 +2652,12 @@ class Database:
         admin_only_start: Optional[bool] = None,
         min_players: Optional[int] = None,
         disabled_roles: Optional[List[str]] = None,
+        lobby_time: Optional[int] = None,
+        night_time: Optional[int] = None,
+        day_time: Optional[int] = None,
+        vote_time: Optional[int] = None,
+        allow_items: Optional[bool] = None,
+        allow_heroes: Optional[bool] = None,
     ) -> GroupSettings:
         cur = await self.get_group_settings(chat_id)
         new_mode = mode if mode in VALID_GAME_MODES else cur.mode
@@ -2514,15 +2674,22 @@ class Database:
             if disabled_roles is not None
             else cur.disabled_roles
         )
+        new_lobby_t = cur.lobby_time if lobby_time is None else max(0, min(300, int(lobby_time)))
+        new_night_t = cur.night_time if night_time is None else max(0, min(180, int(night_time)))
+        new_day_t = cur.day_time if day_time is None else max(0, min(300, int(day_time)))
+        new_vote_t = cur.vote_time if vote_time is None else max(0, min(180, int(vote_time)))
+        new_allow_items = cur.allow_items if allow_items is None else bool(allow_items)
+        new_allow_heroes = cur.allow_heroes if allow_heroes is None else bool(allow_heroes)
 
         async with self._session(write=True) as s:
             await s.execute(
                 """
                 INSERT INTO group_settings (
                     chat_id, mode, night_silence, dead_silence, spectator_silence,
-                    welcome_enabled, anti_link, anti_flood, admin_only_start, min_players, disabled_roles
+                    welcome_enabled, anti_link, anti_flood, admin_only_start, min_players, disabled_roles,
+                    lobby_time, night_time, day_time, vote_time, allow_items, allow_heroes
                 )
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT(chat_id) DO UPDATE SET
                     mode = EXCLUDED.mode,
                     night_silence = EXCLUDED.night_silence,
@@ -2533,7 +2700,13 @@ class Database:
                     anti_flood = EXCLUDED.anti_flood,
                     admin_only_start = EXCLUDED.admin_only_start,
                     min_players = EXCLUDED.min_players,
-                    disabled_roles = EXCLUDED.disabled_roles
+                    disabled_roles = EXCLUDED.disabled_roles,
+                    lobby_time = EXCLUDED.lobby_time,
+                    night_time = EXCLUDED.night_time,
+                    day_time = EXCLUDED.day_time,
+                    vote_time = EXCLUDED.vote_time,
+                    allow_items = EXCLUDED.allow_items,
+                    allow_heroes = EXCLUDED.allow_heroes
                 """,
                 chat_id,
                 new_mode,
@@ -2546,6 +2719,12 @@ class Database:
                 1 if new_admin_start else 0,
                 new_min,
                 json.dumps(list(new_dis)),
+                new_lobby_t,
+                new_night_t,
+                new_day_t,
+                new_vote_t,
+                1 if new_allow_items else 0,
+                1 if new_allow_heroes else 0,
             )
         gs = GroupSettings(
             chat_id=chat_id,
@@ -2559,6 +2738,12 @@ class Database:
             admin_only_start=new_admin_start,
             min_players=new_min,
             disabled_roles=new_dis,
+            lobby_time=new_lobby_t,
+            night_time=new_night_t,
+            day_time=new_day_t,
+            vote_time=new_vote_t,
+            allow_items=new_allow_items,
+            allow_heroes=new_allow_heroes,
         )
         self._cache_group_settings[chat_id] = gs
         return gs
@@ -3144,18 +3329,41 @@ class Database:
                 return False, "❌ Siz allaqachon klandasiz. Avval <code>/clan leave</code> bilan chiqing."
 
             clan = await s.fetchone(
-                "SELECT id, name, tag FROM clans WHERE UPPER(tag) = ?",
+                "SELECT id, name, tag, level, is_open FROM clans WHERE UPPER(tag) = ?",
                 clean_tag,
             )
             if clan is None:
                 return False, f"❌ <code>[{clean_tag}]</code> tegli klan topilmadi."
 
+            max_mem = clan_max_members_for_level(int(clan.get("level", 1) or 1))
             cnt_row = await s.fetchone(
                 "SELECT COUNT(*) AS cnt FROM clan_members WHERE clan_id = ?",
                 int(clan["id"]),
             )
-            if cnt_row and int(cnt_row["cnt"]) >= CLAN_MAX_MEMBERS:
-                return False, f"❌ <b>[{clan['tag']}] {clan['name']}</b> klani to'lgan ({CLAN_MAX_MEMBERS}/{CLAN_MAX_MEMBERS})."
+            if cnt_row and int(cnt_row["cnt"]) >= max_mem:
+                return False, f"❌ <b>[{clan['tag']}] {clan['name']}</b> klani to'lgan ({max_mem}/{max_mem})."
+
+            if not bool(int(clan.get("is_open", 1))):
+                urow = await s.fetchone("SELECT full_name FROM users WHERE user_id = ?", user_id)
+                uname = str(urow["full_name"]) if urow else f"User {user_id}"
+                await s.execute(
+                    """
+                    INSERT INTO clan_requests (clan_id, user_id, full_name, created_at)
+                    VALUES (?, ?, ?, ?)
+                    ON CONFLICT(clan_id, user_id) DO UPDATE SET
+                        full_name = EXCLUDED.full_name,
+                        created_at = EXCLUDED.created_at
+                    """,
+                    int(clan["id"]),
+                    user_id,
+                    uname,
+                    self._now_iso(),
+                )
+                return (
+                    True,
+                    f"📨 <b>[{clan['tag']}] {clan['name']}</b> yopiq klan! "
+                    "Qo'shilish arizangiz klan sardoriga yuborildi.",
+                )
 
             await s.execute(
                 "INSERT INTO clan_members (user_id, clan_id, role, joined_at) VALUES (?, ?, 'member', ?)",
@@ -3227,6 +3435,7 @@ class Database:
             row = await s.fetchone(
                 """
                 SELECT c.id, c.name, c.tag, c.leader_id, c.score, c.wins, c.games_played, c.created_at,
+                       c.level, c.xp, c.treasury_coin, c.treasury_olmos, c.is_open,
                        (SELECT COUNT(*) FROM clan_members cm2 WHERE cm2.clan_id = c.id) AS member_count
                 FROM clan_members cm
                 JOIN clans c ON c.id = cm.clan_id
@@ -3246,6 +3455,11 @@ class Database:
             games_played=int(row["games_played"]),
             member_count=int(row["member_count"]),
             created_at=str(row["created_at"]),
+            level=max(1, int(row.get("level", 1) or 1)),
+            xp=max(0, int(row.get("xp", 0) or 0)),
+            treasury_coin=max(0, int(row.get("treasury_coin", 0) or 0)),
+            treasury_olmos=max(0, int(row.get("treasury_olmos", 0) or 0)),
+            is_open=bool(int(row.get("is_open", 1))),
         )
 
     async def get_clan_members(self, clan_id: int) -> List[Dict[str, Any]]:
@@ -3276,6 +3490,7 @@ class Database:
             rows = await s.fetchall(
                 """
                 SELECT c.id, c.name, c.tag, c.leader_id, c.score, c.wins, c.games_played, c.created_at,
+                       c.level, c.xp, c.treasury_coin, c.treasury_olmos, c.is_open,
                        (SELECT COUNT(*) FROM clan_members cm WHERE cm.clan_id = c.id) AS member_count
                 FROM clans c
                 ORDER BY c.score DESC, c.wins DESC, c.games_played DESC
@@ -3294,9 +3509,30 @@ class Database:
                 games_played=int(r["games_played"]),
                 member_count=int(r["member_count"]),
                 created_at=str(r["created_at"]),
+                level=max(1, int(r.get("level", 1) or 1)),
+                xp=max(0, int(r.get("xp", 0) or 0)),
+                treasury_coin=max(0, int(r.get("treasury_coin", 0) or 0)),
+                treasury_olmos=max(0, int(r.get("treasury_olmos", 0) or 0)),
+                is_open=bool(int(r.get("is_open", 1))),
             )
             for r in rows
         ]
+
+    @staticmethod
+    def _apply_clan_xp(level: int, xp: int, xp_gain: int) -> Tuple[int, int]:
+        cur_lvl = max(1, min(level, CLAN_MAX_LEVEL))
+        if cur_lvl >= CLAN_MAX_LEVEL:
+            return CLAN_MAX_LEVEL, 0
+        cur_xp = max(0, xp) + max(0, xp_gain)
+        while cur_lvl < CLAN_MAX_LEVEL:
+            req = clan_xp_for_next_level(cur_lvl)
+            if req is None or cur_xp < req:
+                break
+            cur_xp -= req
+            cur_lvl += 1
+        if cur_lvl >= CLAN_MAX_LEVEL:
+            return CLAN_MAX_LEVEL, 0
+        return cur_lvl, cur_xp
 
     async def record_clan_game_result(
         self,
@@ -3306,6 +3542,7 @@ class Database:
         kills: int = 0,
     ) -> None:
         score_delta = (10 if won else 2) + max(0, int(kills)) * 3
+        xp_delta = (25 if won else 8) + max(0, int(kills)) * 5
         win_inc = 1 if won else 0
         async with self._session(write=True) as s:
             mem = await s.fetchone(
@@ -3314,16 +3551,177 @@ class Database:
             )
             if mem is None:
                 return
+            cid = int(mem["clan_id"])
+            crow = await s.fetchone("SELECT level, xp FROM clans WHERE id = ?", cid)
+            new_lvl, new_xp = self._apply_clan_xp(
+                int(crow["level"]) if crow else 1,
+                int(crow["xp"]) if crow else 0,
+                xp_delta,
+            )
             await s.execute(
                 """
                 UPDATE clans
-                SET score = score + ?, wins = wins + ?, games_played = games_played + 1
+                SET score = score + ?, wins = wins + ?, games_played = games_played + 1,
+                    level = ?, xp = ?
                 WHERE id = ?
                 """,
                 score_delta,
                 win_inc,
-                int(mem["clan_id"]),
+                new_lvl,
+                new_xp,
+                cid,
             )
+
+    async def set_clan_open(self, leader_id: int, is_open: bool) -> Tuple[bool, str]:
+        async with self._session(write=True) as s:
+            lead = await s.fetchone(
+                "SELECT clan_id, role FROM clan_members WHERE user_id = ?",
+                leader_id,
+            )
+            if lead is None or str(lead["role"]) != "leader":
+                return False, "❌ Faqat klan sardori klan holatini o'zgartira oladi."
+            await s.execute(
+                "UPDATE clans SET is_open = ? WHERE id = ?",
+                1 if is_open else 0,
+                int(lead["clan_id"]),
+            )
+        return True, (
+            "🔓 Klan <b>Ochiq</b> qilindi — hamma darhol qo'shila oladi."
+            if is_open
+            else "🔒 Klan <b>Yopiq (Ariza bilan)</b> qilindi — qo'shilish uchun sardor tasdig'i kerak."
+        )
+
+    async def list_clan_requests(self, clan_id: int) -> List[Dict[str, Any]]:
+        async with self._session() as s:
+            rows = await s.fetchall(
+                """
+                SELECT user_id, full_name, created_at
+                FROM clan_requests
+                WHERE clan_id = ?
+                ORDER BY created_at ASC
+                """,
+                clan_id,
+            )
+        return [
+            {
+                "user_id": int(r["user_id"]),
+                "full_name": str(r["full_name"]),
+                "created_at": str(r["created_at"]),
+            }
+            for r in rows
+        ]
+
+    async def approve_clan_request(self, leader_id: int, target_id: int) -> Tuple[bool, str]:
+        async with self._session(write=True) as s:
+            lead = await s.fetchone(
+                "SELECT clan_id, role FROM clan_members WHERE user_id = ?",
+                leader_id,
+            )
+            if lead is None or str(lead["role"]) != "leader":
+                return False, "❌ Faqat klan sardori arizalarni tasdiqlay oladi."
+            cid = int(lead["clan_id"])
+            req = await s.fetchone(
+                "SELECT user_id, full_name FROM clan_requests WHERE clan_id = ? AND user_id = ?",
+                cid,
+                target_id,
+            )
+            if req is None:
+                return False, "❌ Ariza topilmadi."
+            already = await s.fetchone("SELECT clan_id FROM clan_members WHERE user_id = ?", target_id)
+            if already is not None:
+                await s.execute("DELETE FROM clan_requests WHERE clan_id = ? AND user_id = ?", cid, target_id)
+                return False, "⚠️ Bu o'yinchi allaqachon boshqa klanga kirib bo'lgan."
+            clan = await s.fetchone("SELECT level, name, tag FROM clans WHERE id = ?", cid)
+            max_mem = clan_max_members_for_level(int(clan["level"]) if clan else 1)
+            cnt_row = await s.fetchone("SELECT COUNT(*) AS cnt FROM clan_members WHERE clan_id = ?", cid)
+            if cnt_row and int(cnt_row["cnt"]) >= max_mem:
+                return False, f"❌ Klan to'lgan ({max_mem}/{max_mem})."
+            await s.execute(
+                "INSERT INTO clan_members (user_id, clan_id, role, joined_at) VALUES (?, ?, 'member', ?)",
+                target_id,
+                cid,
+                self._now_iso(),
+            )
+            await s.execute("DELETE FROM clan_requests WHERE user_id = ?", target_id)
+            return True, f"✅ <b>{req['full_name']}</b> klanga qabul qilindi!"
+
+    async def reject_clan_request(self, leader_id: int, target_id: int) -> Tuple[bool, str]:
+        async with self._session(write=True) as s:
+            lead = await s.fetchone(
+                "SELECT clan_id, role FROM clan_members WHERE user_id = ?",
+                leader_id,
+            )
+            if lead is None or str(lead["role"]) != "leader":
+                return False, "❌ Faqat klan sardori arizalarni rad eta oladi."
+            await s.execute(
+                "DELETE FROM clan_requests WHERE clan_id = ? AND user_id = ?",
+                int(lead["clan_id"]),
+                target_id,
+            )
+        return True, "❌ Ariza rad etildi."
+
+    async def deposit_clan_treasury(
+        self,
+        user_id: int,
+        currency: str,
+        amount: int,
+    ) -> Tuple[bool, str]:
+        if currency not in ("xon_coin", "olmos") or amount <= 0:
+            return False, "❌ Noto'g'ri valyuta yoki miqdor."
+        async with self._session(write=True) as s:
+            mem = await s.fetchone("SELECT clan_id FROM clan_members WHERE user_id = ?", user_id)
+            if mem is None:
+                return False, "❌ Siz hech qaysi klanda emassiz."
+            cid = int(mem["clan_id"])
+            urow = await s.fetchone("SELECT xon_coin, olmos FROM users WHERE user_id = ?", user_id)
+            if urow is None or int(urow[currency]) < amount:
+                lbl = "💵 Xon Coin" if currency == "xon_coin" else "💎 Olmos"
+                return False, f"❌ Hisobingizda yetarli {lbl} yo'q."
+            if currency == "xon_coin":
+                await s.execute("UPDATE users SET xon_coin = xon_coin - ? WHERE user_id = ?", amount, user_id)
+                await s.execute("UPDATE clans SET treasury_coin = treasury_coin + ? WHERE id = ?", amount, cid)
+            else:
+                await s.execute("UPDATE users SET olmos = olmos - ? WHERE user_id = ?", amount, user_id)
+                await s.execute("UPDATE clans SET treasury_olmos = treasury_olmos + ? WHERE id = ?", amount, cid)
+            await self._log_tx(s, user_id, currency, -amount, f"clan_deposit:{cid}")
+        lbl = "💵 Xon Coin" if currency == "xon_coin" else "💎 Olmos"
+        return True, f"✅ Klan xazinasiga <b>{amount:,} {lbl}</b> qo'shildi!"
+
+    async def payout_clan_treasury(
+        self,
+        leader_id: int,
+        target_id: int,
+        currency: str,
+        amount: int,
+    ) -> Tuple[bool, str]:
+        if currency not in ("xon_coin", "olmos") or amount <= 0:
+            return False, "❌ Noto'g'ri valyuta yoki miqdor."
+        async with self._session(write=True) as s:
+            lead = await s.fetchone("SELECT clan_id, role FROM clan_members WHERE user_id = ?", leader_id)
+            if lead is None or str(lead["role"]) != "leader":
+                return False, "❌ Faqat klan sardori xazinadan mukofot bera oladi."
+            cid = int(lead["clan_id"])
+            tmem = await s.fetchone(
+                "SELECT user_id FROM clan_members WHERE clan_id = ? AND user_id = ?",
+                cid,
+                target_id,
+            )
+            if tmem is None:
+                return False, "❌ Bu o'yinchi sizning klaningizda emas."
+            crow = await s.fetchone("SELECT treasury_coin, treasury_olmos FROM clans WHERE id = ?", cid)
+            col = "treasury_coin" if currency == "xon_coin" else "treasury_olmos"
+            if crow is None or int(crow[col]) < amount:
+                lbl = "💵 Xon Coin" if currency == "xon_coin" else "💎 Olmos"
+                return False, f"❌ Klan xazinasida yetarli {lbl} yo'q."
+            if currency == "xon_coin":
+                await s.execute("UPDATE clans SET treasury_coin = treasury_coin - ? WHERE id = ?", amount, cid)
+                await s.execute("UPDATE users SET xon_coin = xon_coin + ? WHERE user_id = ?", amount, target_id)
+            else:
+                await s.execute("UPDATE clans SET treasury_olmos = treasury_olmos - ? WHERE id = ?", amount, cid)
+                await s.execute("UPDATE users SET olmos = olmos + ? WHERE user_id = ?", amount, target_id)
+            await self._log_tx(s, target_id, currency, amount, f"clan_payout:{cid}")
+        lbl = "💵 Xon Coin" if currency == "xon_coin" else "💎 Olmos"
+        return True, f"✅ Klan xazinasidan <b>{amount:,} {lbl}</b> mukofot berildi!"
 
     # ---------------- ADMIN CONFIGURABLE CUSTOM PRICES ----------------
 
@@ -3654,20 +4052,46 @@ class Database:
                     kills,
                 )
 
-                # 4. Update clan score if player belongs to a clan
+                # 4. Update clan score & XP if player belongs to a clan
                 mem = await s.fetchone("SELECT clan_id FROM clan_members WHERE user_id = ?", uid)
                 if mem is not None:
+                    cid = int(mem["clan_id"])
                     score_delta = (10 if won else 2) + kills * 3
+                    xp_delta = (25 if won else 8) + kills * 5
+                    crow = await s.fetchone("SELECT level, xp FROM clans WHERE id = ?", cid)
+                    new_clvl, new_cxp = self._apply_clan_xp(
+                        int(crow["level"]) if crow else 1,
+                        int(crow["xp"]) if crow else 0,
+                        xp_delta,
+                    )
                     await s.execute(
                         """
                         UPDATE clans
-                        SET score = score + ?, wins = wins + ?, games_played = games_played + 1
+                        SET score = score + ?, wins = wins + ?, games_played = games_played + 1,
+                            level = ?, xp = ?
                         WHERE id = ?
                         """,
                         score_delta,
                         win_inc,
-                        int(mem["clan_id"]),
+                        new_clvl,
+                        new_cxp,
+                        cid,
                     )
+
+                # 4b. Record time-windowed activity log (powers Daily/Weekly/Monthly TOP)
+                act_points = (10 if won else 2) + kills * 3
+                await s.execute(
+                    """
+                    INSERT INTO activity_logs (user_id, chat_id, points, won, kills, created_at)
+                    VALUES (?, ?, ?, ?, ?, ?)
+                    """,
+                    uid,
+                    chat_id,
+                    act_points,
+                    win_inc,
+                    kills,
+                    self._now_iso(),
+                )
 
                 # 5. Award Hero XP from playing the game & auto-level up!
                 hero_id = item.get("hero_id")
@@ -3702,3 +4126,366 @@ class Database:
                             hero_xp_map[uid] = (xp_gain, new_lvl, new_xp, next_req, leveled)
 
         return balances, ref_notifications, hero_xp_map
+
+    # ---------------- 2X EVENT TOGGLE ----------------
+
+    async def is_double_event(self) -> bool:
+        if self._cache_double_event is not None:
+            return self._cache_double_event
+        async with self._session() as s:
+            row = await s.fetchone("SELECT value FROM bot_settings WHERE key = ?", "double_event")
+        val = bool(row and str(row["value"]) == "1")
+        self._cache_double_event = val
+        return val
+
+    async def set_double_event(self, enabled: bool) -> bool:
+        async with self._session(write=True) as s:
+            await s.execute(
+                """
+                INSERT INTO bot_settings (key, value) VALUES (?, ?)
+                ON CONFLICT(key) DO UPDATE SET value = EXCLUDED.value
+                """,
+                "double_event",
+                "1" if enabled else "0",
+            )
+        self._cache_double_event = enabled
+        return enabled
+
+    # ---------------- ROLE SHOP (NEXT-GAME GUARANTEED ROLE) ----------------
+
+    async def get_role_price(self, role_value: str) -> Tuple[int, int]:
+        from bot.models.roles import ROLE_SHOP_CATALOG, RoleId
+
+        try:
+            rid = RoleId(role_value)
+        except ValueError:
+            return 0, 0
+        default = ROLE_SHOP_CATALOG.get(rid)
+        if default is None:
+            return 0, 0
+        data = await self._load_custom_prices()
+        override = (data.get("roles") or {}).get(role_value)
+        if isinstance(override, list) and len(override) == 2:
+            return max(0, int(override[0])), max(0, int(override[1]))
+        return default
+
+    async def get_all_role_prices(self) -> Dict[str, Tuple[int, int]]:
+        from bot.models.roles import ROLE_SHOP_CATALOG
+
+        data = await self._load_custom_prices()
+        ov = data.get("roles") or {}
+        result: Dict[str, Tuple[int, int]] = {}
+        for rid, default in ROLE_SHOP_CATALOG.items():
+            entry = ov.get(rid.value)
+            if isinstance(entry, list) and len(entry) == 2:
+                result[rid.value] = (max(0, int(entry[0])), max(0, int(entry[1])))
+            else:
+                result[rid.value] = default
+        return result
+
+    async def set_role_price(self, role_value: str, *, coin: int = 0, olmos: int = 0) -> Tuple[int, int]:
+        from bot.models.roles import ROLE_SHOP_CATALOG, RoleId
+
+        try:
+            rid = RoleId(role_value)
+        except ValueError as exc:
+            raise ValueError("Rol topilmadi.") from exc
+        if rid not in ROLE_SHOP_CATALOG:
+            raise ValueError("Bu rol do'konda mavjud emas.")
+        c, o = max(0, int(coin)), max(0, int(olmos))
+        if c == 0 and o == 0:
+            raise ValueError("Narx 0 dan katta bo'lishi kerak.")
+        data = dict(await self._load_custom_prices())
+        roles_map = dict(data.get("roles") or {})
+        roles_map[role_value] = [c, o]
+        data["roles"] = roles_map
+        await self._save_custom_prices(data)
+        return c, o
+
+    async def buy_role(self, user_id: int, role_value: str) -> Tuple[bool, str]:
+        from bot.models.roles import ROLE_SHOP_CATALOG, ROLES, RoleId
+
+        try:
+            rid = RoleId(role_value)
+        except ValueError:
+            return False, "❌ Bunday rol topilmadi."
+        if rid not in ROLE_SHOP_CATALOG:
+            return False, "❌ Bu rolni sotib olib bo'lmaydi."
+
+        p_coin, p_olmos = await self.get_role_price(role_value)
+        role = ROLES[rid]
+        async with self._session(write=True) as s:
+            user = await s.fetchone(
+                "SELECT xon_coin, olmos, queued_role FROM users WHERE user_id = ?",
+                user_id,
+            )
+            if user is None:
+                return False, "❌ Profil topilmadi."
+            if user.get("queued_role"):
+                prev = str(user["queued_role"])
+                try:
+                    prev_lbl = ROLES[RoleId(prev)].label
+                except ValueError:
+                    prev_lbl = prev
+                return (
+                    False,
+                    f"⚠️ Sizda allaqachon keyingi o'yin uchun <b>{prev_lbl}</b> roli band qilingan!",
+                )
+            if int(user["xon_coin"]) < p_coin:
+                return False, f"❌ Yetarli 💵 Xon Coin yo'q! Kerak: {p_coin:,}."
+            if int(user["olmos"]) < p_olmos:
+                return False, f"❌ Yetarli 💎 Olmos yo'q! Kerak: {p_olmos:,}."
+            await s.execute(
+                "UPDATE users SET xon_coin = xon_coin - ?, olmos = olmos - ?, queued_role = ? WHERE user_id = ?",
+                p_coin,
+                p_olmos,
+                role_value,
+                user_id,
+            )
+            await self._log_tx(s, user_id, "xon_coin", -p_coin, f"buy_role:{role_value}")
+            await self._log_tx(s, user_id, "olmos", -p_olmos, f"buy_role:{role_value}")
+        return True, f"✅ <b>{role.label}</b> roli keyingi o'yiningiz uchun band qilindi!"
+
+    async def get_queued_roles_for_users(self, user_ids: List[int]) -> Dict[int, str]:
+        unique_ids = sorted({int(uid) for uid in user_ids})
+        if not unique_ids:
+            return {}
+        placeholders = ", ".join("?" for _ in unique_ids)
+        async with self._session() as s:
+            rows = await s.fetchall(
+                f"SELECT user_id, queued_role FROM users WHERE user_id IN ({placeholders}) AND queued_role IS NOT NULL AND queued_role <> ''",
+                *unique_ids,
+            )
+        return {int(r["user_id"]): str(r["queued_role"]) for r in rows}
+
+    async def clear_queued_role(self, user_id: int) -> None:
+        async with self._session(write=True) as s:
+            await s.execute("UPDATE users SET queued_role = NULL WHERE user_id = ?", user_id)
+
+    # ---------------- VIP BADGE & PRE-SET LAST WORDS ----------------
+
+    async def set_vip_badge(self, user_id: int, badge: str) -> Tuple[bool, str]:
+        if badge not in VIP_BADGES:
+            return False, "❌ Noto'g'ri VIP nishon."
+        user = await self.get_user(user_id)
+        if user is None:
+            return False, "❌ Profil topilmadi."
+        if not user.is_vip:
+            return False, "👑 Maxsus nishon tanlash faqat <b>VIP</b> foydalanuvchilar uchun!"
+        async with self._session(write=True) as s:
+            await s.execute("UPDATE users SET vip_badge = ? WHERE user_id = ?", badge, user_id)
+        return True, f"✅ VIP nishoningiz yangilandi: <b>{badge}</b>"
+
+    async def set_last_words(self, user_id: int, text: str) -> Tuple[bool, str]:
+        clean = " ".join((text or "").strip().split())[:160]
+        async with self._session(write=True) as s:
+            await s.execute("UPDATE users SET last_words = ? WHERE user_id = ?", clean, user_id)
+        if not clean:
+            return True, "🗑️ Saqlangan so'nggi so'zingiz tozalandi."
+        return True, f"✅ So'nggi so'zingiz saqlandi:\n<blockquote><i>«{clean}»</i></blockquote>"
+
+    # ---------------- TIME-WINDOWED LEADERBOARDS (1/7/30 DAYS) ----------------
+
+    async def get_period_leaderboard(self, days: int, limit: int = 10) -> List[Dict[str, Any]]:
+        since_iso = (dt.datetime.now(dt.timezone.utc) - dt.timedelta(days=max(1, days))).isoformat()
+        async with self._session() as s:
+            rows = await s.fetchall(
+                """
+                SELECT a.user_id,
+                       COALESCE(u.full_name, 'Player') AS full_name,
+                       SUM(a.points) AS points,
+                       SUM(a.won) AS wins,
+                       SUM(a.kills) AS kills,
+                       COUNT(*) AS games
+                FROM activity_logs a
+                LEFT JOIN users u ON u.user_id = a.user_id
+                WHERE a.created_at >= ?
+                GROUP BY a.user_id, u.full_name
+                ORDER BY points DESC, wins DESC, kills DESC
+                LIMIT ?
+                """,
+                since_iso,
+                limit,
+            )
+        return [
+            {
+                "user_id": int(r["user_id"]),
+                "full_name": str(r["full_name"]),
+                "points": int(r["points"] or 0),
+                "wins": int(r["wins"] or 0),
+                "kills": int(r["kills"] or 0),
+                "games": int(r["games"] or 0),
+            }
+            for r in rows
+        ]
+
+    # ---------------- SUB-ADMINS ----------------
+
+    async def get_sub_admin_ids(self) -> Set[int]:
+        if self._cache_sub_admins is not None:
+            return set(self._cache_sub_admins)
+        async with self._session() as s:
+            rows = await s.fetchall("SELECT user_id FROM sub_admins")
+        ids = {int(r["user_id"]) for r in rows}
+        self._cache_sub_admins = set(ids)
+        return ids
+
+    async def is_sub_admin(self, user_id: int) -> bool:
+        return user_id in await self.get_sub_admin_ids()
+
+    async def list_sub_admins(self) -> List[Dict[str, Any]]:
+        async with self._session() as s:
+            rows = await s.fetchall(
+                """
+                SELECT sa.user_id, sa.added_by, sa.permissions, sa.created_at,
+                       COALESCE(u.full_name, 'Admin') AS full_name, u.username
+                FROM sub_admins sa
+                LEFT JOIN users u ON u.user_id = sa.user_id
+                ORDER BY sa.created_at ASC
+                """
+            )
+        return [
+            {
+                "user_id": int(r["user_id"]),
+                "added_by": int(r["added_by"]),
+                "permissions": str(r["permissions"]),
+                "created_at": str(r["created_at"]),
+                "full_name": str(r["full_name"]),
+                "username": r["username"],
+            }
+            for r in rows
+        ]
+
+    async def add_sub_admin(self, user_id: int, added_by: int, permissions: str = "all") -> None:
+        async with self._session(write=True) as s:
+            await s.execute(
+                """
+                INSERT INTO sub_admins (user_id, added_by, permissions, created_at)
+                VALUES (?, ?, ?, ?)
+                ON CONFLICT(user_id) DO UPDATE SET permissions = EXCLUDED.permissions, added_by = EXCLUDED.added_by
+                """,
+                user_id,
+                added_by,
+                permissions,
+                self._now_iso(),
+            )
+        self._cache_sub_admins = None
+
+    async def remove_sub_admin(self, user_id: int) -> bool:
+        async with self._session(write=True) as s:
+            row = await s.fetchone("SELECT user_id FROM sub_admins WHERE user_id = ?", user_id)
+            if row is None:
+                return False
+            await s.execute("DELETE FROM sub_admins WHERE user_id = ?", user_id)
+        self._cache_sub_admins = None
+        return True
+
+    # ---------------- ADMIN LOG CHAT, SEGMENTED BROADCAST, RECOVERY & MONITORING ----------------
+
+    async def get_admin_log_chat(self) -> Optional[int]:
+        if self._cache_admin_log_chat is not None:
+            return self._cache_admin_log_chat[1]
+        async with self._session() as s:
+            row = await s.fetchone("SELECT value FROM bot_settings WHERE key = ?", "admin_log_chat")
+        val: Optional[int] = None
+        if row and row["value"]:
+            try:
+                val = int(str(row["value"]).strip())
+            except ValueError:
+                val = None
+        self._cache_admin_log_chat = (True, val)
+        return val
+
+    async def set_admin_log_chat(self, chat_id: Optional[int]) -> Optional[int]:
+        raw = str(chat_id) if chat_id is not None else ""
+        async with self._session(write=True) as s:
+            await s.execute(
+                """
+                INSERT INTO bot_settings (key, value) VALUES (?, ?)
+                ON CONFLICT(key) DO UPDATE SET value = EXCLUDED.value
+                """,
+                "admin_log_chat",
+                raw,
+            )
+        self._cache_admin_log_chat = (True, chat_id)
+        return chat_id
+
+    async def set_active_game_chats(self, chat_ids: List[int]) -> None:
+        payload = json.dumps(sorted({int(c) for c in chat_ids}))
+        async with self._session(write=True) as s:
+            await s.execute(
+                """
+                INSERT INTO bot_settings (key, value) VALUES (?, ?)
+                ON CONFLICT(key) DO UPDATE SET value = EXCLUDED.value
+                """,
+                "active_game_chats",
+                payload,
+            )
+
+    async def pop_interrupted_game_chats(self) -> List[int]:
+        """Read and clear any game chat_ids left active before an unexpected restart."""
+        async with self._session(write=True) as s:
+            row = await s.fetchone("SELECT value FROM bot_settings WHERE key = ?", "active_game_chats")
+            await s.execute(
+                """
+                INSERT INTO bot_settings (key, value) VALUES (?, ?)
+                ON CONFLICT(key) DO UPDATE SET value = EXCLUDED.value
+                """,
+                "active_game_chats",
+                "[]",
+            )
+        if not row or not row["value"]:
+            return []
+        try:
+            parsed = json.loads(str(row["value"]))
+            return [int(x) for x in parsed if isinstance(x, int)]
+        except (ValueError, TypeError):
+            return []
+
+    async def get_all_group_chat_ids(self) -> List[int]:
+        async with self._session() as s:
+            rows = await s.fetchall(
+                """
+                SELECT chat_id FROM group_settings WHERE chat_id < 0
+                UNION
+                SELECT DISTINCT chat_id FROM group_members WHERE chat_id < 0
+                UNION
+                SELECT DISTINCT chat_id FROM group_stats WHERE chat_id < 0
+                """
+            )
+        return sorted({int(r["chat_id"]) for r in rows})
+
+    async def get_audit_csv_rows(self, limit: int = 500) -> List[Dict[str, Any]]:
+        async with self._session() as s:
+            rows = await s.fetchall(
+                """
+                SELECT id, admin_id, action, target, details, created_at
+                FROM admin_audit_logs
+                ORDER BY id DESC
+                LIMIT ?
+                """,
+                limit,
+            )
+        return [dict(r) for r in rows]
+
+    async def get_olmos_tx_csv_rows(self, limit: int = 500) -> List[Dict[str, Any]]:
+        async with self._session() as s:
+            rows = await s.fetchall(
+                """
+                SELECT t.id, t.user_id, COALESCE(u.full_name, '') AS full_name,
+                       t.currency, t.amount, t.reason, t.created_at
+                FROM transactions t
+                LEFT JOIN users u ON u.user_id = t.user_id
+                WHERE t.currency = 'olmos'
+                ORDER BY t.id DESC
+                LIMIT ?
+                """,
+                limit,
+            )
+        return [dict(r) for r in rows]
+
+    async def ping_ms(self) -> float:
+        t0 = time.perf_counter()
+        async with self._session() as s:
+            await s.fetchone("SELECT 1 AS ok")
+        return (time.perf_counter() - t0) * 1000.0

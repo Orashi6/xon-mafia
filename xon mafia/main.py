@@ -39,27 +39,33 @@ async def set_bot_commands(bot: Bot, admin_ids: set[int]) -> None:
         BotCommand(command="tag", description="Guruh a'zolarini o'yinga chaqirish"),
         BotCommand(command="startgame", description="O'yinni darhol boshlash"),
         BotCommand(command="extend", description="Ro'yxat vaqtini +30s uzaytirish"),
-        BotCommand(command="players", description="Tirik o'yinchilar ro'yxati"),
+        BotCommand(command="players", description="Shahar o'yinchilari ro'yxati"),
+        BotCommand(command="tep", description="AFK o'yinchini o'yindan chetlatish (admin)"),
+        BotCommand(command="lastwords", description="Oldindan so'nggi so'z saqlash"),
         BotCommand(command="settings", description="Guruh sozlamalari (adminlar)"),
         BotCommand(command="stopgame", description="O'yinni to'xtatish"),
         BotCommand(command="profile", description="Mening profilim va balansim"),
-        BotCommand(command="money", description="Balans / Xon Coin berish"),
-        BotCommand(command="give", description="Guruhda Xon Coin yoki Olmos berish"),
-        BotCommand(command="drop", description="Guruhda Coin/Olmos tarqatish"),
-        BotCommand(command="characters", description="Barcha rollar va geroylar"),
+        BotCommand(command="money", description="Hamyon / Xon Coin berish (/money 500)"),
+        BotCommand(command="give", description="Olmos berish (/give 5)"),
+        BotCommand(command="drop", description="Guruhda Coin / Olmos tarqatish"),
+        BotCommand(command="shop", description="Buyuk Xon do'koni"),
+        BotCommand(command="roleshop", description="Keyingi o'yinga aniq rol sotib olish"),
+        BotCommand(command="heroes", description="Mening geroyim (Buyuk Xon)"),
         BotCommand(command="case", description="Sandiqlar ochish"),
-        BotCommand(command="promo", description="Promokod faollashtirish"),
-        BotCommand(command="ref", description="Do'st taklif qilish bonusi"),
-        BotCommand(command="shop", description="Geroylar do'koni"),
-        BotCommand(command="heroes", description="Mening geroylarim"),
         BotCommand(command="buy", description="Olmos / VIP sotib olish (Stars)"),
-        BotCommand(command="top", description="Eng kuchli o'yinchilar"),
+        BotCommand(command="promo", description="Promokod faollashtirish"),
+        BotCommand(command="ref", description="Do'st taklif qilish mukofoti"),
+        BotCommand(command="characters", description="Barcha rollar va Buyuk Xon"),
+        BotCommand(command="top", description="Eng kuchli o'yinchilar (Top 10)"),
         BotCommand(command="gtop", description="Guruh reytingi (Top 10)"),
         BotCommand(command="clan", description="Mening klanim / Klan yaratish"),
         BotCommand(command="clantop", description="Eng kuchli klanlar (Top 10)"),
         BotCommand(command="para", description="Para (juftlik) taklif qilish"),
         BotCommand(command="mypara", description="Mening param"),
         BotCommand(command="unpara", description="Paradan ajralish"),
+        BotCommand(command="info", description="Foydalanuvchi ma'lumotlari"),
+        BotCommand(command="setnight", description="Guruh tun rasmini o'rnatish"),
+        BotCommand(command="setday", description="Guruh kun rasmini o'rnatish"),
         BotCommand(command="rules", description="O'yin qoidalari"),
     ]
     await bot.set_my_commands(commands)
@@ -68,10 +74,14 @@ async def set_bot_commands(bot: Bot, admin_ids: set[int]) -> None:
         BotCommand(command="admin", description="Admin panel"),
         BotCommand(command="broadcast", description="Barchaga xabar yuborish"),
         BotCommand(command="maintenance", description="Texnik ishlar rejimi"),
-        BotCommand(command="add_promo", description="Promokod yaratish"),
         BotCommand(command="user", description="User profilini boshqarish"),
+        BotCommand(command="add_promo", description="Promokod yaratish"),
         BotCommand(command="set_welcome", description="Welcome bonus sozlash"),
-        BotCommand(command="set_stars", description="Stars narxini sozlash"),
+        BotCommand(command="set_rate", description="Olmos ayirboshlash kursini sozlash"),
+        BotCommand(command="set_stars", description="Stars paketini sozlash"),
+        BotCommand(command="set_vip_price", description="VIP narxini sozlash"),
+        BotCommand(command="set_night_media", description="Global tun rasmini o'rnatish"),
+        BotCommand(command="set_day_media", description="Global kun rasmini o'rnatish"),
         BotCommand(command="add_channel", description="Majburiy kanal qo'shish"),
     ] + commands
     for admin_id in admin_ids:
@@ -159,6 +169,9 @@ async def run() -> None:
     dp.include_router(game_group_router)
 
     await set_bot_commands(bot, config.admin_ids)
+    recovered = await game_manager.recover_interrupted_games()
+    if recovered:
+        logging.info("Restart recovery notified %d group(s): %s", len(recovered), recovered)
     logging.info("Admin IDs: %s", sorted(config.admin_ids))
     logging.info("Xon Mafia bot ishga tushdi: @%s", game_manager.bot_username)
 

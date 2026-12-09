@@ -15,6 +15,7 @@ from bot.keyboards.builders import (
     item_shop_kb,
     my_hero_detail_kb,
     my_heroes_kb,
+    role_shop_kb,
 )
 from bot.models.heroes import (
     MAX_HERO_LEVEL,
@@ -25,6 +26,7 @@ from bot.models.heroes import (
     render_xp_bar,
 )
 from bot.models.items import list_items
+from bot.models.roles import ROLES, RoleId
 
 router = Router(name="shop")
 
@@ -286,4 +288,63 @@ async def cb_item_buy(cb: CallbackQuery, db: Database) -> None:
     ok, msg = await db.buy_item(cb.from_user.id, item_id, qty=1)
     await cb.answer(msg, show_alert=not ok)
     text, kb = await _item_shop_view(db, cb.from_user.id)
+    await _safe_edit(cb, text, reply_markup=kb)
+
+
+# ---------------- ROLE SHOP (BUY SPECIFIC ROLE FOR NEXT GAME) ----------------
+
+async def _role_shop_view(db: Database, user_id: int):
+    user, role_prices = await asyncio.gather(
+        db.get_user(user_id),
+        db.get_all_role_prices(),
+    )
+    assert user is not None
+    queued_line = ""
+    if user.queued_role:
+        try:
+            r_lbl = ROLES[RoleId(user.queued_role)].label
+        except ValueError:
+            r_lbl = user.queued_role
+        queued_line = f"\n✅ <b>Band qilingan rol:</b> {r_lbl} <i>(keyingi o'yinda avtomatik beriladi)</i>\n"
+
+    text = (
+        "🎭 <b>ROLLAR DO'KONI</b>\n\n"
+        f"💳 Balans: <b>{user.xon_coin:,} 💵</b>  ·  <b>{user.olmos:,} 💎</b>\n"
+        f"{queued_line}\n"
+        "<blockquote>"
+        "Keyingi o'yiningizda kafolatlangan maxsus rol olish uchun rolni tanlang.\n"
+        "<i>Agar guruhda bu rol o'chirilgan bo'lsa, band saqlanib qoladi va keyingi mos o'yinda beriladi.</i>"
+        "</blockquote>"
+    )
+    return text, role_shop_kb(role_prices, queued_role=user.queued_role)
+
+
+@router.message(Command("roleshop"))
+async def cmd_role_shop(message: Message, db: Database) -> None:
+    if message.from_user is None:
+        return
+    await db.ensure_user(
+        message.from_user.id,
+        message.from_user.full_name,
+        message.from_user.username,
+    )
+    text, kb = await _role_shop_view(db, message.from_user.id)
+    await message.answer(text, parse_mode="HTML", reply_markup=kb)
+
+
+@router.callback_query(F.data == "menu:role_shop")
+async def cb_role_shop(cb: CallbackQuery, db: Database) -> None:
+    await db.ensure_user(cb.from_user.id, cb.from_user.full_name, cb.from_user.username)
+    text, kb = await _role_shop_view(db, cb.from_user.id)
+    await _safe_edit(cb, text, reply_markup=kb)
+    await cb.answer()
+
+
+@router.callback_query(F.data.startswith("rshop:buy:"))
+async def cb_role_shop_buy(cb: CallbackQuery, db: Database) -> None:
+    role_val = (cb.data or "").split(":")[2]
+    await db.ensure_user(cb.from_user.id, cb.from_user.full_name, cb.from_user.username)
+    ok, msg = await db.buy_role(cb.from_user.id, role_val)
+    await cb.answer(msg.replace("<b>", "").replace("</b>", ""), show_alert=True)
+    text, kb = await _role_shop_view(db, cb.from_user.id)
     await _safe_edit(cb, text, reply_markup=kb)

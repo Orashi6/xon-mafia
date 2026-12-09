@@ -21,20 +21,25 @@ def _run(coro):
 
 
 def test_parse_currency_transfer_all_group_formats():
-    # Reply formats
-    assert parse_currency_transfer(["500"], has_reply=True) == (None, "xon_coin", 500)
-    assert parse_currency_transfer(["coin", "250"], has_reply=True) == (None, "xon_coin", 250)
-    assert parse_currency_transfer(["250", "coin"], has_reply=True) == (None, "xon_coin", 250)
-    assert parse_currency_transfer(["olmos", "10"], has_reply=True) == (None, "olmos", 10)
-    assert parse_currency_transfer(["10", "olmos"], has_reply=True) == (None, "olmos", 10)
+    # /money default -> xon_coin
+    assert parse_currency_transfer(["500"], has_reply=True, default_currency="xon_coin") == (None, "xon_coin", 500)
+    assert parse_currency_transfer(["@ali", "500"], has_reply=False, default_currency="xon_coin") == ("@ali", "xon_coin", 500)
 
-    # Direct @username / ID formats
-    assert parse_currency_transfer(["@ali", "500"], has_reply=False) == ("@ali", "xon_coin", 500)
-    assert parse_currency_transfer(["@ali", "coin", "500"], has_reply=False) == ("@ali", "xon_coin", 500)
-    assert parse_currency_transfer(["@ali", "500", "coin"], has_reply=False) == ("@ali", "xon_coin", 500)
-    assert parse_currency_transfer(["@ali", "olmos", "7"], has_reply=False) == ("@ali", "olmos", 7)
-    assert parse_currency_transfer(["@ali", "7", "olmos"], has_reply=False) == ("@ali", "olmos", 7)
-    assert parse_currency_transfer(["12345", "olmos", "3"], has_reply=False) == ("12345", "olmos", 3)
+    # /give default -> olmos
+    assert parse_currency_transfer(["5"], has_reply=True, default_currency="olmos") == (None, "olmos", 5)
+    assert parse_currency_transfer(["@ali", "5"], has_reply=False, default_currency="olmos") == ("@ali", "olmos", 5)
+    assert parse_currency_transfer(["12345", "3"], has_reply=False, default_currency="olmos") == ("12345", "olmos", 3)
+
+    # Explicit currency overrides still work for both commands
+    assert parse_currency_transfer(["coin", "250"], has_reply=True, default_currency="olmos") == (None, "xon_coin", 250)
+    assert parse_currency_transfer(["250", "coin"], has_reply=True, default_currency="olmos") == (None, "xon_coin", 250)
+    assert parse_currency_transfer(["olmos", "10"], has_reply=True, default_currency="xon_coin") == (None, "olmos", 10)
+    assert parse_currency_transfer(["10", "olmos"], has_reply=True, default_currency="xon_coin") == (None, "olmos", 10)
+    assert parse_currency_transfer(["@ali", "coin", "500"], has_reply=False, default_currency="olmos") == ("@ali", "xon_coin", 500)
+    assert parse_currency_transfer(["@ali", "500", "coin"], has_reply=False, default_currency="olmos") == ("@ali", "xon_coin", 500)
+    assert parse_currency_transfer(["@ali", "olmos", "7"], has_reply=False, default_currency="xon_coin") == ("@ali", "olmos", 7)
+    assert parse_currency_transfer(["@ali", "7", "olmos"], has_reply=False, default_currency="xon_coin") == ("@ali", "olmos", 7)
+    assert parse_currency_transfer(["12345", "olmos", "3"], has_reply=False, default_currency="xon_coin") == ("12345", "olmos", 3)
 
     # Non-transfer / invalid
     assert parse_currency_transfer([], has_reply=True) is None

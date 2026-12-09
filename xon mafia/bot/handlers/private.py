@@ -10,15 +10,18 @@ from aiogram.filters import Command, CommandObject, CommandStart
 from aiogram.types import CallbackQuery, Message
 
 from bot.config import Config
-from bot.database import Database
+from bot.database import VIP_BADGES, Database
 from bot.game.engine import GameManager
 from bot.keyboards.builders import (
     back_home_kb,
     exchange_kb,
     leaderboard_kb,
     main_menu_kb,
+    profile_kb,
+    vip_badge_picker_kb,
 )
 from bot.models.items import get_item
+from bot.models.roles import ROLES, RoleId
 
 router = Router(name="private")
 
@@ -83,14 +86,22 @@ async def _build_profile_text(db: Database, user_id: int) -> str:
         inv_line = "<i>Bo'sh</i>"
 
     winrate = (user.wins / user.games_played * 100) if user.games_played > 0 else 0.0
-    vip_badge = " 👑" if user.is_vip else ""
+    vip_badge = f" {user.vip_badge}" if user.is_vip else ""
     meta_lines = [f"🆔 ID: <code>{user.user_id}</code>"]
     if clan:
-        meta_lines.append(f"🏰 Klan: <b>[{escape(clan.tag)}] {escape(clan.name)}</b>")
+        meta_lines.append(f"🏰 Klan: <b>[{escape(clan.tag)}] {escape(clan.name)}</b> (Lv.{clan.level})")
     if pair:
         meta_lines.append(f"💍 Para: {_user_profile_link(pair[0], pair[1])}")
     if user.is_vip and user.vip_until:
-        meta_lines.append(f"👑 VIP: <b>{user.vip_until[:10]} gacha</b>")
+        meta_lines.append(f"{user.vip_badge} VIP: <b>{user.vip_until[:10]} gacha</b>")
+    if user.queued_role:
+        try:
+            q_lbl = ROLES[RoleId(user.queued_role)].label
+        except ValueError:
+            q_lbl = user.queued_role
+        meta_lines.append(f"🎭 Band rol: <b>{q_lbl}</b>")
+    if user.last_words:
+        meta_lines.append(f"🪦 So'nggi so'z: <i>«{escape(user.last_words)}»</i>")
 
     return (
         f"👤 <b>{escape(user.full_name)}{vip_badge}</b>\n"
@@ -116,7 +127,8 @@ def _rules_text() -> str:
         "📖 <b>XON MAFIA — QOIDALAR</b>\n\n"
         "<b>1. O'yin boshlash</b>\n"
         "<blockquote>Botni guruhga qo'shing va <code>/game</code> yozing (kamida 4 kishi).\n"
-        "Rejimlar: <code>classic</code> · <code>fast</code> · <code>zombi</code> · <code>para</code> · <code>clan</code></blockquote>\n\n"
+        "Rejimlar: <code>classic</code> · <code>fast</code> · <code>mega</code> · <code>zombi</code> · <code>para</code> · <code>clan</code>\n"
+        "🔥 <b>Mega rejim</b> — tinch aholisiz, har bir o'yinchiga maxsus rol beriladi!</blockquote>\n\n"
         "<b>2. G'alaba sharti</b>\n"
         "<blockquote>O'yinda faqat <b>tirik qolgan</b> g'olib jamoa a'zolari g'alaba qozonadi. "
         "O'yin davomida halok bo'lgan o'yinchi g'olib bo'la olmaydi.</blockquote>\n\n"
@@ -133,6 +145,27 @@ def _rules_text() -> str:
 
 
 async def _build_leaderboard_text(db: Database, metric: str) -> str:
+    period_map = {
+        "day1": (1, "📅 TOP 10 — BUGUNGI FAOLLIK"),
+        "day7": (7, "📆 TOP 10 — HAFTALIK FAOLLIK"),
+        "day30": (30, "🗓 TOP 10 — OYLIK FAOLLIK"),
+    }
+    if metric in period_map:
+        days, title = period_map[metric]
+        p_rows = await db.get_period_leaderboard(days=days, limit=10)
+        lines = [f"<b>{title}</b>", ""]
+        if not p_rows:
+            lines.append("<i>Bu davr uchun hali o'yinlar qayd etilmagan.</i>")
+        else:
+            medals = {1: "🥇", 2: "🥈", 3: "🥉"}
+            for idx, r in enumerate(p_rows, start=1):
+                icon = medals.get(idx, f"{idx}.")
+                lines.append(
+                    f"    {icon} <b>{escape(r['full_name'])}</b> — "
+                    f"⭐ <b>{r['points']:,}</b> ball  ·  🏆 {r['wins']}  ·  🔪 {r['kills']}"
+                )
+        return "\n".join(lines)
+
     titles = {
         "wins": "🏆 TOP 10 — G'ALABALAR",
         "xon_coin": "💵 TOP 10 — XON COIN",
@@ -215,12 +248,13 @@ async def cmd_start(
         )
         return
 
+    is_adm = (message.from_user.id in config.admin_ids) or await db.is_sub_admin(message.from_user.id)
     await message.answer(
         _home_text(user.full_name, user.xon_coin, user.olmos, welcome_banner=welcome_note),
         parse_mode="HTML",
         reply_markup=main_menu_kb(
             game_manager.bot_username,
-            is_admin=(message.from_user.id in config.admin_ids),
+            is_admin=is_adm,
         ),
     )
 
@@ -229,14 +263,74 @@ async def cmd_start(
 async def cmd_profile(message: Message, db: Database) -> None:
     if message.from_user is None:
         return
-    await db.ensure_user(
+    u = await db.ensure_user(
         message.from_user.id,
         message.from_user.full_name,
         message.from_user.username,
     )
     text = await _build_profile_text(db, message.from_user.id)
-    kb = back_home_kb() if message.chat.type == "private" else None
+    kb = profile_kb(is_vip=u.is_vip) if message.chat.type == "private" else None
     await message.answer(text, parse_mode="HTML", reply_markup=kb)
+
+
+@router.message(Command("lastwords"))
+async def cmd_lastwords(message: Message, command: CommandObject, db: Database) -> None:
+    if message.from_user is None:
+        return
+    user = await db.ensure_user(
+        message.from_user.id,
+        message.from_user.full_name,
+        message.from_user.username,
+    )
+    raw = (command.args or "").strip()
+    if not raw:
+        cur = f"<blockquote><i>«{escape(user.last_words)}»</i></blockquote>" if user.last_words else "<i>O'rnatilmagan</i>"
+        await message.answer(
+            "🪦 <b>SO'NGGI SO'Z (/lastwords)</b>\n\n"
+            f"Joriy: {cur}\n\n"
+            "• O'rnatish: <code>/lastwords Men qaytaman!</code>\n"
+            "• O'chirish: <code>/lastwords clear</code>",
+            parse_mode="HTML",
+        )
+        return
+    new_val = "" if raw.lower() in ("clear", "del", "off", "tozalash") else raw
+    _, msg = await db.set_last_words(message.from_user.id, new_val)
+    await message.answer(msg, parse_mode="HTML")
+
+
+@router.callback_query(F.data == "vip:badges")
+async def cb_vip_badges(cb: CallbackQuery, db: Database) -> None:
+    user = await db.ensure_user(cb.from_user.id, cb.from_user.full_name, cb.from_user.username)
+    if not user.is_vip:
+        await cb.answer("👑 Maxsus nishon tanlash faqat VIP a'zolar uchun!", show_alert=True)
+        return
+    await _safe_edit(
+        cb,
+        f"✨ <b>VIP NISHON TANLASH</b>\n\n"
+        f"Hozirgi nishon: <b>{user.vip_badge}</b>\n"
+        "<i>Tanlangan nishon lobbi, o'yin ro'yxati va profilingizda ko'rinadi:</i>",
+        reply_markup=vip_badge_picker_kb(user.vip_badge),
+    )
+    await cb.answer()
+
+
+@router.callback_query(F.data.startswith("vip:setbadge:"))
+async def cb_vip_set_badge(cb: CallbackQuery, db: Database) -> None:
+    raw_idx = (cb.data or "").split(":")[-1]
+    if not raw_idx.isdigit() or not (0 <= int(raw_idx) < len(VIP_BADGES)):
+        await cb.answer("❌ Noto'g'ri nishon.", show_alert=True)
+        return
+    badge = VIP_BADGES[int(raw_idx)]
+    ok, msg = await db.set_vip_badge(cb.from_user.id, badge)
+    await cb.answer(msg.replace("<b>", "").replace("</b>", ""), show_alert=not ok)
+    if ok:
+        await _safe_edit(
+            cb,
+            f"✨ <b>VIP NISHON TANLASH</b>\n\n"
+            f"Hozirgi nishon: <b>{badge}</b>\n"
+            "<i>Tanlangan nishon lobbi, o'yin ro'yxati va profilingizda ko'rinadi:</i>",
+            reply_markup=vip_badge_picker_kb(badge),
+        )
 
 
 @router.message(Command("top"))
@@ -271,20 +365,21 @@ def parse_currency_transfer(
     parts: List[str],
     *,
     has_reply: bool,
+    default_currency: str = "xon_coin",
 ) -> Optional[Tuple[Optional[str], str, int]]:
-    """Parse flexible transfer arguments for /give, /money, /send.
+    """Parse flexible transfer arguments for /give (default: olmos), /money (default: xon_coin), /send.
 
     Returns (target_ref_or_None_for_reply, currency, amount) or None if invalid.
     Supported examples:
-      Reply: /give 500 | /give coin 500 | /give 500 coin | /give olmos 5 | /give 5 olmos
-      Direct: /give @user 500 | /give @user coin 500 | /give @user 500 olmos | /give 12345 olmos 5
+      Reply: /give 5 (olmos) | /money 500 (xon_coin) | /give coin 500 | /money olmos 5
+      Direct: /give @user 5 (olmos) | /money @user 500 (xon_coin) | /give @user coin 500
     """
     if not parts:
         return None
 
-    # 1 argument with reply: /give 500 -> xon_coin
+    # 1 argument with reply: /give 5 -> olmos, /money 500 -> xon_coin
     if len(parts) == 1 and has_reply and parts[0].isdigit():
-        return None, "xon_coin", int(parts[0])
+        return None, default_currency, int(parts[0])
 
     # 2 arguments
     if len(parts) == 2:
@@ -297,9 +392,9 @@ def parse_currency_transfer(
                 return None, cur_a, int(b)
             if cur_b and a.isdigit():
                 return None, cur_b, int(a)
-        # Direct: /give @user 500  or  /give 123456 500
+        # Direct: /give @user 5 (olmos) or /money @user 500 (xon_coin)
         if b.isdigit() and cur_a is None:
-            return a, "xon_coin", int(b)
+            return a, default_currency, int(b)
         return None
 
     # 3 arguments: <target> <currency> <amount>  OR  <target> <amount> <currency>
@@ -321,6 +416,8 @@ async def _execute_currency_transfer(
     config: Config,
     parts: List[str],
     cmd_name: str,
+    *,
+    default_currency: str = "xon_coin",
 ) -> None:
     if message.from_user is None:
         return
@@ -338,18 +435,31 @@ async def _execute_currency_transfer(
         if (message.reply_to_message and message.reply_to_message.from_user)
         else None
     )
-    parsed = parse_currency_transfer(parts, has_reply=(replied_user is not None))
+    parsed = parse_currency_transfer(
+        parts,
+        has_reply=(replied_user is not None),
+        default_currency=default_currency,
+    )
     if parsed is None:
-        await message.answer(
-            f"💸 <b>Xon Coin / Olmos berish formati (/{cmd_name}):</b>\n"
-            f"• Xabarga reply qilib:\n"
-            f"  <code>/{cmd_name} 500</code> — 500 💵 Xon Coin berish\n"
-            f"  <code>/{cmd_name} olmos 5</code> — 5 💎 Olmos berish\n"
-            f"• Yoki @username / ID orqali:\n"
-            f"  <code>/{cmd_name} @username 500</code>\n"
-            f"  <code>/{cmd_name} @username olmos 5</code>",
-            parse_mode="HTML",
-        )
+        if default_currency == "olmos":
+            help_text = (
+                f"💎 <b>Olmos berish (/{cmd_name})</b>\n\n"
+                "<blockquote>"
+                f"▪ Reply qilib: <code>/{cmd_name} 5</code>\n"
+                f"▪ Username / ID: <code>/{cmd_name} @username 5</code>"
+                "</blockquote>\n\n"
+                "<i>💵 Xon Coin berish uchun: <code>/money 500</code></i>"
+            )
+        else:
+            help_text = (
+                f"💵 <b>Xon Coin berish (/{cmd_name})</b>\n\n"
+                "<blockquote>"
+                f"▪ Reply qilib: <code>/{cmd_name} 500</code>\n"
+                f"▪ Username / ID: <code>/{cmd_name} @username 500</code>"
+                "</blockquote>\n\n"
+                "<i>💎 Olmos berish uchun: <code>/give 5</code></i>"
+            )
+        await message.answer(help_text, parse_mode="HTML")
         return
 
     target_ref, currency, amount = parsed
@@ -422,9 +532,16 @@ async def cmd_money(message: Message, command: CommandObject, db: Database, conf
         else None
     )
 
-    # Check if this is a transfer call (e.g. /money 500 on reply, or /money olmos 5, or /money @u 500)
-    if parse_currency_transfer(parts, has_reply=(replied_user is not None)) is not None:
-        await _execute_currency_transfer(message, db, config, parts, cmd_name="money")
+    # Check if this is a transfer call (default: xon_coin -> /money 500, /money @user 500)
+    if parse_currency_transfer(parts, has_reply=(replied_user is not None), default_currency="xon_coin") is not None:
+        await _execute_currency_transfer(
+            message,
+            db,
+            config,
+            parts,
+            cmd_name="money",
+            default_currency="xon_coin",
+        )
         return
 
     # Never expose user balances in groups; send balance privately to DM instead
@@ -466,10 +583,17 @@ async def cmd_money(message: Message, command: CommandObject, db: Database, conf
 
 @router.message(Command("give", "send"))
 async def cmd_give_or_send(message: Message, command: CommandObject, db: Database, config: Config) -> None:
-    """Transfer Xon Coin or Olmos in groups or DM."""
+    """Transfer Olmos by default (/give 5, /give @user 5) in groups or DM."""
     parts = (command.args or "").split()
     cmd_name = (command.command or "give").lower()
-    await _execute_currency_transfer(message, db, config, parts, cmd_name=cmd_name)
+    await _execute_currency_transfer(
+        message,
+        db,
+        config,
+        parts,
+        cmd_name=cmd_name,
+        default_currency="olmos",
+    )
 
 
 # ---------------- MENU CALLBACKS ----------------
@@ -482,12 +606,13 @@ async def cb_menu_home(
     config: Config,
 ) -> None:
     user = await db.ensure_user(cb.from_user.id, cb.from_user.full_name, cb.from_user.username)
+    is_adm = (cb.from_user.id in config.admin_ids) or await db.is_sub_admin(cb.from_user.id)
     await _safe_edit(
         cb,
         _home_text(user.full_name, user.xon_coin, user.olmos),
         reply_markup=main_menu_kb(
             game_manager.bot_username,
-            is_admin=(cb.from_user.id in config.admin_ids),
+            is_admin=is_adm,
         ),
     )
     await cb.answer()
@@ -495,9 +620,9 @@ async def cb_menu_home(
 
 @router.callback_query(F.data == "menu:profile")
 async def cb_menu_profile(cb: CallbackQuery, db: Database) -> None:
-    await db.ensure_user(cb.from_user.id, cb.from_user.full_name, cb.from_user.username)
+    user = await db.ensure_user(cb.from_user.id, cb.from_user.full_name, cb.from_user.username)
     text = await _build_profile_text(db, cb.from_user.id)
-    await _safe_edit(cb, text, reply_markup=back_home_kb())
+    await _safe_edit(cb, text, reply_markup=profile_kb(is_vip=user.is_vip))
     await cb.answer()
 
 

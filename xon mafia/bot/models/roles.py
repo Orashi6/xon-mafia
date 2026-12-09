@@ -28,6 +28,11 @@ class RoleId(str, Enum):
     WIZARD = "wizard"
     JOURNALIST = "journalist"
     DUBLYOR = "dublyor"
+    SERGEANT = "sergeant"
+    JUDGE = "judge"
+    MAYOR = "mayor"
+    ANGEL = "angel"
+    WATCHER = "watcher"
 
 
 @dataclass(frozen=True)
@@ -254,6 +259,71 @@ ROLES: Dict[RoleId, Role] = {
             "o'sha tun bloklanadi) va keyingi tunda uning o'rnidan 1 tun o'sha rol ishini bajaradi!"
         ),
     ),
+    RoleId.SERGEANT: Role(
+        id=RoleId.SERGEANT,
+        name="Serjant",
+        emoji="👮‍♂️",
+        faction=Faction.PEACEFUL,
+        can_deal_damage=False,
+        base_damage=0,
+        base_hp=100,
+        description=(
+            "Komissarning sodiq yordamchisi! Komissar tekshiruv natijalarini darhol ko'rasiz. "
+            "Agar Komissar halok bo'lsa, avtomatik ravishda uning o'rnini egallaysiz!"
+        ),
+    ),
+    RoleId.JUDGE: Role(
+        id=RoleId.JUDGE,
+        name="Sudya",
+        emoji="⚖️",
+        faction=Faction.PEACEFUL,
+        can_deal_damage=False,
+        base_damage=0,
+        base_hp=100,
+        description=(
+            "Adolat posboni! O'yinda 1 marta kunduzgi osish hukmiga Veto qo'yib, "
+            "ayblanuvchini o'limdan saqlab qola olasiz!"
+        ),
+    ),
+    RoleId.MAYOR: Role(
+        id=RoleId.MAYOR,
+        name="Mer",
+        emoji="🎖",
+        faction=Faction.PEACEFUL,
+        can_deal_damage=False,
+        base_damage=0,
+        base_hp=100,
+        description=(
+            "Yashirin shahar hokimi! Kunduzgi ovoz berishda sizning ovozingiz 2 ta hisoblanadi. "
+            "Shaxsingiz sir qoladi!"
+        ),
+    ),
+    RoleId.ANGEL: Role(
+        id=RoleId.ANGEL,
+        name="Farishta",
+        emoji="👼",
+        faction=Faction.PEACEFUL,
+        can_deal_damage=False,
+        base_damage=0,
+        base_hp=100,
+        description=(
+            "Hayot baxsh etuvchi! O'yinda 1 marta tunda halok bo'lgan o'yinchini "
+            "qayta tiriltirib o'yinga qaytara olasiz!"
+        ),
+    ),
+    RoleId.WATCHER: Role(
+        id=RoleId.WATCHER,
+        name="Kuzatuvchi",
+        emoji="🔎",
+        faction=Faction.PEACEFUL,
+        can_deal_damage=False,
+        base_damage=0,
+        base_hp=100,
+        description=(
+            "Tungi kuzatuvchi! Har kecha bir o'yinchini kuzatasiz va uning oldiga "
+            "o'sha tun kimlar kelganini lichkada bilib olasiz!"
+        ),
+    ),
 }
 
 CORE_REQUIRED_ROLES: Set[RoleId] = {RoleId.DON, RoleId.CIVILIAN}
@@ -270,6 +340,26 @@ ACTIONABLE_STEAL_ROLES: Set[RoleId] = {
     RoleId.BODYGUARD,
     RoleId.WIZARD,
     RoleId.JOURNALIST,
+    RoleId.WATCHER,
+}
+
+# Buyable roles for next game in Role Shop: role_id -> default (coin_price, olmos_price)
+ROLE_SHOP_CATALOG: Dict[RoleId, tuple[int, int]] = {
+    RoleId.DON: (0, 20),
+    RoleId.COMMISSAR: (0, 18),
+    RoleId.MANIAC: (0, 18),
+    RoleId.ANGEL: (0, 20),
+    RoleId.DUBLYOR: (0, 16),
+    RoleId.SNIPER: (0, 15),
+    RoleId.JUDGE: (0, 15),
+    RoleId.DOCTOR: (800, 0),
+    RoleId.MAYOR: (850, 0),
+    RoleId.WATCHER: (750, 0),
+    RoleId.SERGEANT: (700, 0),
+    RoleId.BODYGUARD: (700, 0),
+    RoleId.JOURNALIST: (700, 0),
+    RoleId.LOVER: (650, 0),
+    RoleId.LAWYER: (650, 0),
 }
 
 
@@ -280,12 +370,64 @@ def get_role(role_id: RoleId) -> Role:
 def build_role_pool(
     player_count: int,
     disabled_roles: Optional[Set[RoleId]] = None,
+    *,
+    mega_mode: bool = False,
 ) -> List[RoleId]:
-    """Build a balanced list of Mafia roles for 4..20 players, skipping group-disabled roles."""
+    """Build a balanced list of Mafia roles for 4..20+ players.
+
+    When mega_mode=True, EVERY player gets a special/active role and ZERO Civilians are assigned.
+    """
     if player_count < 4:
         raise ValueError("Kamida 4 ta o'yinchi kerak.")
 
     disabled = (disabled_roles or set()) - CORE_REQUIRED_ROLES
+
+    if mega_mode:
+        # Mega Mode: zero civilians! Every single player gets a real role.
+        mega_order: List[RoleId] = [
+            RoleId.DON,
+            RoleId.DOCTOR,
+            RoleId.COMMISSAR,
+            RoleId.MANIAC,
+            RoleId.MAFIA,
+            RoleId.LOVER,
+            RoleId.SERGEANT,
+            RoleId.WATCHER,
+            RoleId.MAYOR,
+            RoleId.JUDGE,
+            RoleId.ANGEL,
+            RoleId.SNIPER,
+            RoleId.BODYGUARD,
+            RoleId.LAWYER,
+            RoleId.DUBLYOR,
+            RoleId.WIZARD,
+            RoleId.JOURNALIST,
+            RoleId.KAMIKAZE,
+            RoleId.SUICIDE,
+            RoleId.MAFIA,
+        ]
+        pool = [r for r in mega_order if r not in disabled]
+        if RoleId.DON not in pool:
+            pool.insert(0, RoleId.DON)
+        fallback_cycle = [
+            r for r in (
+                RoleId.MAFIA,
+                RoleId.DOCTOR,
+                RoleId.BODYGUARD,
+                RoleId.WATCHER,
+                RoleId.LOVER,
+                RoleId.SERGEANT,
+                RoleId.MAYOR,
+                RoleId.SNIPER,
+                RoleId.MANIAC,
+            )
+            if r not in disabled
+        ] or [RoleId.DON]
+        idx = 0
+        while len(pool) < player_count:
+            pool.append(fallback_cycle[idx % len(fallback_cycle)])
+            idx += 1
+        return pool[:player_count]
 
     candidates: List[RoleId] = [RoleId.DON, RoleId.DOCTOR, RoleId.COMMISSAR]
 
@@ -311,10 +453,30 @@ def build_role_pool(
         candidates.append(RoleId.JOURNALIST)
     if player_count >= 15:
         candidates.append(RoleId.DUBLYOR)
+    if player_count >= 16:
+        candidates.append(RoleId.SERGEANT)
     if player_count >= 17:
-        candidates.append(RoleId.MAFIA)
+        candidates.append(RoleId.WATCHER)
+    if player_count >= 18:
+        candidates.append(RoleId.MAYOR)
+    if player_count >= 19:
+        candidates.append(RoleId.JUDGE)
+    if player_count >= 20:
+        candidates.append(RoleId.ANGEL)
 
+    # Also allow the 5 new roles to appear occasionally in mid-size games (7-15 players)
+    # by swapping into extra civilian slots when available (keeps Don/Doc/Comm/Mafia intact)
     pool = [r for r in candidates if r not in disabled]
+    if 7 <= player_count <= 15:
+        extra_new = [
+            r for r in (RoleId.SERGEANT, RoleId.WATCHER, RoleId.MAYOR, RoleId.JUDGE, RoleId.ANGEL)
+            if r not in disabled and r not in pool
+        ]
+        # Fill up to half of remaining civilian slots with new roles so classic still has civilians
+        civ_slots = max(0, player_count - len(pool))
+        inject_count = min(len(extra_new), civ_slots // 2)
+        if inject_count > 0:
+            pool.extend(random.sample(extra_new, inject_count))
 
     while len(pool) < player_count:
         pool.append(RoleId.CIVILIAN)
@@ -326,29 +488,69 @@ def distribute_roles(
     player_ids: List[int],
     active_role_boost_ids: set[int] | None = None,
     disabled_roles: Optional[Set[RoleId]] = None,
+    *,
+    mega_mode: bool = False,
+    forced_roles: Optional[Dict[int, RoleId]] = None,
 ) -> Dict[int, RoleId]:
-    """Assign roles to players, prioritizing special roles for active_role item holders."""
-    pool = build_role_pool(len(player_ids), disabled_roles=disabled_roles)
-    special_roles = [r for r in pool if ROLES[r].is_special]
-    civilian_roles = [r for r in pool if not ROLES[r].is_special]
+    """Assign roles to players, honoring Role Shop forced roles, active_role boosts, and Mega Mode."""
+    pool = build_role_pool(len(player_ids), disabled_roles=disabled_roles, mega_mode=mega_mode)
+    disabled_eff = (disabled_roles or set()) - CORE_REQUIRED_ROLES
+
+    assignments: Dict[int, RoleId] = {}
+    remaining_pool = list(pool)
+    unassigned_ids = list(player_ids)
+
+    # 1. Honor bought/forced roles first (if role is enabled and not already taken by another buyer)
+    if forced_roles:
+        buyer_ids = [pid for pid in unassigned_ids if pid in forced_roles]
+        random.shuffle(buyer_ids)
+        used_forced: Set[RoleId] = set()
+        for pid in buyer_ids:
+            wanted = forced_roles[pid]
+            if wanted in disabled_eff or wanted in used_forced:
+                continue
+            if mega_mode and wanted == RoleId.CIVILIAN:
+                continue
+            if wanted in remaining_pool:
+                remaining_pool.remove(wanted)
+                assignments[pid] = wanted
+                unassigned_ids.remove(pid)
+                used_forced.add(wanted)
+            else:
+                # Replace a non-essential role (prefer Civilian, else a non-Don special)
+                replace_idx: Optional[int] = None
+                if RoleId.CIVILIAN in remaining_pool:
+                    replace_idx = remaining_pool.index(RoleId.CIVILIAN)
+                else:
+                    for idx_r, r_cand in enumerate(remaining_pool):
+                        if r_cand not in (RoleId.DON, RoleId.DOCTOR, RoleId.COMMISSAR):
+                            replace_idx = idx_r
+                            break
+                if replace_idx is not None:
+                    remaining_pool.pop(replace_idx)
+                    assignments[pid] = wanted
+                    unassigned_ids.remove(pid)
+                    used_forced.add(wanted)
+
+    special_roles = [r for r in remaining_pool if ROLES[r].is_special]
+    civilian_roles = [r for r in remaining_pool if not ROLES[r].is_special]
 
     random.shuffle(special_roles)
     random.shuffle(civilian_roles)
 
     boost_set = set(active_role_boost_ids or ())
-    boosted_players = [pid for pid in player_ids if pid in boost_set]
-    normal_players = [pid for pid in player_ids if pid not in boost_set]
+    boosted_players = [pid for pid in unassigned_ids if pid in boost_set]
+    normal_players = [pid for pid in unassigned_ids if pid not in boost_set]
     random.shuffle(boosted_players)
     random.shuffle(normal_players)
 
-    assignments: Dict[int, RoleId] = {}
     ordered_players = boosted_players + normal_players
     ordered_roles = special_roles + civilian_roles
 
     # For normal players, shuffle remaining roles so distribution is fair
-    remaining_roles = ordered_roles[len(boosted_players):]
-    random.shuffle(remaining_roles)
-    final_roles = ordered_roles[:len(boosted_players)] + remaining_roles
+    tail_roles = ordered_roles[len(boosted_players):]
+    random.shuffle(tail_roles)
+    final_roles = ordered_roles[:len(boosted_players)] + tail_roles
 
     for pid, role_id in zip(ordered_players, final_roles):
         assignments[pid] = role_id

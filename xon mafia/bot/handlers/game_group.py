@@ -21,7 +21,7 @@ from bot.game.engine import GameManager
 from bot.game.state import GamePhase
 from bot.handlers.admin import extract_phase_media
 from bot.handlers.chat_keeper import MUTED_PERMISSIONS, _get_chat_admin_ids
-from bot.keyboards.builders import group_roles_kb, group_settings_kb, lobby_kb
+from bot.keyboards.builders import group_roles_kb, group_settings_kb, group_timers_kb, lobby_kb
 
 router = Router(name="game_group")
 
@@ -61,6 +61,8 @@ _MODE_ALIASES = {
     "klassik": "classic",
     "fast": "fast",
     "tezkor": "fast",
+    "mega": "mega",
+    "megamod": "mega",
     "zombie": "zombie",
     "zombi": "zombie",
     "para": "para",
@@ -281,6 +283,7 @@ def _settings_text(gs: GroupSettings) -> str:
     mode_descs = {
         "classic": "🎩 Klassik (40s tun / 45s kun)",
         "fast": "⚡ Tezkor (25s tun/kun)",
+        "mega": "🔥 Mega (Tinch aholisiz · hammaga maxsus rol!)",
         "zombie": "🧟 Zombi rejimi (2 zombi, Don va Qotil immunitetli)",
         "para": "💞 Paralar jangi (juftliklar + bog'langan o'lim)",
         "clan": "⚔️ Klanlar jangi (🔴 Qizil vs 🔵 Ko'k)",
@@ -291,10 +294,22 @@ def _settings_text(gs: GroupSettings) -> str:
         if gs.disabled_roles
         else ""
     )
+    timer_parts = []
+    if gs.lobby_time > 0:
+        timer_parts.append(f"Lobbi {gs.lobby_time}s")
+    if gs.night_time > 0:
+        timer_parts.append(f"Tun {gs.night_time}s")
+    if gs.day_time > 0:
+        timer_parts.append(f"Kun {gs.day_time}s")
+    if gs.vote_time > 0:
+        timer_parts.append(f"Ovoz {gs.vote_time}s")
+    timer_note = f"\n⏱️ Maxsus taymer: <b>{' · '.join(timer_parts)}</b>" if timer_parts else ""
     return (
         "⚙️ <b>GURUH SOZLAMALARI</b>\n\n"
         "<blockquote>"
         f"🎮 Rejim: <b>{mode_desc}</b>\n"
+        f"🎒 Buyumlar: <b>{'✅' if gs.allow_items else '❌'}</b>  ·  "
+        f"👑 Geroylar: <b>{'✅' if gs.allow_heroes else '❌'}</b>\n"
         f"🌙 Tungi sukunat: <b>{'✅' if gs.night_silence else '❌'}</b>  ·  "
         f"💀 O'liklar: <b>{'✅' if gs.dead_silence else '❌'}</b>  ·  "
         f"👀 Tomoshabin: <b>{'✅' if gs.spectator_silence else '❌'}</b>\n"
@@ -303,10 +318,28 @@ def _settings_text(gs: GroupSettings) -> str:
         f"🌊 Anti-flood: <b>{'✅' if gs.anti_flood else '❌'}</b>\n"
         f"👑 Faqat admin boshlaydi: <b>{'✅' if gs.admin_only_start else '❌'}</b>  ·  "
         f"👥 Min. o'yinchi: <b>{gs.min_players}</b>"
+        f"{timer_note}"
         f"{disabled_note}"
         "</blockquote>\n\n"
-        "<i>Tez boshlash: <code>/game zombi</code> · <code>/game para</code> · <code>/game clan</code>\n"
+        "<i>Tez boshlash: <code>/game mega</code> · <code>/game zombi</code> · <code>/game para</code> · <code>/game clan</code>\n"
         "Tun/Kun rasmi: rasmga reply qilib <code>/setnight</code> · <code>/setday</code></i>"
+    )
+
+
+def _group_timers_text(gs: GroupSettings) -> str:
+    l_t = f"<b>{gs.lobby_time}s</b>" if gs.lobby_time > 0 else "<i>Standart (90s)</i>"
+    n_t = f"<b>{gs.night_time}s</b>" if gs.night_time > 0 else "<i>Standart (40s)</i>"
+    d_t = f"<b>{gs.day_time}s</b>" if gs.day_time > 0 else "<i>Standart (45s)</i>"
+    v_t = f"<b>{gs.vote_time}s</b>" if gs.vote_time > 0 else "<i>Standart (45s)</i>"
+    return (
+        "⏱️ <b>GURUH TAYMERLARI</b>\n\n"
+        "<blockquote>"
+        f"📋 Ro'yxat (Lobbi): {l_t}\n"
+        f"🌃 Tun davomiyligi: {n_t}\n"
+        f"☀️ Kunduzgi muhokama: {d_t}\n"
+        f"🗳️ Ovoz berish: {v_t}"
+        "</blockquote>\n\n"
+        "<i>Har bir tugmani bosib vaqtni almashtiring:</i>"
     )
 
 
@@ -356,6 +389,7 @@ async def cmd_game(
         await message.answer(
             "🎮 <b>Mavjud rejimlar:</b>\n"
             "• <code>/game</code> — guruh rejimi\n"
+            "• <code>/game mega</code> — 🔥 Mega rejim (tinch aholisiz!)\n"
             "• <code>/game zombi</code> — 🧟 Zombi rejimi\n"
             "• <code>/game para</code> — 💞 Paralar jangi\n"
             "• <code>/game clan</code> — ⚔️ Klanlar jangi\n"
@@ -425,6 +459,45 @@ async def cmd_stopgame(message: Message, game_manager: GameManager, config: Conf
     await message.answer(msg)
 
 
+@router.message(Command("tep", "kickplayer"))
+async def cmd_tep_player(
+    message: Message,
+    command: CommandObject,
+    game_manager: GameManager,
+    config: Config,
+) -> None:
+    """Kick an AFK or disruptive player from lobby/active game by roster number or reply."""
+    if not _is_group(message) or message.from_user is None:
+        return
+    game = game_manager.get_game(message.chat.id)
+    if game is None:
+        await message.answer("❌ Bu guruhda faol o'yin yo'q.")
+        return
+    if not await _can_manage_game(message, game.creator_id, config):
+        await message.answer("❌ Faqat o'yin yaratuvchisi yoki guruh admini o'yinchini chetlata oladi.")
+        return
+
+    target_ref: str | int | None = None
+    arg = (command.args or "").strip()
+    if arg:
+        target_ref = arg.split()[0]
+    elif message.reply_to_message and message.reply_to_message.from_user:
+        target_ref = message.reply_to_message.from_user.id
+
+    if target_ref is None:
+        await message.answer(
+            "👢 Format: <code>/tep &lt;raqam&gt;</code> (raqamni <code>/players</code> dan ko'ring) yoki o'yinchiga reply qiling.",
+            parse_mode="HTML",
+        )
+        return
+
+    ok, msg = await game_manager.kick_player_from_game(message.chat.id, target_ref)
+    if not ok:
+        await message.answer(msg, parse_mode="HTML")
+    elif game.phase == GamePhase.LOBBY:
+        await message.answer(msg, parse_mode="HTML")
+
+
 @router.message(Command("settings", "setting"))
 async def cmd_group_settings(message: Message, db: Database, config: Config) -> None:
     if not _is_group(message) or message.from_user is None:
@@ -469,6 +542,18 @@ async def cb_group_settings(cb: CallbackQuery, db: Database, config: Config) -> 
                 pass
         await cb.answer()
         return
+    if field == "timers":
+        if cb.message is not None:
+            try:
+                await cb.message.edit_text(
+                    _group_timers_text(gs),
+                    parse_mode="HTML",
+                    reply_markup=group_timers_kb(gs),
+                )
+            except TelegramAPIError:
+                pass
+        await cb.answer()
+        return
     if field == "back":
         if cb.message is not None:
             try:
@@ -486,6 +571,10 @@ async def cb_group_settings(cb: CallbackQuery, db: Database, config: Config) -> 
         idx = VALID_GAME_MODES.index(gs.mode) if gs.mode in VALID_GAME_MODES else 0
         next_mode = VALID_GAME_MODES[(idx + 1) % len(VALID_GAME_MODES)]
         gs = await db.update_group_settings(chat_id, mode=next_mode)
+    elif field == "items":
+        gs = await db.update_group_settings(chat_id, allow_items=not gs.allow_items)
+    elif field == "heroes":
+        gs = await db.update_group_settings(chat_id, allow_heroes=not gs.allow_heroes)
     elif field == "night":
         gs = await db.update_group_settings(chat_id, night_silence=not gs.night_silence)
     elif field == "dead":
@@ -510,6 +599,45 @@ async def cb_group_settings(cb: CallbackQuery, db: Database, config: Config) -> 
                 _settings_text(gs),
                 parse_mode="HTML",
                 reply_markup=group_settings_kb(gs),
+            )
+        except TelegramAPIError:
+            pass
+    await cb.answer("✅ Saqlandi")
+
+
+@router.callback_query(F.data.startswith("gtimer:"))
+async def cb_group_timers(cb: CallbackQuery, db: Database, config: Config) -> None:
+    parts = (cb.data or "").split(":")
+    if len(parts) != 3:
+        await cb.answer()
+        return
+    chat_id = int(parts[1])
+    kind = parts[2]
+    if not await _is_group_admin(cb.bot, chat_id, cb.from_user.id, config):
+        await cb.answer("❌ Faqat guruh adminlari uchun!", show_alert=True)
+        return
+
+    gs = await db.get_group_settings(chat_id)
+    cycles = {
+        "lobby": (0, 45, 60, 90, 120),
+        "night": (0, 25, 40, 60),
+        "day": (0, 30, 45, 60, 90),
+        "vote": (0, 25, 45, 60),
+    }
+    if kind == "reset":
+        gs = await db.update_group_settings(chat_id, lobby_time=0, night_time=0, day_time=0, vote_time=0)
+    elif kind in cycles:
+        seq = cycles[kind]
+        cur_val = getattr(gs, f"{kind}_time")
+        nxt = seq[(seq.index(cur_val) + 1) % len(seq)] if cur_val in seq else seq[1]
+        gs = await db.update_group_settings(chat_id, **{f"{kind}_time": nxt})
+
+    if cb.message is not None:
+        try:
+            await cb.message.edit_text(
+                _group_timers_text(gs),
+                parse_mode="HTML",
+                reply_markup=group_timers_kb(gs),
             )
         except TelegramAPIError:
             pass

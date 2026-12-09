@@ -23,6 +23,7 @@ from bot.game.combat import (
 from bot.game.state import GamePhase, GameState, PlayerState
 from bot.keyboards.builders import (
     commissar_mode_kb,
+    judge_veto_kb,
     lobby_kb,
     lynch_kb,
     night_shield_only_kb,
@@ -332,14 +333,16 @@ class GameManager:
 
         mode_banners = {
             "fast": "⚡ <b>Tezkor rejim</b>\n",
+            "mega": "🔥 <b>MEGA REJIM (Tinch aholisiz · Hammaga maxsus rol!)</b>\n",
             "zombie": "🧟 <b>ZOMBI REJIMI</b>\n",
             "para": "💞 <b>PARALAR JANGI</b>\n",
             "clan": "⚔️ <b>KLANLAR JANGI (🔴 Qizil vs 🔵 Ko'k)</b>\n",
         }
         mode_line = mode_banners.get(game.mode, "")
+        event_line = "🔥 <b>2X EVENT FAOL!</b> (2 barobar Coin mukofoti)\n" if game.double_event else ""
 
         return (
-            f"{mode_line}"
+            f"{mode_line}{event_line}"
             "🎭 <b>Ro'yxatdan o'tish davom etmoqda!</b>\n\n"
             "<b>Ro'yhatdan o'tganlar:</b>\n"
             f"{players_block}\n\n"
@@ -347,20 +350,40 @@ class GameManager:
         )
 
     def _phase_durations(self, game: GameState) -> Tuple[int, int, int, int]:
-        """Return (night, day, vote, lynch) durations based on group mode."""
+        """Return (night, day, vote, lynch) durations based on group overrides & mode."""
         if game.mode == "fast":
-            return (
-                min(25, self.config.night_duration),
-                min(25, self.config.day_duration),
-                min(30, self.config.vote_duration),
-                min(20, self.config.lynch_duration),
-            )
+            base_n = min(25, self.config.night_duration)
+            base_d = min(25, self.config.day_duration)
+            base_v = min(30, self.config.vote_duration)
+            base_l = min(20, self.config.lynch_duration)
+        else:
+            base_n = self.config.night_duration
+            base_d = self.config.day_duration
+            base_v = self.config.vote_duration
+            base_l = self.config.lynch_duration
         return (
-            self.config.night_duration,
-            self.config.day_duration,
-            self.config.vote_duration,
-            self.config.lynch_duration,
+            game.night_time if game.night_time > 0 else base_n,
+            game.day_time if game.day_time > 0 else base_d,
+            game.vote_time if game.vote_time > 0 else base_v,
+            base_l,
         )
+
+    async def _persist_active_games(self) -> None:
+        try:
+            await self.db.set_active_game_chats(list(self.games.keys()))
+        except Exception:
+            pass
+
+    async def recover_interrupted_games(self) -> List[int]:
+        """Notify groups whose active game was interrupted by a server restart."""
+        chats = await self.db.pop_interrupted_game_chats()
+        for cid in chats:
+            await self._send_group(
+                cid,
+                "🔄 <b>Bot qayta ishga tushdi</b>\n"
+                "<i>Avvalgi o'yin server yangilanishi sababli to'xtatildi. Yangi o'yin: <code>/game</code></i>",
+            )
+        return chats
 
     async def create_lobby(
         self,
@@ -389,6 +412,7 @@ class GameManager:
                 except ValueError:
                     pass
 
+            double_ev = await self.db.is_double_event()
             game = GameState(
                 chat_id=chat_id,
                 creator_id=creator_id,
@@ -399,8 +423,16 @@ class GameManager:
                 spectator_silence=gs.spectator_silence,
                 min_players=gs.min_players,
                 disabled_roles=disabled_role_ids,
+                lobby_time=gs.lobby_time,
+                night_time=gs.night_time,
+                day_time=gs.day_time,
+                vote_time=gs.vote_time,
+                allow_items=gs.allow_items,
+                allow_heroes=gs.allow_heroes,
+                double_event=double_ev,
             )
             self.games[chat_id] = game
+            await self._persist_active_games()
 
             msg = await self._send_group(
                 chat_id,
@@ -447,10 +479,12 @@ class GameManager:
             user_id=user_id,
             full_name=full_name,
             username=username,
-            hero=active_hero.hero if active_hero else None,
-            hero_level=active_hero.level if active_hero else 0,
+            hero=(active_hero.hero if (active_hero and game.allow_heroes) else None),
+            hero_level=(active_hero.level if (active_hero and game.allow_heroes) else 0),
             is_vip=profile.is_vip,
-            items=dict(items),
+            vip_badge=profile.vip_badge,
+            last_words=profile.last_words,
+            items=(dict(items) if game.allow_items else {}),
         )
         game.players[user_id] = player
 
@@ -502,7 +536,70 @@ class GameManager:
         await self._clear_reply_markup(chat_id, game.lynch_message_id)
         if game.task and not game.task.done():
             game.task.cancel()
+        await self._persist_active_games()
         return True, "🛑 O'yin to'xtatildi."
+
+    async def kick_player_from_game(
+        self,
+        chat_id: int,
+        target_ref: str | int,
+    ) -> Tuple[bool, str]:
+        """Kick a player from lobby or active game by 1-based roster index or user_id (/tep)."""
+        game = self.games.get(chat_id)
+        if game is None or game.phase == GamePhase.FINISHED:
+            return False, "❌ Bu guruhda faol o'yin yo'q."
+
+        player_list = list(game.players.values())
+        target_player: Optional[PlayerState] = None
+
+        if isinstance(target_ref, int):
+            if target_ref in game.players:
+                target_player = game.players[target_ref]
+            elif 1 <= target_ref <= len(player_list):
+                target_player = player_list[target_ref - 1]
+        else:
+            clean = str(target_ref).strip().lstrip("@")
+            if clean.isdigit():
+                num = int(clean)
+                if num in game.players:
+                    target_player = game.players[num]
+                elif 1 <= num <= len(player_list):
+                    target_player = player_list[num - 1]
+            else:
+                low = clean.lower()
+                for p in player_list:
+                    if (p.username and p.username.lower() == low) or p.full_name.lower() == low:
+                        target_player = p
+                        break
+
+        if target_player is None:
+            return False, "❌ O'yinchi topilmadi. Raqamini <code>/players</code> dan ko'ring (masalan: <code>/tep 2</code>)."
+
+        if game.phase == GamePhase.LOBBY:
+            game.players.pop(target_player.user_id, None)
+            self._schedule_lobby_edit(game)
+            return True, f"👢 {target_player.mention_html} ro'yxatdan chiqarildi."
+
+        if not target_player.alive:
+            return False, "⚠️ Bu o'yinchi allaqachon o'yindan chiqqan."
+
+        target_player.alive = False
+        target_player.hp = 0
+        kick_msg = (
+            f"👢 <b>ADMIN CHETLATISH</b>\n"
+            f"<blockquote>{target_player.mention_html} ({target_player.role.label}) "
+            "admin tomonidan o'yindan chetlatildi.</blockquote>"
+        )
+        linked = self._apply_para_linked_deaths(game)
+        if linked:
+            kick_msg += "\n\n" + "\n".join(linked)
+        await self._send_group(chat_id, kick_msg)
+        await self._promote_sergeant_if_needed(game)
+
+        winner = game.check_winner()
+        if winner is not None:
+            await self._finish_game(game, winner)
+        return True, f"👢 {target_player.full_name} o'yindan chetlatildi."
 
     # ---------------- PLAYER INPUT HANDLERS ----------------
 
@@ -535,7 +632,7 @@ class GameManager:
                 continue
             if (
                 player.effective_role_id in (RoleId.DON, RoleId.MAFIA)
-                and game.mode in ("classic", "fast")
+                and game.mode in ("classic", "fast", "mega")
                 and t.role.faction == Faction.MAFIA
             ):
                 continue
@@ -575,7 +672,7 @@ class GameManager:
             if player.role.can_deal_damage or player.hero is None:
                 return False, "❌ Sizning rolingizda himoya rejimi mavjud emas."
             player.hero_shield_active = True
-            if player.role_id == RoleId.CIVILIAN:
+            if player.role_id in (RoleId.CIVILIAN, RoleId.SERGEANT, RoleId.JUDGE, RoleId.MAYOR):
                 game.night.acted_users.add(user_id)
                 self._check_night_complete(game)
             pct = player.hero.defense_pct(player.hero_level, active=True)
@@ -589,6 +686,18 @@ class GameManager:
             if was_hero_prompt:
                 return True, "⏭️ Geroy qo'shimcha zarbasi o'tkazib yuborildi."
             return True, "⏭️ Bu kecha harakat o'tkazib yuborildi."
+
+        # Angel (Farishta) targets a DEAD player to resurrect (once per game)
+        if action == "angel" and player.effective_role_id == RoleId.ANGEL:
+            if player.angel_revive_used:
+                return False, "❌ Tiriltirish qobiliyatidan allaqachon foydalangansiz."
+            dead_target = game.players.get(target_id)
+            if dead_target is None or dead_target.alive:
+                return False, "❌ Tiriltirish uchun halok bo'lgan o'yinchini tanlang."
+            game.night.angel_target = target_id
+            game.night.acted_users.add(user_id)
+            self._check_night_complete(game)
+            return True, f"👼 Tiriltiriladi: <b>{dead_target.full_name}</b>"
 
         target = game.players.get(target_id)
         if target is None or not target.alive:
@@ -625,7 +734,7 @@ class GameManager:
                 return False, "❌ O'z juftingizga hujum qila olmaysiz."
             if game.mode == "clan" and target.team == player.team:
                 return False, "❌ O'z klaningiz a'zosiga hujum qila olmaysiz."
-            if game.mode in ("classic", "fast") and target.role.faction == Faction.MAFIA:
+            if game.mode in ("classic", "fast", "mega") and target.role.faction == Faction.MAFIA:
                 return False, "❌ O'z mafiya sherigingizga hujum qila olmaysiz."
             if game.mode == "zombie" and (not target.is_zombie) and target.role.faction == Faction.MAFIA:
                 return False, "❌ O'z mafiya sherigingizga hujum qila olmaysiz."
@@ -650,6 +759,9 @@ class GameManager:
             return True, f"🎯 Nishon tanlandi: <b>{target.full_name}</b>"
 
         if action == "doctor" and eff_role == RoleId.DOCTOR:
+            alive_count = len(game.alive_players())
+            if player.last_night_target == target_id and alive_count > 1:
+                return False, "❌ Bir o'yinchini 2 tun ketma-ket davolay olmaysiz!"
             game.night.doctor_target = target_id
             game.night.acted_users.add(user_id)
             self._check_night_complete(game)
@@ -675,6 +787,9 @@ class GameManager:
         if action == "lover" and eff_role == RoleId.LOVER:
             if target_id == user_id:
                 return False, "❌ O'zingizni chalg'ita olmaysiz."
+            other_alive = [t for t in game.alive_players() if t.user_id != user_id]
+            if player.last_night_target == target_id and len(other_alive) > 1:
+                return False, "❌ Bir o'yinchini 2 tun ketma-ket chalg'ita olmaysiz!"
             game.night.lover_target = target_id
             game.night.acted_users.add(user_id)
             self._check_night_complete(game)
@@ -689,6 +804,9 @@ class GameManager:
         if action == "bodyguard" and eff_role == RoleId.BODYGUARD:
             if target_id == user_id:
                 return False, "❌ O'zingizni emas, boshqa o'yinchini qo'riqlang."
+            other_alive = [t for t in game.alive_players() if t.user_id != user_id]
+            if player.last_night_target == target_id and len(other_alive) > 1:
+                return False, "❌ Bir o'yinchini 2 tun ketma-ket qo'riqlay olmaysiz!"
             game.night.bodyguard_target = target_id
             game.night.acted_users.add(user_id)
             self._check_night_complete(game)
@@ -705,10 +823,24 @@ class GameManager:
         if action == "dublyor" and eff_role == RoleId.DUBLYOR:
             if target_id == user_id:
                 return False, "❌ O'zingizdan boshqa o'yinchini tanlang."
+            other_alive = [t for t in game.alive_players() if t.user_id != user_id]
+            if player.last_night_target == target_id and len(other_alive) > 1:
+                return False, "❌ Bir o'yinchini 2 tun ketma-ket tanlay olmaysiz!"
             game.night.dublyor_target = target_id
             game.night.acted_users.add(user_id)
             self._check_night_complete(game)
             return True, f"🎭 Ish o'g'irlanadi: <b>{target.full_name}</b>"
+
+        if action == "watcher" and eff_role == RoleId.WATCHER:
+            if target_id == user_id:
+                return False, "❌ O'zingizni emas, boshqa o'yinchini kuzating."
+            other_alive = [t for t in game.alive_players() if t.user_id != user_id]
+            if player.last_night_target == target_id and len(other_alive) > 1:
+                return False, "❌ Bir o'yinchini 2 tun ketma-ket kuzata olmaysiz!"
+            game.night.watcher_target = target_id
+            game.night.acted_users.add(user_id)
+            self._check_night_complete(game)
+            return True, f"🔎 Kuzatiladi: <b>{target.full_name}</b>"
 
         if action == "journ1" and eff_role == RoleId.JOURNALIST:
             if target_id == user_id:
@@ -880,8 +1012,16 @@ class GameManager:
             return False, "❌ O'zingiz uchun ovoz bera olmaysiz.", 0, 0
 
         game.lynch_votes[voter_id] = hang
-        yes_c = sum(1 for v in game.lynch_votes.values() if v)
-        no_c = sum(1 for v in game.lynch_votes.values() if not v)
+        yes_c = sum(
+            2 if (game.players.get(uid) and game.players[uid].role_id == RoleId.MAYOR) else 1
+            for uid, v in game.lynch_votes.items()
+            if v
+        )
+        no_c = sum(
+            2 if (game.players.get(uid) and game.players[uid].role_id == RoleId.MAYOR) else 1
+            for uid, v in game.lynch_votes.items()
+            if not v
+        )
 
         eligible = {
             p.user_id for p in game.alive_players() if p.user_id != game.lynch_candidate_id
@@ -892,8 +1032,33 @@ class GameManager:
         label = "👍 Osilsin" if hang else "👎 Qolsin"
         return True, f"Ovozingiz: {label}", yes_c, no_c
 
+    def submit_judge_veto(
+        self,
+        chat_id: int,
+        user_id: int,
+        *,
+        day_number: Optional[int] = None,
+    ) -> Tuple[bool, str]:
+        """Allow an alive Judge (Sudya) to veto a daytime lynch once per game."""
+        game = self.games.get(chat_id)
+        if game is None or game.phase != GamePhase.LYNCH:
+            return False, "⏳ Hozir osish hukmi bosqichi emas."
+        if day_number is not None and day_number != game.day_number:
+            return False, "⏳ Bu eski xabar."
+        judge = game.players.get(user_id)
+        if judge is None or not judge.alive or judge.role_id != RoleId.JUDGE:
+            return False, "❌ Faqat tirik Sudya veto qo'ya oladi."
+        if judge.judge_veto_used:
+            return False, "❌ Siz veto huquqingizdan allaqachon foydalangansiz."
+        if user_id == game.lynch_candidate_id:
+            return False, "❌ O'zingizning hukmingizga veto qo'ya olmaysiz."
+        judge.judge_veto_used = True
+        game.judge_vetoed_today = True
+        game.phase_done_event.set()
+        return True, "⚖️ Veto qo'yildi! Osilish hukmi bekor qilindi."
+
     async def open_last_will(self, game: GameState, dead_players: List[PlayerState]) -> None:
-        """Give newly eliminated players a 45-second DM window to send one last word to the group."""
+        """Publish pre-saved /lastwords immediately or open a 45-second DM last-will window."""
         if not dead_players or game.phase == GamePhase.FINISHED or game.check_winner() is not None:
             return
         deadline = time.monotonic() + LAST_WILL_DURATION
@@ -906,8 +1071,17 @@ class GameManager:
         )
         tasks = []
         for p in dead_players:
-            game.last_will_deadlines[p.user_id] = deadline
-            tasks.append(self._send_dm(p.user_id, prompt))
+            if p.last_words:
+                tasks.append(
+                    self._send_group(
+                        game.chat_id,
+                        f"🪦 <b>Oxirgi so'z</b> — {p.mention_html}\n"
+                        f"<blockquote><i>«{escape(p.last_words)}»</i></blockquote>",
+                    )
+                )
+            else:
+                game.last_will_deadlines[p.user_id] = deadline
+                tasks.append(self._send_dm(p.user_id, prompt))
         if tasks:
             await asyncio.gather(*tasks)
 
@@ -947,7 +1121,8 @@ class GameManager:
             pass
 
     async def _run_lobby_countdown(self, game: GameState) -> bool:
-        remaining = self.config.lobby_duration
+        lobby_total = game.lobby_time if game.lobby_time > 0 else self.config.lobby_duration
+        remaining = lobby_total
         warned_30 = False
         warned_10 = False
 
@@ -956,13 +1131,13 @@ class GameManager:
                 remaining += game.lobby_extra_seconds
                 game.lobby_extra_seconds = 0
 
-            if remaining <= 30 and not warned_30 and self.config.lobby_duration > 35:
+            if remaining <= 30 and not warned_30 and lobby_total > 35:
                 warned_30 = True
                 await self._send_group(
                     game.chat_id,
                     f"⏳ <b>30 soniya</b> qoldi · O'yinchilar: <b>{len(game.players)}</b>",
                 )
-            elif remaining <= 10 and not warned_10 and self.config.lobby_duration > 15:
+            elif remaining <= 10 and not warned_10 and lobby_total > 15:
                 warned_10 = True
                 await self._send_group(
                     game.chat_id,
@@ -989,20 +1164,32 @@ class GameManager:
             game.phase = GamePhase.FINISHED
             self.games.pop(game.chat_id, None)
             self._cleanup_chat_resources(game.chat_id)
+            await self._persist_active_games()
             return False
         return True
 
     async def assign_roles(self, game: GameState) -> None:
-        """Assign roles to all lobby players, applying active_role item boost."""
+        """Assign roles to all lobby players, applying Role Shop purchases, active_role boost, and Mega Mode."""
         boost_ids = set()
         for p in game.players.values():
             if p.has_item("active_role"):
                 boost_ids.add(p.user_id)
 
+        player_ids = list(game.players.keys())
+        raw_queued = await self.db.get_queued_roles_for_users(player_ids)
+        forced_roles: Dict[int, RoleId] = {}
+        for uid, rval in raw_queued.items():
+            try:
+                forced_roles[uid] = RoleId(rval)
+            except ValueError:
+                pass
+
         assignments = distribute_roles(
-            list(game.players.keys()),
+            player_ids,
             active_role_boost_ids=boost_ids,
             disabled_roles=game.disabled_roles,
+            mega_mode=(game.mode == "mega"),
+            forced_roles=forced_roles or None,
         )
 
         for uid, role_id in assignments.items():
@@ -1016,7 +1203,12 @@ class GameManager:
             p.partner_id = None
             p.team = None
             p.stolen_role_id = None
-            if uid in boost_ids and role.is_special:
+            p.angel_revive_used = False
+            p.judge_veto_used = False
+            p.last_night_target = None
+            if uid in forced_roles and forced_roles[uid] == role_id:
+                await self.db.clear_queued_role(uid)
+            elif uid in boost_ids and role.is_special and game.mode != "mega":
                 p.use_item_local("active_role")
                 await self.db.consume_item(uid, "active_role")
 
@@ -1081,6 +1273,8 @@ class GameManager:
         zombie_names = ", ".join(p.full_name for p in zombie_team)
         red_names = ", ".join(p.full_name for p in game.players.values() if p.team == "red")
         blue_names = ", ".join(p.full_name for p in game.players.values() if p.team == "blue")
+        commissars_list = [p for p in game.players.values() if p.role_id == RoleId.COMMISSAR and not p.is_zombie]
+        sergeants_list = [p for p in game.players.values() if p.role_id == RoleId.SERGEANT and not p.is_zombie]
 
         tasks = []
         for p in game.players.values():
@@ -1108,8 +1302,14 @@ class GameManager:
                 )
             else:
                 team_info = ""
-                if game.mode in ("classic", "fast") and role.faction == Faction.MAFIA and len(mafia_team) > 1:
+                if game.mode in ("classic", "fast", "mega") and role.faction == Faction.MAFIA and len(mafia_team) > 1:
                     team_info = f"\n\n🤝 <b>Oila a'zolari:</b> {escape(mafia_names)}"
+                elif game.mode in ("classic", "fast", "mega") and p.role_id == RoleId.SERGEANT and commissars_list:
+                    c_names = ", ".join(escape(c.full_name) for c in commissars_list)
+                    team_info = f"\n\n🕵🏼‍♂️ <b>Komissaringiz:</b> {c_names}"
+                elif game.mode in ("classic", "fast", "mega") and p.role_id == RoleId.COMMISSAR and sergeants_list:
+                    s_names = ", ".join(escape(s.full_name) for s in sergeants_list)
+                    team_info = f"\n\n👮‍♂️ <b>Serjantingiz:</b> {s_names}"
                 elif game.mode == "zombie":
                     team_info = "\n\n🧟 <b>Zombi rejimi:</b> <i>Barcha rollar birlashib zombilarni yo'q qiling.</i>"
                 elif game.mode == "para":
@@ -1135,6 +1335,8 @@ class GameManager:
                             f"🤝 A'zolar: {escape(blue_names)}\n"
                             "<i>Tunda lichkada klan chati ishlaydi.</i>"
                         )
+                if game.mode == "mega":
+                    team_info += "\n\n🔥 <b>Mega rejim:</b> <i>Bu o'yinda oddiy tinch aholi yo'q — hammada maxsus rol!</i>"
 
                 text = (
                     "🌑 <b>SHAXSIY ISH · MAXFIY</b>\n\n"
@@ -1324,6 +1526,51 @@ class GameManager:
                         ),
                     )
                 )
+            elif eff_role == RoleId.WATCHER:
+                targets = [t for t in alive if t.user_id != p.user_id]
+                tasks.append(
+                    self._send_dm(
+                        p.user_id,
+                        f"{dub_note}🔎 <b>{game.day_number}-TUN · KUZATUV</b>\n\n"
+                        "<blockquote><i>Kimning uyini kuzatasiz? Unga tunda kimlar kelganini ko'rasiz.</i></blockquote>",
+                        reply_markup=night_targets_kb(
+                            game.chat_id,
+                            "watcher",
+                            targets,
+                            allow_skip=True,
+                            show_hero_shield=show_shield,
+                            hero_shield_pct=shield_pct,
+                        ),
+                    )
+                )
+            elif eff_role == RoleId.ANGEL and not p.angel_revive_used:
+                dead_list = [d for d in game.players.values() if not d.alive]
+                if dead_list:
+                    tasks.append(
+                        self._send_dm(
+                            p.user_id,
+                            f"👼 <b>{game.day_number}-TUN · TIRILTIRISH</b>\n\n"
+                            "<blockquote><i>O'yinda 1 marta halok bo'lgan o'yinchini hayotga qaytara olasiz. "
+                            "Kimni tiriltirasiz?</i></blockquote>",
+                            reply_markup=night_targets_kb(
+                                game.chat_id,
+                                "angel",
+                                dead_list,
+                                allow_skip=True,
+                                show_hero_shield=show_shield,
+                                hero_shield_pct=shield_pct,
+                            ),
+                        )
+                    )
+                elif show_shield and p.hero is not None:
+                    tasks.append(
+                        self._send_dm(
+                            p.user_id,
+                            f"🌑 <b>{game.day_number}-TUN · QALQON</b>\n\n"
+                            f"<blockquote><i>{p.hero.label} (Lv.{p.hero_level}) hushyor. Tungi himoyani yoqasizmi?</i></blockquote>",
+                            reply_markup=night_shield_only_kb(game.chat_id, shield_pct),
+                        )
+                    )
             elif eff_role == RoleId.JOURNALIST:
                 targets = [t for t in alive if t.user_id != p.user_id]
                 tasks.append(
@@ -1466,9 +1713,40 @@ class GameManager:
                         )
         return notes
 
+    async def _promote_sergeant_if_needed(self, game: GameState) -> None:
+        """If no Commissar is alive and an alive Sergeant exists, promote Sergeant -> Commissar."""
+        if game.mode == "zombie":
+            return
+        if game.alive_by_role(RoleId.COMMISSAR):
+            return
+        sergeants = game.alive_by_role(RoleId.SERGEANT)
+        if not sergeants:
+            return
+        promoted = sergeants[0]
+        promoted.role_id = RoleId.COMMISSAR
+        await self._send_dm(
+            promoted.user_id,
+            "🕵🏼‍♂️ <b>LAVOZIM KO'TARILDI!</b>\n\n"
+            "<blockquote>Komissar halok bo'ldi — endi siz yangi <b>🕵🏼‍♂️ Komissarsiz</b>!\n"
+            "Keyingi tundanoq tekshirish yoki otish huquqiga egasiz.</blockquote>",
+        )
+        await self._send_group(
+            game.chat_id,
+            "👮‍♂️ <b>SHAHAR YANGILIGI:</b>\n"
+            "<blockquote><i>Serjant halok bo'lgan Komissarning o'rnini egalladi!</i></blockquote>",
+        )
+
     async def resolve_night(self, game: GameState) -> List[str]:
         """Resolve all submitted night actions and return separate morning event messages."""
         reports: List[str] = []
+        visitors_by_target: Dict[int, List[PlayerState]] = {}
+
+        def _record_visit(visitor: PlayerState, target_uid: Optional[int]) -> None:
+            if target_uid is None or visitor.user_id == target_uid:
+                return
+            lst = visitors_by_target.setdefault(target_uid, [])
+            if all(v.user_id != visitor.user_id for v in lst):
+                lst.append(visitor)
 
         # Track Dublyors who entered this night acting on a previously stolen role (expires after 1 night)
         dublyors_acting_tonight = [
@@ -1485,6 +1763,8 @@ class GameManager:
         if lovers and game.night.lover_target is not None:
             blocked_target = game.players.get(game.night.lover_target)
             if blocked_target and blocked_target.alive:
+                lovers[0].last_night_target = blocked_target.user_id
+                _record_visit(lovers[0], blocked_target.user_id)
                 blocked_target.blocked_this_night = True
                 await self._send_dm(
                     blocked_target.user_id,
@@ -1497,6 +1777,8 @@ class GameManager:
             dub = dublyors[0]
             t_target = game.players.get(game.night.dublyor_target)
             if t_target and t_target.alive:
+                dub.last_night_target = t_target.user_id
+                _record_visit(dub, t_target.user_id)
                 t_target.blocked_this_night = True
                 await self._send_dm(
                     t_target.user_id,
@@ -1522,6 +1804,7 @@ class GameManager:
         if wizards and not wizards[0].blocked_this_night and game.night.wizard_target is not None:
             w_target = game.players.get(game.night.wizard_target)
             if w_target and w_target.alive:
+                _record_visit(wizards[0], w_target.user_id)
                 w_target.cursed_this_night = True
                 wizard_cursed_id = w_target.user_id
 
@@ -1533,6 +1816,8 @@ class GameManager:
             bg_target = game.players.get(game.night.bodyguard_target)
             if bg_target and bg_target.alive and bg_target.user_id != bodyguards[0].user_id:
                 active_bodyguard = bodyguards[0]
+                active_bodyguard.last_night_target = bg_target.user_id
+                _record_visit(active_bodyguard, bg_target.user_id)
                 guarded_id = bg_target.user_id
 
         # 2. Lawyer protects from Commissar
@@ -1540,6 +1825,7 @@ class GameManager:
         lawyers = game.alive_by_role(RoleId.LAWYER)
         if lawyers and not lawyers[0].blocked_this_night and game.night.lawyer_target is not None:
             lawyer_protected_id = game.night.lawyer_target
+            _record_visit(lawyers[0], lawyer_protected_id)
 
         # 2b. Journalist compares two players' factions
         journalists = game.alive_by_role(RoleId.JOURNALIST)
@@ -1574,6 +1860,8 @@ class GameManager:
             doc_target = game.players.get(game.night.doctor_target)
             if doc_target and doc_target.alive:
                 doctor_healed_id = doc_target.user_id
+                doctors[0].last_night_target = doc_target.user_id
+                _record_visit(doctors[0], doc_target.user_id)
 
         # 4. Commissar — Investigate OR Shoot
         commissar_shoot_pair: Optional[Tuple[PlayerState, PlayerState]] = None
@@ -1582,6 +1870,7 @@ class GameManager:
             comm = next((c for c in commissars if c.user_id in game.night.acted_users), commissars[0])
             target = game.players.get(game.night.commissar_target)
             if target and target.alive:
+                _record_visit(comm, target.user_id)
                 if game.night.commissar_mode == "shoot":
                     commissar_shoot_pair = (comm, target)
                 else:
@@ -1603,16 +1892,22 @@ class GameManager:
                     else:
                         verdict = "👨🏼 Tinch aholi"
 
-                    await self._send_dm(
-                        comm.user_id,
-                        f"🔍 <b>Tekshiruv natijasi:</b>\n{target.full_name} — <b>{verdict}</b>",
-                    )
+                    check_msg = f"🔍 <b>Tekshiruv natijasi:</b>\n{target.full_name} — <b>{verdict}</b>"
+                    await self._send_dm(comm.user_id, check_msg)
+                    # Sergeant also receives Commissar's check result!
+                    for sgt in game.alive_by_role(RoleId.SERGEANT):
+                        if sgt.user_id != comm.user_id:
+                            await self._send_dm(
+                                sgt.user_id,
+                                f"👮‍♂️ <b>Komissar hisoboti:</b>\n{target.full_name} — <b>{verdict}</b>",
+                            )
 
         # 5. Collect attacks: Mafia, Maniac, Sniper, Commissar (if shooting)
         attack_queue: List[Tuple[PlayerState, PlayerState, str]] = []
 
         mafia_striker, mafia_target = self._select_mafia_strike(game)
         if mafia_striker and mafia_target:
+            _record_visit(mafia_striker, mafia_target.user_id)
             attack_queue.append((mafia_striker, mafia_target, "🤵🏼‍♂️ Mafiya"))
 
         maniacs = [m for m in game.alive_by_role(RoleId.MANIAC) if not m.blocked_this_night]
@@ -1620,6 +1915,7 @@ class GameManager:
             maniac_actor = next((m for m in maniacs if m.user_id in game.night.acted_users), maniacs[0])
             m_target = game.players.get(game.night.maniac_target)
             if m_target and m_target.alive:
+                _record_visit(maniac_actor, m_target.user_id)
                 attack_queue.append((maniac_actor, m_target, "🔪 Manyak"))
 
         snipers = [
@@ -1632,6 +1928,7 @@ class GameManager:
             if s_target and s_target.alive:
                 if sniper_actor.stolen_role_id != RoleId.SNIPER:
                     sniper_actor.ammo -= 1
+                _record_visit(sniper_actor, s_target.user_id)
                 attack_queue.append((sniper_actor, s_target, "🎯 Snayper"))
 
         if commissar_shoot_pair is not None:
@@ -1690,13 +1987,14 @@ class GameManager:
             if (
                 guarded_id is not None
                 and h_defender.user_id == guarded_id
-                and bodyguard_actor is not None
-                and bodyguard_actor.alive
-                and bodyguard_actor.user_id != h_attacker.user_id
+                and active_bodyguard is not None
+                and active_bodyguard.alive
+                and active_bodyguard.user_id != h_attacker.user_id
             ):
-                actual_def = bodyguard_actor
+                actual_def = active_bodyguard
                 bg_note = f"🛡️ <b>Qorovul</b> {h_defender.mention_html} ni geroy zarbasidan to'sib qoldi!\n"
 
+            _record_visit(h_attacker, h_defender.user_id)
             attacked_ids.add(actual_def.user_id)
             h_outcome = resolve_hero_strike(
                 h_attacker,
@@ -1784,8 +2082,53 @@ class GameManager:
                                 f"🧟 {z_target.mention_html} zombi tomonidan tishlandi va <b>ZOMBI</b>ga aylandi!"
                             )
 
+        # 6b. Angel (Farishta) resurrection (once per game)
+        angels = [a for a in game.alive_by_role(RoleId.ANGEL) if not a.blocked_this_night and not a.angel_revive_used]
+        if angels and game.night.angel_target is not None:
+            revived = game.players.get(game.night.angel_target)
+            if revived is not None and not revived.alive:
+                angels[0].angel_revive_used = True
+                revived.alive = True
+                revived.hp = revived.max_hp
+                await self._send_dm(
+                    revived.user_id,
+                    "👼 <b>MOG'JIZA!</b>\n\n"
+                    "<blockquote><b>Farishta</b> sizni hayotga qaytardi! Endi yana o'yindasiz.</blockquote>",
+                )
+                reports.append(
+                    f"<blockquote>👼 <b>TIRILISH:</b> <b>{revived.mention_html}</b>\n"
+                    "<i>Farishta uni zulmatdan qutqarib, hayotga qaytardi!</i></blockquote>"
+                )
+
+        # 6c. Watcher (Kuzatuvchi) report: who visited the watched player tonight
+        watchers = [w for w in game.alive_by_role(RoleId.WATCHER) if not w.blocked_this_night]
+        if watchers and game.night.watcher_target is not None:
+            watcher = watchers[0]
+            watched = game.players.get(game.night.watcher_target)
+            if watched is not None:
+                watcher.last_night_target = watched.user_id
+                visitors = [
+                    v for v in visitors_by_target.get(watched.user_id, [])
+                    if v.user_id != watcher.user_id
+                ]
+                if visitors:
+                    v_names = ", ".join(f"<b>{escape(v.full_name)}</b>" for v in visitors)
+                    w_report = (
+                        f"🔎 <b>Kuzatuv natijasi ({escape(watched.full_name)}):</b>\n"
+                        f"<blockquote>Bu kecha uning oldiga kelganlar: {v_names}</blockquote>"
+                    )
+                else:
+                    w_report = (
+                        f"🔎 <b>Kuzatuv natijasi ({escape(watched.full_name)}):</b>\n"
+                        "<blockquote><i>Bu kecha uning oldiga hech kim kelmadi.</i></blockquote>"
+                    )
+                await self._send_dm(watcher.user_id, w_report)
+
         # Para mode: linked partner deaths after night kills
         reports.extend(self._apply_para_linked_deaths(game))
+
+        # Promote Sergeant to Commissar if Commissar died tonight
+        await self._promote_sergeant_if_needed(game)
 
         # Expire Dublyor stolen role after performing it for 1 night, then apply tonight's new steals for tomorrow
         for dp in dublyors_acting_tonight:
@@ -1849,7 +2192,12 @@ class GameManager:
                     for ln in self._apply_para_linked_deaths(game):
                         await self._send_group(game.chat_id, ln)
 
-        counts = Counter(tid for tid in game.day_votes.values() if tid != 0)
+        counts: Counter = Counter()
+        for voter_uid, tid in game.day_votes.items():
+            if tid != 0:
+                voter_p = game.players.get(voter_uid)
+                weight = 2 if (voter_p is not None and voter_p.role_id == RoleId.MAYOR) else 1
+                counts[tid] += weight
         if not counts:
             await self._send_group(game.chat_id, "🤷 Hech kim ovoz bermadi. Bugun hech kim osilmadi.")
             return None
@@ -1871,6 +2219,7 @@ class GameManager:
         game.lynch_candidate_id = candidate_id
         game.lynch_votes.clear()
         game.lynch_message_id = None
+        game.judge_vetoed_today = False
         lynch_event = game.begin_phase(GamePhase.LYNCH)
 
         lynch_msg = await self._send_group(
@@ -1884,13 +2233,44 @@ class GameManager:
         if lynch_msg is not None:
             game.lynch_message_id = lynch_msg.message_id
 
+        # Prompt alive Judge (Sudya) privately with once-per-game Veto button
+        judges = [
+            j for j in game.alive_by_role(RoleId.JUDGE)
+            if not j.judge_veto_used and j.user_id != candidate_id
+        ]
+        for j in judges:
+            await self._send_dm(
+                j.user_id,
+                "⚖️ <b>SUDYA VETO HUQUQI</b>\n\n"
+                f"<blockquote>Shahar <b>{escape(candidate.full_name)}</b> ni osish bo'yicha ovoz bermoqda.\n"
+                "O'yinda 1 marta bu hukmni bekor qila olasiz!</blockquote>",
+                reply_markup=judge_veto_kb(game.chat_id, day_number=game.day_number),
+            )
+
         await self._wait_event(lynch_event, lynch_dur)
         await self._clear_reply_markup(game.chat_id, game.lynch_message_id)
 
-        yes_voters = [uid for uid, hang in game.lynch_votes.items() if hang]
-        no_count = sum(1 for hang in game.lynch_votes.values() if not hang)
+        if game.judge_vetoed_today:
+            veto_msg = (
+                "⚖️ <b>SUDYA VETO QO'YDI!</b>\n"
+                f"<blockquote><i>Sudya o'z vakolatidan foydalanib, {candidate.mention_html} ning "
+                "osilish hukmini bekor qildi!</i></blockquote>"
+            )
+            await self._send_group(game.chat_id, veto_msg)
+            return None
 
-        if len(yes_voters) > no_count:
+        yes_voters = [uid for uid, hang in game.lynch_votes.items() if hang]
+        yes_weight = sum(
+            2 if (game.players.get(uid) and game.players[uid].role_id == RoleId.MAYOR) else 1
+            for uid in yes_voters
+        )
+        no_count = sum(
+            2 if (game.players.get(uid) and game.players[uid].role_id == RoleId.MAYOR) else 1
+            for uid, hang in game.lynch_votes.items()
+            if not hang
+        )
+
+        if yes_weight > no_count:
             candidate.alive = False
             candidate.hp = 0
             msg = (
@@ -1927,11 +2307,12 @@ class GameManager:
                 msg += "\n\n" + "\n".join(linked_notes)
 
             await self._send_group(game.chat_id, msg)
+            await self._promote_sergeant_if_needed(game)
             return msg
 
         await self._send_group(
             game.chat_id,
-            f"🕊️ {candidate.mention_html} oqlandi (👍 {len(yes_voters)} / 👎 {no_count}).",
+            f"🕊️ {candidate.mention_html} oqlandi (👍 {yes_weight} / 👎 {no_count}).",
         )
         return None
 
@@ -1957,6 +2338,7 @@ class GameManager:
         losers_lines: List[str] = []
         batch_payload: List[Dict[str, Any]] = []
         player_dm_meta: List[Tuple[PlayerState, bool, int, int]] = []
+        is_double_event = game.double_event or await self.db.is_double_event()
 
         for p in game.players.values():
             # Dead players CANNOT win (except Suicide whose solo win condition is being lynched)
@@ -1980,6 +2362,8 @@ class GameManager:
                 coin_reward += self.config.hero_block_coin_bonus
             if p.is_vip:
                 coin_reward = int(round(coin_reward * 1.5))
+            if is_double_event:
+                coin_reward *= 2
             if p.has_item("double_reward"):
                 p.use_item_local("double_reward")
                 await self.db.consume_item(p.user_id, "double_reward")
@@ -2106,15 +2490,16 @@ class GameManager:
 
         self.games.pop(game.chat_id, None)
         self._cleanup_chat_resources(game.chat_id)
+        await self._persist_active_games()
 
     def format_alive_list(self, game: GameState) -> str:
         alive = game.alive_players()
-        dead = [p for p in game.players.values() if not p.alive]
         lines = [f"👥 <b>SHAHAR RO'YXATI</b>  ·  Tirik: <b>{len(alive)}</b>", ""]
-        for p in alive:
-            lines.append(f"▪ <b>{p.mention_html}</b>")
-        for p in dead:
-            lines.append(f"▪ <s>{escape(p.full_name)}</s>")
+        for idx, p in enumerate(game.players.values(), start=1):
+            if p.alive:
+                lines.append(f"{idx}. ▪ <b>{p.mention_html}</b>")
+            else:
+                lines.append(f"{idx}. ▪ <s>{escape(p.full_name)}</s>")
         return "\n".join(lines)
 
     async def _run_game_loop(self, game: GameState) -> None:

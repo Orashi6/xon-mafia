@@ -32,6 +32,8 @@ class PlayerState:
     hero: Optional[Hero] = None
     hero_level: int = 0
     is_vip: bool = False
+    vip_badge: str = "👑"
+    last_words: str = ""
 
     # Per-game inventory snapshot (item_id -> count)
     items: Dict[str, int] = field(default_factory=dict)
@@ -43,6 +45,9 @@ class PlayerState:
     blocked_this_night: bool = False
     cursed_this_night: bool = False   # Cursed by Wizard: hero defense disabled tonight
     afk_strikes: int = 0
+    angel_revive_used: bool = False   # Farishta: once per game resurrection
+    judge_veto_used: bool = False     # Sudya: once per game lynch veto
+    last_night_target: Optional[int] = None  # No-repeat target tracking
 
     # Special game modes & Dublyor state
     is_zombie: bool = False            # Zombie mode: infected player
@@ -73,7 +78,8 @@ class PlayerState:
             .replace("<", "&lt;")
             .replace(">", "&gt;")
         )
-        return f'<a href="tg://user?id={self.user_id}">{safe}</a>'
+        prefix = f"{self.vip_badge} " if self.is_vip and self.vip_badge else ""
+        return f'{prefix}<a href="tg://user?id={self.user_id}">{safe}</a>'
 
     @property
     def hero_badge(self) -> str:
@@ -105,6 +111,8 @@ class NightActions:
     bodyguard_target: Optional[int] = None
     wizard_target: Optional[int] = None
     dublyor_target: Optional[int] = None
+    watcher_target: Optional[int] = None
+    angel_target: Optional[int] = None
     journalist_first: Optional[int] = None
     journalist_second: Optional[int] = None
     zombie_votes: Dict[int, int] = field(default_factory=dict)  # zombie_uid -> target_uid
@@ -125,6 +133,8 @@ class NightActions:
         self.bodyguard_target = None
         self.wizard_target = None
         self.dublyor_target = None
+        self.watcher_target = None
+        self.angel_target = None
         self.journalist_first = None
         self.journalist_second = None
         self.zombie_votes.clear()
@@ -148,6 +158,7 @@ class GameState:
     lynch_candidate_id: Optional[int] = None
     lynch_votes: Dict[int, bool] = field(default_factory=dict)   # voter_uid -> True(hang)/False(spare)
     lynch_message_id: Optional[int] = None
+    judge_vetoed_today: bool = False
     suicide_winner_id: Optional[int] = None
     last_will_deadlines: Dict[int, float] = field(default_factory=dict)  # dead_uid -> monotonic expiry
 
@@ -158,6 +169,13 @@ class GameState:
     spectator_silence: bool = True
     min_players: int = 4
     disabled_roles: Set[RoleId] = field(default_factory=set)
+    lobby_time: int = 0
+    night_time: int = 0
+    day_time: int = 0
+    vote_time: int = 0
+    allow_items: bool = True
+    allow_heroes: bool = True
+    double_event: bool = False
 
     # Lobby & async coordination
     lobby_message_id: Optional[int] = None
@@ -207,7 +225,10 @@ class GameState:
                 RoleId.WIZARD,
                 RoleId.JOURNALIST,
                 RoleId.DUBLYOR,
+                RoleId.WATCHER,
             ):
+                actors.add(p.user_id)
+            elif eff == RoleId.ANGEL and not p.angel_revive_used and any(not pl.alive for pl in self.players.values()):
                 actors.add(p.user_id)
             elif eff == RoleId.SNIPER and (p.ammo > 0 or p.stolen_role_id == RoleId.SNIPER):
                 actors.add(p.user_id)

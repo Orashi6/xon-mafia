@@ -137,7 +137,7 @@ async def cb_night_action(cb: CallbackQuery, game_manager: GameManager) -> None:
         else:
             game = game_manager.get_game(chat_id)
             player = game.players.get(cb.from_user.id) if game else None
-            if player and player.role_id == RoleId.CIVILIAN:
+            if player and player.role_id in (RoleId.CIVILIAN, RoleId.SERGEANT, RoleId.JUDGE, RoleId.MAYOR):
                 try:
                     await cb.message.edit_text(f"✅ {msg}", parse_mode="HTML")
                 except TelegramAPIError:
@@ -233,6 +233,27 @@ async def cb_lynch_vote(cb: CallbackQuery, game_manager: GameManager) -> None:
             await cb.message.edit_reply_markup(
                 reply_markup=lynch_kb(chat_id, yes_c, no_c, day_number=cur_day)
             )
+        except TelegramAPIError:
+            pass
+
+
+@router.callback_query(F.data.startswith("judge:veto:"))
+async def cb_judge_veto(cb: CallbackQuery, game_manager: GameManager) -> None:
+    parts = (cb.data or "").split(":")
+    if len(parts) != 4:
+        await cb.answer("Noto'g'ri so'rov.", show_alert=True)
+        return
+    try:
+        chat_id = int(parts[2])
+        day_number = int(parts[3])
+    except ValueError:
+        await cb.answer("Noto'g'ri ma'lumot.", show_alert=True)
+        return
+    ok, msg = game_manager.submit_judge_veto(chat_id, cb.from_user.id, day_number=day_number)
+    await cb.answer(msg, show_alert=True)
+    if ok and cb.message is not None:
+        try:
+            await cb.message.edit_text(f"⚖️ <b>{msg}</b>", parse_mode="HTML")
         except TelegramAPIError:
             pass
 

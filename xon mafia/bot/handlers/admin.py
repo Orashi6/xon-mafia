@@ -1,31 +1,45 @@
 from __future__ import annotations
 
 import asyncio
+import csv
+import io
+import logging
+import os
+import platform
+import resource
+import sys
+import time
+from collections import deque
 from html import escape
-from typing import Dict, Optional, Tuple
+from typing import Deque, Dict, List, Optional, Tuple
 
 from aiogram import Bot, F, Router
 from aiogram.exceptions import TelegramAPIError, TelegramRetryAfter
 from aiogram.filters import Command, CommandObject
-from aiogram.types import CallbackQuery, Message
+from aiogram.types import BufferedInputFile, CallbackQuery, Message
 
 from bot.config import Config
 from bot.database import Database, UserProfile
 from bot.game.engine import GameManager
 from bot.keyboards.builders import (
+    admin_audit_kb,
     admin_broadcast_confirm_kb,
+    admin_broadcast_scope_kb,
     admin_cancel_input_kb,
     admin_channels_kb,
     admin_grant_hero_kb,
     admin_hero_prices_kb,
     admin_home_kb,
     admin_item_prices_kb,
+    admin_monitor_kb,
     admin_other_prices_kb,
     admin_phase_media_kb,
     admin_prices_hub_kb,
     admin_promos_kb,
     admin_rates_kb,
+    admin_role_prices_kb,
     admin_stars_kb,
+    admin_subadmins_kb,
     admin_user_manage_kb,
     admin_users_kb,
     admin_welcome_kb,
@@ -33,20 +47,62 @@ from bot.keyboards.builders import (
 )
 from bot.models.heroes import get_hero, list_heroes
 from bot.models.items import get_item
+from bot.models.roles import ROLE_SHOP_CATALOG, ROLES, RoleId
 
 router = Router(name="admin")
 
 USERS_PER_PAGE = 8
+_BOT_STARTED_AT = time.monotonic()
+_RECENT_ERROR_LOGS: Deque[str] = deque(maxlen=15)
 _pending_admin_action: Dict[int, str] = {}
-_pending_broadcast: Dict[int, Tuple[int, int]] = {}  # admin_id -> (source_chat_id, source_msg_id)
+_pending_broadcast: Dict[int, Tuple[int, int, str]] = {}  # admin_id -> (src_chat_id, src_msg_id, scope)
+
+
+class _RecentErrorHandler(logging.Handler):
+    def emit(self, record: logging.LogRecord) -> None:
+        if record.levelno >= logging.WARNING:
+            try:
+                ts = time.strftime("%H:%M:%S")
+                msg = f"[{ts}] {record.levelname}: {record.getMessage()}"[:180]
+                _RECENT_ERROR_LOGS.append(msg)
+            except Exception:
+                pass
+
+
+logging.getLogger().addHandler(_RecentErrorHandler())
+
+
+def _is_owner_id(user_id: int, config: Config) -> bool:
+    return user_id in config.admin_ids
 
 
 def _is_admin_id(user_id: int, config: Config) -> bool:
     return user_id in config.admin_ids
 
 
+async def _has_admin_access(user_id: int, db: Database, config: Config) -> bool:
+    return (user_id in config.admin_ids) or await db.is_sub_admin(user_id)
+
+
 def _is_admin(message: Message, config: Config) -> bool:
     return message.from_user is not None and _is_admin_id(message.from_user.id, config)
+
+
+async def _notify_log_chat(bot: Optional[Bot], db: Database, text: str) -> None:
+    if bot is None:
+        return
+    log_cid = await db.get_admin_log_chat()
+    if log_cid is None:
+        return
+    try:
+        await bot.send_message(log_cid, text, parse_mode="HTML")
+    except TelegramAPIError:
+        pass
+
+
+async def _admin_home_markup(db: Database, user_id: int, config: Config):
+    maint, ev2x = await asyncio.gather(db.is_maintenance(), db.is_double_event())
+    return admin_home_kb(maint, ev2x, is_owner=_is_owner_id(user_id, config))
 
 
 async def _safe_edit(cb: CallbackQuery, text: str, reply_markup=None) -> None:
@@ -85,16 +141,65 @@ async def _build_admin_home_text(db: Database, game_manager: GameManager) -> str
     stats = await db.get_bot_stats()
     w_coin, w_olmos = await db.get_welcome_bonus()
     maint = await db.is_maintenance()
+    ev2x = await db.is_double_event()
     maint_str = "🔴 YONIQ" if maint else "🟢 O'chiq"
+    ev_str = "🔥 2X YONIQ" if ev2x else "⚪ Oddiy"
     return (
         "🛠️ <b>ADMIN PANEL</b>\n\n"
-        f"🗄️ Baza: <b>{db.backend_label}</b> · Holat: {maint_str}\n"
+        f"🗄️ Baza: <b>{db.backend_label}</b> · Holat: {maint_str} · Event: <b>{ev_str}</b>\n"
         f"👥 Userlar: <b>{stats['total_users']:,}</b> · 👑 VIP: <b>{stats['vip_users']}</b> · 🚫 {stats['banned_users']}\n"
         f"💵 Xon Coin: <b>{stats['total_coin']:,}</b> · 💎 Olmos: <b>{stats['total_olmos']:,}</b>\n"
         f"⭐ Stars: <b>{stats['total_stars_earned']:,} ⭐</b> ({stats['star_payments_count']} to'lov)\n"
         f"🎁 Welcome: <b>{w_coin:,} 💵 + {w_olmos:,} 💎</b> · 📣 Kanallar: <b>{stats['required_channels_count']}</b>\n"
         f"🎮 Faol o'yinlar: <b>{len(game_manager.games)}</b>"
     )
+
+
+async def build_server_monitor_text(db: Database, game_manager: GameManager) -> str:
+    uptime_s = max(0, int(time.monotonic() - _BOT_STARTED_AT))
+    h, rem = divmod(uptime_s, 3600)
+    m, s = divmod(rem, 60)
+    ru = resource.getrusage(resource.RUSAGE_SELF)
+    # macOS reports ru_maxrss in bytes, Linux in kilobytes
+    ram_mb = (ru.ru_maxrss / (1024 * 1024)) if sys.platform == "darwin" else (ru.ru_maxrss / 1024)
+    try:
+        load1, load5, _ = os.getloadavg()
+        cpu_str = f"{load1:.2f} / {load5:.2f}"
+    except (AttributeError, OSError):
+        cpu_str = "N/A"
+    ping_ms = await db.ping_ms()
+    active_players = sum(len(g.players) for g in game_manager.games.values())
+    try:
+        tasks_cnt = len(asyncio.all_tasks())
+    except RuntimeError:
+        tasks_cnt = 0
+
+    err_block = (
+        "\n".join(f"  • <code>{escape(line)}</code>" for line in list(_RECENT_ERROR_LOGS)[-5:])
+        if _RECENT_ERROR_LOGS
+        else "  <i>✅ So'nggi xatoliklar yo'q</i>"
+    )
+    return (
+        "🖥️ <b>SERVER VA BOT MONITORINGI</b>\n\n"
+        "<blockquote>"
+        f"⏱️ Uptime: <b>{h}s {m}d {s}son</b>  ·  PID: <code>{os.getpid()}</code>\n"
+        f"💾 RAM: <b>{ram_mb:.1f} MB</b>  ·  ⚙️ CPU Load: <b>{cpu_str}</b>\n"
+        f"🗄️ DB Ping: <b>{ping_ms:.1f} ms</b>  ·  🐍 Python: <b>{platform.python_version()}</b>\n"
+        f"🔄 Asyncio Tasks: <b>{tasks_cnt}</b>\n"
+        f"🎮 Faol o'yinlar: <b>{len(game_manager.games)}</b>  ·  👥 O'yinchilar: <b>{active_players}</b>"
+        "</blockquote>\n\n"
+        "📋 <b>Oxirgi ogohlantirish / xatolar:</b>\n"
+        f"{err_block}"
+    )
+
+
+def build_csv_bytes(rows: List[Dict], fieldnames: List[str]) -> bytes:
+    buf = io.StringIO()
+    writer = csv.DictWriter(buf, fieldnames=fieldnames, extrasaction="ignore")
+    writer.writeheader()
+    for row in rows:
+        writer.writerow(row)
+    return buf.getvalue().encode("utf-8-sig")
 
 
 async def _build_promos_admin_text(db: Database) -> str:
@@ -189,29 +294,36 @@ async def _run_broadcast(
     source_chat_id: Optional[int] = None,
     source_message_id: Optional[int] = None,
     text: Optional[str] = None,
+    scope: str = "users",
 ) -> Tuple[int, int]:
-    user_ids = await db.get_all_user_ids()
+    targets: List[int] = []
+    if scope in ("users", "all"):
+        targets.extend(await db.get_all_user_ids())
+    if scope in ("groups", "all"):
+        targets.extend(await db.get_all_group_chat_ids())
+    # Deduplicate while preserving order
+    unique_targets = list(dict.fromkeys(targets))
     sent = 0
     failed = 0
 
-    async def _deliver(uid: int) -> None:
+    async def _deliver(chat_id: int) -> None:
         if source_chat_id is not None and source_message_id is not None:
             await bot.copy_message(
-                chat_id=uid,
+                chat_id=chat_id,
                 from_chat_id=source_chat_id,
                 message_id=source_message_id,
             )
         elif text is not None:
-            await bot.send_message(chat_id=uid, text=text, parse_mode="HTML")
+            await bot.send_message(chat_id=chat_id, text=text, parse_mode="HTML")
 
-    for uid in user_ids:
+    for target_cid in unique_targets:
         try:
-            await _deliver(uid)
+            await _deliver(target_cid)
             sent += 1
         except TelegramRetryAfter as exc:
             await asyncio.sleep(min(float(exc.retry_after) + 0.5, 30.0))
             try:
-                await _deliver(uid)
+                await _deliver(target_cid)
                 sent += 1
             except TelegramAPIError:
                 failed += 1
@@ -333,7 +445,7 @@ async def cmd_admin(
 ) -> None:
     if message.from_user is None:
         return
-    if not _is_admin(message, config):
+    if not await _has_admin_access(message.from_user.id, db, config):
         if message.chat.type == "private":
             await message.answer(
                 "🔒 <b>Admin huquqi yo'q.</b>\n\n"
@@ -344,8 +456,8 @@ async def cmd_admin(
             )
         return
     text = await _build_admin_home_text(db, game_manager)
-    maint = await db.is_maintenance()
-    await message.answer(text, parse_mode="HTML", reply_markup=admin_home_kb(maint))
+    kb = await _admin_home_markup(db, message.from_user.id, config)
+    await message.answer(text, parse_mode="HTML", reply_markup=kb)
 
 
 @router.message(Command("user"))
@@ -638,12 +750,12 @@ async def cb_admin_home(
     game_manager: GameManager,
     config: Config,
 ) -> None:
-    if not _is_admin_id(cb.from_user.id, config):
+    if not await _has_admin_access(cb.from_user.id, db, config):
         await cb.answer("❌ Faqat adminlar uchun!", show_alert=True)
         return
     text = await _build_admin_home_text(db, game_manager)
-    maint = await db.is_maintenance()
-    await _safe_edit(cb, text, reply_markup=admin_home_kb(maint))
+    kb = await _admin_home_markup(db, cb.from_user.id, config)
+    await _safe_edit(cb, text, reply_markup=kb)
     await cb.answer()
 
 
@@ -654,12 +766,56 @@ async def cb_admin_stats(
     game_manager: GameManager,
     config: Config,
 ) -> None:
-    if not _is_admin_id(cb.from_user.id, config):
+    if not await _has_admin_access(cb.from_user.id, db, config):
         await cb.answer("❌ Faqat adminlar uchun!", show_alert=True)
         return
     text = await _build_admin_stats_text(db, game_manager)
-    await _safe_edit(cb, text, reply_markup=admin_home_kb())
+    kb = await _admin_home_markup(db, cb.from_user.id, config)
+    await _safe_edit(cb, text, reply_markup=kb)
     await cb.answer()
+
+
+@router.callback_query(F.data == "adm:monitor")
+async def cb_admin_monitor(
+    cb: CallbackQuery,
+    db: Database,
+    game_manager: GameManager,
+    config: Config,
+) -> None:
+    if not await _has_admin_access(cb.from_user.id, db, config):
+        await cb.answer("❌ Faqat adminlar uchun!", show_alert=True)
+        return
+    text = await build_server_monitor_text(db, game_manager)
+    await _safe_edit(cb, text, reply_markup=admin_monitor_kb())
+    await cb.answer()
+
+
+@router.callback_query(F.data == "adm:event2x")
+async def cb_admin_toggle_2x(
+    cb: CallbackQuery,
+    db: Database,
+    game_manager: GameManager,
+    config: Config,
+) -> None:
+    if not await _has_admin_access(cb.from_user.id, db, config):
+        await cb.answer("❌ Faqat adminlar uchun!", show_alert=True)
+        return
+    cur = await db.is_double_event()
+    new_val = await db.set_double_event(not cur)
+    await db.log_admin_action(cb.from_user.id, "double_event", details="ON" if new_val else "OFF")
+    await _notify_log_chat(
+        cb.bot,
+        db,
+        f"🔥 <b>2X EVENT {'YOQILDI' if new_val else 'O‘CHIRILDI'}</b> · Admin: <code>{cb.from_user.id}</code>",
+    )
+    await cb.answer(
+        "🔥 2x Event YOQILDI! Barcha o'yinlarda 2 barobar Xon Coin mukofoti."
+        if new_val
+        else "⚪ 2x Event O'CHIRILDI.",
+        show_alert=True,
+    )
+    kb = await _admin_home_markup(db, cb.from_user.id, config)
+    await _safe_edit(cb, await _build_admin_home_text(db, game_manager), reply_markup=kb)
 
 
 @router.callback_query(F.data == "adm:games")
@@ -1086,15 +1242,41 @@ async def cb_admin_cancel(
 
 
 @router.callback_query(F.data == "adm:broadcast")
-async def cb_admin_broadcast(cb: CallbackQuery, config: Config) -> None:
-    if not _is_admin_id(cb.from_user.id, config):
+async def cb_admin_broadcast(cb: CallbackQuery, db: Database, config: Config) -> None:
+    if not await _has_admin_access(cb.from_user.id, db, config):
         await cb.answer("❌ Faqat adminlar uchun!", show_alert=True)
         return
-    _pending_admin_action[cb.from_user.id] = "broadcast"
+    u_cnt = len(await db.get_all_user_ids())
+    g_cnt = len(await db.get_all_group_chat_ids())
     await _safe_edit(
         cb,
-        "📢 <b>BROADCAST</b>\n\n"
-        "Barcha foydalanuvchilarga yubormoqchi bo'lgan xabaringizni shu yerga yuboring "
+        "📢 <b>BROADCAST · AUDITORIYANI TANLANG</b>\n\n"
+        f"👤 Foydalanuvchilar: <b>{u_cnt:,}</b>\n"
+        f"👥 Guruhlar: <b>{g_cnt:,}</b>\n\n"
+        "Xabar kimlarga yuborilsin?",
+        reply_markup=admin_broadcast_scope_kb(),
+    )
+    await cb.answer()
+
+
+@router.callback_query(F.data.startswith("adm:bcast_scope:"))
+async def cb_admin_broadcast_scope(cb: CallbackQuery, db: Database, config: Config) -> None:
+    if not await _has_admin_access(cb.from_user.id, db, config):
+        await cb.answer("❌ Faqat adminlar uchun!", show_alert=True)
+        return
+    scope = (cb.data or "").split(":")[-1]
+    if scope not in ("users", "groups", "all"):
+        scope = "users"
+    _pending_admin_action[cb.from_user.id] = f"broadcast:{scope}"
+    labels = {
+        "users": "👤 Faqat foydalanuvchilar",
+        "groups": "👥 Faqat guruhlar",
+        "all": "🌐 Barcha foydalanuvchi va guruhlar",
+    }
+    await _safe_edit(
+        cb,
+        f"📢 <b>BROADCAST ({labels[scope]})</b>\n\n"
+        "Yubormoqchi bo'lgan xabaringizni shu yerga yuboring "
         "(matn, rasm, video yoki boshqa media bo'lishi mumkin):",
         reply_markup=admin_cancel_input_kb(),
     )
@@ -1219,20 +1401,24 @@ async def cb_admin_del_ch(cb: CallbackQuery, db: Database, config: Config) -> No
     and not (m.text or "").startswith("/"),
 )
 async def on_admin_pending_input(message: Message, db: Database, config: Config) -> None:
-    if message.from_user is None or not _is_admin(message, config):
+    if message.from_user is None or not await _has_admin_access(message.from_user.id, db, config):
         return
     action = _pending_admin_action.pop(message.from_user.id, None)
     if action is None:
         return
 
-    if action == "broadcast":
+    if action == "broadcast" or action.startswith("broadcast:"):
         if message.bot is None:
             return
-        _pending_broadcast[message.from_user.id] = (message.chat.id, message.message_id)
-        total_targets = len(await db.get_all_user_ids())
+        scope = action.split(":", 1)[1] if ":" in action else "users"
+        _pending_broadcast[message.from_user.id] = (message.chat.id, message.message_id, scope)
+        u_cnt = len(await db.get_all_user_ids()) if scope in ("users", "all") else 0
+        g_cnt = len(await db.get_all_group_chat_ids()) if scope in ("groups", "all") else 0
+        total_targets = u_cnt + g_cnt
+        scope_lbl = {"users": "foydalanuvchiga", "groups": "guruhga", "all": "foydalanuvchi va guruhga"}.get(scope, "qabul qiluvchiga")
         await message.answer(
             f"📢 <b>BROADCAST TASDIQLASH</b>\n\n"
-            f"Yuqoridagi xabar <b>{total_targets:,} ta</b> faol foydalanuvchiga yuborilsinmi?",
+            f"Yuqoridagi xabar <b>{total_targets:,} ta</b> {scope_lbl} yuborilsinmi?",
             parse_mode="HTML",
             reply_markup=admin_broadcast_confirm_kb(),
         )
@@ -1405,6 +1591,84 @@ async def on_admin_pending_input(message: Message, db: Database, config: Config)
         )
         return
 
+    if action.startswith("prole:"):
+        role_val = action.split(":", 1)[1]
+        try:
+            rid = RoleId(role_val)
+            role = ROLES[rid]
+        except (ValueError, KeyError):
+            await message.answer("❌ Rol topilmadi.")
+            return
+        cur_c, cur_o = await db.get_role_price(role_val)
+        parsed = parse_price_input(raw, default_is_olmos=(cur_o > 0 and cur_c == 0))
+        if parsed is None:
+            await message.answer(
+                "❌ Format: <code>800</code>, <code>800 coin</code>, <code>15 olmos</code> yoki <code>500 5</code>",
+                parse_mode="HTML",
+            )
+            return
+        new_c, new_o = await db.set_role_price(role_val, coin=parsed[0], olmos=parsed[1])
+        await db.log_admin_action(message.from_user.id, "set_role_price", role_val, f"{new_c}c/{new_o}o")
+        role_prices = await db.get_all_role_prices()
+        await message.answer(
+            f"✅ <b>{role.label}</b> yangi narxi: <b>{format_price_pair(new_c, new_o)}</b>",
+            parse_mode="HTML",
+            reply_markup=admin_role_prices_kb(role_prices),
+        )
+        return
+
+    if action == "add_subadmin":
+        if not _is_owner_id(message.from_user.id, config):
+            await message.answer("❌ Faqat asosiy egasi Sub-Admin qo'sha oladi.")
+            return
+        target = await _resolve_target_user(message, db, raw)
+        if target is None:
+            if raw.isdigit():
+                await db.add_sub_admin(int(raw), message.from_user.id)
+                await db.log_admin_action(message.from_user.id, "add_subadmin", raw)
+                subs = await db.list_sub_admins()
+                await message.answer(
+                    f"✅ <code>{raw}</code> Sub-Admin qilib tayinlandi!",
+                    parse_mode="HTML",
+                    reply_markup=admin_subadmins_kb(subs),
+                )
+                return
+            await message.answer("❌ Foydalanuvchi topilmadi. ID yoki @username kiriting.")
+            return
+        await db.add_sub_admin(target.user_id, message.from_user.id)
+        await db.log_admin_action(message.from_user.id, "add_subadmin", str(target.user_id), target.full_name)
+        subs = await db.list_sub_admins()
+        await message.answer(
+            f"✅ <b>{escape(target.full_name)}</b> (<code>{target.user_id}</code>) Sub-Admin qilib tayinlandi!",
+            parse_mode="HTML",
+            reply_markup=admin_subadmins_kb(subs),
+        )
+        return
+
+    if action == "set_logchat":
+        if not _is_owner_id(message.from_user.id, config):
+            await message.answer("❌ Faqat asosiy egasi sozlay oladi.")
+            return
+        if raw.lower() in ("off", "clear", "0", "del"):
+            await db.set_admin_log_chat(None)
+            kb = await _admin_home_markup(db, message.from_user.id, config)
+            await message.answer("🗑️ Admin log guruhi o'chirildi.", reply_markup=kb)
+            return
+        try:
+            log_cid = int(raw)
+        except ValueError:
+            await message.answer("❌ Guruh chat ID sini kiriting (masalan: <code>-1001234567890</code>) yoki <code>off</code>.", parse_mode="HTML")
+            return
+        await db.set_admin_log_chat(log_cid)
+        await db.log_admin_action(message.from_user.id, "set_logchat", str(log_cid))
+        kb = await _admin_home_markup(db, message.from_user.id, config)
+        await message.answer(
+            f"✅ Admin log guruhi o'rnatildi: <code>{log_cid}</code>",
+            parse_mode="HTML",
+            reply_markup=kb,
+        )
+        return
+
 
 # ---------------- MAINTENANCE, AUDIT LOG, PROMOS & BROADCAST CONFIRM ----------------
 
@@ -1458,14 +1722,14 @@ async def cmd_del_promo(message: Message, command: CommandObject, db: Database, 
 
 @router.callback_query(F.data == "adm:bcast_go")
 async def cb_admin_broadcast_confirm(cb: CallbackQuery, db: Database, config: Config) -> None:
-    if not _is_admin_id(cb.from_user.id, config) or cb.bot is None:
+    if not await _has_admin_access(cb.from_user.id, db, config) or cb.bot is None:
         await cb.answer("❌ Faqat adminlar uchun!", show_alert=True)
         return
     pending = _pending_broadcast.pop(cb.from_user.id, None)
     if pending is None:
         await cb.answer("⏳ Tasdiqlash muddati tugagan.", show_alert=True)
         return
-    src_chat_id, src_msg_id = pending
+    src_chat_id, src_msg_id, scope = pending
     await cb.answer("📢 Yuborilmoqda...")
     await _safe_edit(cb, "📢 <b>Broadcast ketmoqda...</b>")
     sent, failed = await _run_broadcast(
@@ -1473,13 +1737,19 @@ async def cb_admin_broadcast_confirm(cb: CallbackQuery, db: Database, config: Co
         db,
         source_chat_id=src_chat_id,
         source_message_id=src_msg_id,
+        scope=scope,
     )
-    await db.log_admin_action(cb.from_user.id, "broadcast", details=f"sent={sent}, failed={failed}")
-    maint = await db.is_maintenance()
+    await db.log_admin_action(cb.from_user.id, "broadcast", scope, f"sent={sent}, failed={failed}")
+    await _notify_log_chat(
+        cb.bot,
+        db,
+        f"📢 <b>Broadcast ({scope})</b> · Admin: <code>{cb.from_user.id}</code> · Yuborildi: {sent:,}, Xato: {failed:,}",
+    )
+    kb = await _admin_home_markup(db, cb.from_user.id, config)
     await _safe_edit(
         cb,
-        f"✅ <b>Broadcast yakunlandi!</b>\n📨 Yuborildi: <b>{sent:,}</b> · ❌ Xato: <b>{failed:,}</b>",
-        reply_markup=admin_home_kb(maint),
+        f"✅ <b>Broadcast yakunlandi!</b> ({scope})\n📨 Yuborildi: <b>{sent:,}</b> · ❌ Xato: <b>{failed:,}</b>",
+        reply_markup=kb,
     )
 
 
@@ -1490,23 +1760,152 @@ async def cb_admin_maintenance(
     game_manager: GameManager,
     config: Config,
 ) -> None:
-    if not _is_admin_id(cb.from_user.id, config):
+    if not await _has_admin_access(cb.from_user.id, db, config):
         await cb.answer("❌ Faqat adminlar uchun!", show_alert=True)
         return
     cur = await db.is_maintenance()
     new_val = await db.set_maintenance(not cur)
     await db.log_admin_action(cb.from_user.id, "maintenance", details="ON" if new_val else "OFF")
     await cb.answer("🔴 Texnik rejim YOQILDI" if new_val else "🟢 Texnik rejim O'CHIRILDI", show_alert=True)
-    await _safe_edit(cb, await _build_admin_home_text(db, game_manager), reply_markup=admin_home_kb(new_val))
+    kb = await _admin_home_markup(db, cb.from_user.id, config)
+    await _safe_edit(cb, await _build_admin_home_text(db, game_manager), reply_markup=kb)
 
 
 @router.callback_query(F.data == "adm:audit")
 async def cb_admin_audit(cb: CallbackQuery, db: Database, config: Config) -> None:
-    if not _is_admin_id(cb.from_user.id, config):
+    if not await _has_admin_access(cb.from_user.id, db, config):
         await cb.answer("❌ Faqat adminlar uchun!", show_alert=True)
         return
-    maint = await db.is_maintenance()
-    await _safe_edit(cb, await _build_audit_text(db), reply_markup=admin_home_kb(maint))
+    await _safe_edit(cb, await _build_audit_text(db), reply_markup=admin_audit_kb())
+    await cb.answer()
+
+
+@router.callback_query(F.data.in_({"adm:csv:audit", "adm:csv:olmos"}))
+async def cb_admin_csv_export(cb: CallbackQuery, db: Database, config: Config) -> None:
+    if not await _has_admin_access(cb.from_user.id, db, config) or cb.bot is None or cb.message is None:
+        await cb.answer("❌ Faqat adminlar uchun!", show_alert=True)
+        return
+    kind = (cb.data or "").split(":")[-1]
+    if kind == "audit":
+        rows = await db.get_audit_csv_rows(limit=500)
+        data = build_csv_bytes(rows, ["id", "admin_id", "action", "target", "details", "created_at"])
+        fname = "xon_mafia_audit_logs.csv"
+        caption = f"🧾 Admin Audit Log ({len(rows)} yozuv)"
+    else:
+        rows = await db.get_olmos_tx_csv_rows(limit=500)
+        data = build_csv_bytes(rows, ["id", "user_id", "full_name", "currency", "amount", "reason", "created_at"])
+        fname = "xon_mafia_olmos_audit.csv"
+        caption = f"💎 Olmos Tranzaksiyalari ({len(rows)} yozuv)"
+    doc = BufferedInputFile(data, filename=fname)
+    try:
+        await cb.bot.send_document(cb.message.chat.id, document=doc, caption=caption)
+        await cb.answer("📥 CSV fayl yuborildi!")
+    except TelegramAPIError:
+        await cb.answer("❌ Fayl yuborishda xatolik.", show_alert=True)
+
+
+@router.callback_query(F.data == "adm:subadmins")
+async def cb_admin_subadmins(cb: CallbackQuery, db: Database, config: Config) -> None:
+    if not _is_owner_id(cb.from_user.id, config):
+        await cb.answer("❌ Faqat asosiy bot egasi boshqara oladi!", show_alert=True)
+        return
+    subs = await db.list_sub_admins()
+    lines = [f"👮 <b>SUB-ADMINLAR ({len(subs)} ta)</b>", ""]
+    if not subs:
+        lines.append("<i>Hozircha Sub-Admin tayinlanmagan.</i>")
+    else:
+        for s in subs:
+            un = f" (@{escape(s['username'])})" if s.get("username") else ""
+            lines.append(f"• <b>{escape(s['full_name'])}</b>{un} — <code>{s['user_id']}</code>")
+    lines.append("\n<i>O'chirish uchun ustiga bosing.</i>")
+    await _safe_edit(cb, "\n".join(lines), reply_markup=admin_subadmins_kb(subs))
+    await cb.answer()
+
+
+@router.callback_query(F.data == "adm:addsub")
+async def cb_admin_add_sub(cb: CallbackQuery, config: Config) -> None:
+    if not _is_owner_id(cb.from_user.id, config):
+        await cb.answer("❌ Faqat asosiy bot egasi qo'sha oladi!", show_alert=True)
+        return
+    _pending_admin_action[cb.from_user.id] = "add_subadmin"
+    await _safe_edit(
+        cb,
+        "👮 <b>SUB-ADMIN QO'SHISH</b>\n\n"
+        "Foydalanuvchining <b>Telegram ID</b> sini yoki <b>@username</b> ini yuboring:",
+        reply_markup=admin_cancel_input_kb(),
+    )
+    await cb.answer()
+
+
+@router.callback_query(F.data.startswith("adm:delsub:"))
+async def cb_admin_del_sub(cb: CallbackQuery, db: Database, config: Config) -> None:
+    if not _is_owner_id(cb.from_user.id, config):
+        await cb.answer("❌ Faqat asosiy bot egasi o'chira oladi!", show_alert=True)
+        return
+    raw = (cb.data or "").split(":")[-1]
+    if raw.isdigit():
+        await db.remove_sub_admin(int(raw))
+        await db.log_admin_action(cb.from_user.id, "del_subadmin", raw)
+    await cb.answer("🗑️ Sub-Admin olib tashlandi.")
+    await cb_admin_subadmins(cb, db, config)
+
+
+@router.callback_query(F.data == "adm:logchat")
+async def cb_admin_logchat(cb: CallbackQuery, db: Database, config: Config) -> None:
+    if not _is_owner_id(cb.from_user.id, config):
+        await cb.answer("❌ Faqat asosiy bot egasi sozlay oladi!", show_alert=True)
+        return
+    cur = await db.get_admin_log_chat()
+    _pending_admin_action[cb.from_user.id] = "set_logchat"
+    cur_str = f"<code>{cur}</code>" if cur is not None else "<i>O'rnatilmagan</i>"
+    await _safe_edit(
+        cb,
+        "📋 <b>ADMIN LOG GURUHI</b>\n\n"
+        f"Joriy log chat ID: {cur_str}\n\n"
+        "Yangi guruh/kanal ID sini yuboring (masalan: <code>-1001234567890</code>)\n"
+        "yoki o'chirish uchun <code>off</code> yozing:",
+        reply_markup=admin_cancel_input_kb(),
+    )
+    await cb.answer()
+
+
+@router.callback_query(F.data == "adm:prices:roles")
+async def cb_admin_prices_roles(cb: CallbackQuery, db: Database, config: Config) -> None:
+    if not await _has_admin_access(cb.from_user.id, db, config):
+        await cb.answer("❌ Faqat adminlar uchun!", show_alert=True)
+        return
+    role_prices = await db.get_all_role_prices()
+    await _safe_edit(
+        cb,
+        "🎭 <b>ROL DO'KONI NARXLARI</b>\n\nNarxini o'zgartirmoqchi bo'lgan rolni bosing:",
+        reply_markup=admin_role_prices_kb(role_prices),
+    )
+    await cb.answer()
+
+
+@router.callback_query(F.data.startswith("adm:prole:"))
+async def cb_admin_edit_role_price(cb: CallbackQuery, db: Database, config: Config) -> None:
+    if not await _has_admin_access(cb.from_user.id, db, config):
+        await cb.answer("❌ Faqat adminlar uchun!", show_alert=True)
+        return
+    role_val = (cb.data or "").split(":")[2]
+    try:
+        rid = RoleId(role_val)
+        role = ROLES[rid]
+    except (ValueError, KeyError):
+        await cb.answer("❌ Rol topilmadi.", show_alert=True)
+        return
+    cur_c, cur_o = await db.get_role_price(role_val)
+    _pending_admin_action[cb.from_user.id] = f"prole:{role_val}"
+    await _safe_edit(
+        cb,
+        f"🎭 <b>{role.label}</b> — joriy narxi: <b>{format_price_pair(cur_c, cur_o)}</b>\n\n"
+        "Yangi narxni yuboring:\n"
+        "• <code>800</code> — joriy valyutada\n"
+        "• <code>800 coin</code> — faqat Xon Coin da\n"
+        "• <code>15 olmos</code> — faqat Olmos da",
+        reply_markup=admin_cancel_input_kb(),
+    )
     await cb.answer()
 
 
