@@ -77,8 +77,8 @@ async def get_missing_channels(
 def build_force_sub_text() -> str:
     return (
         "📢 <b>MAJBURIY OBUNA</b>\n\n"
-        "Botdan foydalanish uchun quyidagi kanal(lar)ga obuna bo'ling "
-        "va <b>«✅ Obunani tekshirish»</b> tugmasini bosing:"
+        "<blockquote>Botdan foydalanish uchun quyidagi kanal(lar)ga obuna bo'ling "
+        "va <b>«✅ Obunani tekshirish»</b> tugmasini bosing.</blockquote>"
     )
 
 

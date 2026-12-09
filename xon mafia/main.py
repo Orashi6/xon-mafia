@@ -53,7 +53,6 @@ async def set_bot_commands(bot: Bot, admin_ids: set[int]) -> None:
         BotCommand(command="shop", description="Geroylar do'koni"),
         BotCommand(command="heroes", description="Mening geroylarim"),
         BotCommand(command="buy", description="Olmos / VIP sotib olish (Stars)"),
-        BotCommand(command="bonus", description="Kunlik bonus"),
         BotCommand(command="top", description="Eng kuchli o'yinchilar"),
         BotCommand(command="gtop", description="Guruh reytingi (Top 10)"),
         BotCommand(command="clan", description="Mening klanim / Klan yaratish"),

@@ -33,7 +33,7 @@ def test_damage_role_hero_scales_percentage_with_level():
 
 
 def test_peaceful_role_cannot_deal_damage_but_defends_with_hero():
-    hero = get_hero("frost_shield")
+    hero = get_hero("great_xon")
     assert hero is not None
 
     civ = PlayerState(
@@ -51,17 +51,17 @@ def test_peaceful_role_cannot_deal_damage_but_defends_with_hero():
     def_pct, used_hero = calculate_defense_pct(civ)
     assert used_hero is True
     assert def_pct == hero.defense_pct(5, active=True)
-    assert def_pct == 55
+    assert def_pct == 65  # 45 + 4*5 = 65%
 
     # Passive defense (did not press shield button) gives half
     civ.hero_shield_active = False
     passive_pct, used_hero_p = calculate_defense_pct(civ)
     assert used_hero_p is True
-    assert passive_pct == 27
+    assert passive_pct == 32
 
 
 def test_damage_role_does_not_get_hero_defense():
-    hero = get_hero("black_dragon")
+    hero = get_hero("great_xon")
     assert hero is not None
     maniac = PlayerState(
         user_id=11,
@@ -82,18 +82,18 @@ def test_civilian_with_hero_shield_survives_basic_don_attack():
         user_id=2,
         full_name="Ali",
         role_id=RoleId.CIVILIAN,
-        hero=get_hero("iron_guard"),
-        hero_level=5,  # 25 + 4*4 = 41% defense
+        hero=get_hero("great_xon"),
+        hero_level=1,  # 45% defense
         hero_shield_active=True,
     )
     outcome = resolve_attack(don, civ)
     assert outcome.killed is False
     assert outcome.used_hero_defense is True
-    assert outcome.defense_pct == 41
-    assert outcome.effective_damage == 59
-    assert civ.hp == 41
+    assert outcome.defense_pct == 45
+    assert outcome.effective_damage == 55
+    assert civ.hp == 45
     assert civ.alive is True
-    assert civ.damage_blocked == 41
+    assert civ.damage_blocked == 45
 
 
 def test_high_level_hero_breaks_through_low_level_hero_defense():
@@ -108,13 +108,13 @@ def test_high_level_hero_breaks_through_low_level_hero_defense():
         user_id=2,
         full_name="Vali",
         role_id=RoleId.CIVILIAN,
-        hero=get_hero("iron_guard"),
-        hero_level=1,  # 25% defense
+        hero=get_hero("great_xon"),
+        hero_level=1,  # 45% defense -> 244 * 0.55 = 134 dmg
         hero_shield_active=True,
     )
     outcome = resolve_attack(don, civ)
     assert outcome.raw_damage == 244
-    assert outcome.effective_damage == 183
+    assert outcome.effective_damage == 134
     assert outcome.killed is True
     assert civ.alive is False
     assert civ.hp == 0
@@ -149,13 +149,13 @@ def test_doctor_heal_and_shop_items_work():
         user_id=4,
         full_name="Medkit",
         role_id=RoleId.CIVILIAN,
-        hero=get_hero("iron_guard"),
-        hero_level=3,  # 33% defense -> 67 dmg -> 33 HP -> +40 = 73 HP
+        hero=get_hero("great_xon"),
+        hero_level=1,  # 45% defense -> 55 dmg -> 45 HP -> +40 = 85 HP
         hero_shield_active=True,
         items={"medkit": 1},
     )
     out_med = resolve_attack(don, civ_med)
     assert out_med.killed is False
     assert out_med.used_medkit is True
-    assert civ_med.hp == 73
+    assert civ_med.hp == 85
     assert civ_med.items["medkit"] == 0

@@ -56,7 +56,7 @@ def test_characters_and_roles_encyclopedia():
 
     heroes_txt = build_heroes_catalog_text()
     assert "Buyuk Xon" in heroes_txt
-    assert "Temir Soqchi" in heroes_txt
+    assert "Temir Soqchi" not in heroes_txt
 
     dist_txt = build_distribution_text()
     assert "4 kishi" in dist_txt
@@ -93,7 +93,7 @@ def test_admin_user_management_and_ban_enforcement(tmp_path: Path):
             assert len(txs) >= 2
 
             # Grant hero + boost level
-            ok_g, _ = await db.grant_hero(2, "black_dragon", level=2)
+            ok_g, _ = await db.grant_hero(2, "great_xon", level=2)
             assert ok_g is True
             ok_b, _ = await db.boost_active_hero_level(2, delta=1)
             assert ok_b is True

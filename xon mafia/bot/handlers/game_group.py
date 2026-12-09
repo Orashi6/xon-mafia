@@ -187,17 +187,19 @@ def _render_drop_text(drop: ActiveDrop, *, expired: bool = False) -> str:
     claimed_cnt = len(drop.claimed)
 
     lines = [
-        "🎁 <b>SOVG'A TARQATISH!</b>\n",
-        f"👤 Kimdan: {creator_link}",
-        f"💰 Jami: <b>{drop.total_amount:,} {emoji} {name}</b>",
-        f"👥 O'rinlar: <b>{claimed_cnt} / {total_slots}</b>",
+        "🎁 <b>SOVG'A TARQATISH</b>\n",
+        "<blockquote>"
+        f"👤 Kimdan: {creator_link}\n"
+        f"💰 Jami: <b>{drop.total_amount:,} {emoji} {name}</b>\n"
+        f"👥 O'rinlar: <b>{claimed_cnt} / {total_slots}</b>"
+        "</blockquote>",
     ]
     if drop.claimed:
         lines.append("")
-        lines.append("✅ <b>Olganlar:</b>")
+        lines.append("<b>Olganlar:</b>")
         for uid, uname, share in drop.claimed:
             ulink = f'<a href="tg://user?id={uid}">{escape(uname)}</a>'
-            lines.append(f"• {ulink} (+{share:,} {emoji})")
+            lines.append(f"    • {ulink} — <b>+{share:,} {emoji}</b>")
 
     if expired:
         lines.append("\n⌛ <i>Muddat tugadi · Qoldiq egasiga qaytarildi.</i>")
@@ -291,16 +293,19 @@ def _settings_text(gs: GroupSettings) -> str:
     )
     return (
         "⚙️ <b>GURUH SOZLAMALARI</b>\n\n"
-        f"• Rejim: <b>{mode_desc}</b>\n"
-        f"• Tungi sukunat: <b>{'Yoqilgan' if gs.night_silence else 'O`chirilgan'}</b>\n"
-        f"• O'liklar sukuti: <b>{'Yoqilgan' if gs.dead_silence else 'O`chirilgan'}</b>\n"
-        f"• Tomoshabinlar sukuti: <b>{'Yoqilgan' if gs.spectator_silence else 'O`chirilgan'}</b>\n"
-        f"• Welcome xabari: <b>{'Yoqilgan' if gs.welcome_enabled else 'O`chirilgan'}</b>\n"
-        f"• Anti-link: <b>{'Yoqilgan' if gs.anti_link else 'O`chirilgan'}</b>\n"
-        f"• Anti-flood: <b>{'Yoqilgan' if gs.anti_flood else 'O`chirilgan'}</b>\n"
-        f"• Minimal o'yinchilar: <b>{gs.min_players}</b>"
-        f"{disabled_note}\n\n"
-        "<i>Tez boshlash: <code>/game zombi</code> · <code>/game para</code> · <code>/game clan</code></i>"
+        "<blockquote>"
+        f"🎮 Rejim: <b>{mode_desc}</b>\n"
+        f"🌙 Tungi sukunat: <b>{'✅' if gs.night_silence else '❌'}</b>  ·  "
+        f"💀 O'liklar: <b>{'✅' if gs.dead_silence else '❌'}</b>  ·  "
+        f"👀 Tomoshabin: <b>{'✅' if gs.spectator_silence else '❌'}</b>\n"
+        f"👋 Welcome: <b>{'✅' if gs.welcome_enabled else '❌'}</b>  ·  "
+        f"🔗 Anti-link: <b>{'✅' if gs.anti_link else '❌'}</b>  ·  "
+        f"🌊 Anti-flood: <b>{'✅' if gs.anti_flood else '❌'}</b>\n"
+        f"👥 Min. o'yinchi: <b>{gs.min_players}</b>"
+        f"{disabled_note}"
+        "</blockquote>\n\n"
+        "<i>Tez boshlash: <code>/game zombi</code> · <code>/game para</code> · <code>/game clan</code>\n"
+        "Tun/Kun rasmi: rasmga reply qilib <code>/setnight</code> · <code>/setday</code></i>"
     )
 
 
@@ -951,12 +956,12 @@ async def cmd_group_top(message: Message, db: Database) -> None:
 
     medals = {1: "🥇", 2: "🥈", 3: "🥉"}
     title = escape(message.chat.title or "Guruh")
-    lines = [f"🏆 <b>{title} — TOP 10</b>\n"]
+    lines = [f"🏆 <b>{title} — TOP 10</b>", ""]
     for idx, r in enumerate(rows, start=1):
         prefix = medals.get(idx, f"{idx}.")
         link = f'<a href="tg://user?id={r["user_id"]}">{escape(r["full_name"])}</a>'
         lines.append(
-            f"{prefix} {link} — 🏆 <b>{r['wins']}</b> · 🎮 {r['games_played']} · 🔪 {r['kills']}"
+            f"    {prefix} {link} — 🏆 <b>{r['wins']}</b>  ·  🎮 {r['games_played']}  ·  🔪 {r['kills']}"
         )
     await message.answer("\n".join(lines), parse_mode="HTML")
 
@@ -1000,8 +1005,8 @@ async def on_new_chat_members(message: Message, db: Database) -> None:
         for m in humans
     )
     sent = await message.answer(
-        f"👋 Xush kelibsiz, {mentions}!\n"
-        "🎭 Mafia o'ynash uchun: <code>/game</code>",
+        f"👋 <b>Xush kelibsiz, {mentions}!</b>\n"
+        "<blockquote>🎭 Mafia o'ynash uchun: <code>/game</code></blockquote>",
         parse_mode="HTML",
     )
     _spawn_bg(_delete_message_later(sent, WELCOME_AUTO_DELETE_SECONDS))

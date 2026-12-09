@@ -834,9 +834,11 @@ class GameManager:
             return
         deadline = time.monotonic() + LAST_WILL_DURATION
         prompt = (
-            "🪦 <b>Siz o'yindan chiqdingiz!</b>\n\n"
+            "🪦 <b>SIZ O'YINDAN CHIQDINGIZ</b>\n\n"
+            "<blockquote>"
             f"🗣️ <b>{LAST_WILL_DURATION} soniya</b> ichida shu yerga 1 ta qisqa "
-            "\"oxirgi so'z\" yozishingiz mumkin — u guruhda e'lon qilinadi."
+            "«oxirgi so'z» yozishingiz mumkin — u guruhda e'lon qilinadi."
+            "</blockquote>"
         )
         tasks = []
         for p in dead_players:
@@ -865,7 +867,8 @@ class GameManager:
                 return False, ""
             await self._send_group(
                 game.chat_id,
-                f"🪦 <b>Oxirgi so'z</b> — {player.mention_html}:\n<i>«{escape(clean)}»</i>",
+                f"🪦 <b>Oxirgi so'z</b> — {player.mention_html}\n"
+                f"<blockquote><i>«{escape(clean)}»</i></blockquote>",
             )
             return True, "✅ Oxirgi so'zingiz guruhda e'lon qilindi."
         return False, ""
@@ -1029,39 +1032,51 @@ class GameManager:
 
             if game.mode == "zombie" and p.is_zombie:
                 text = (
-                    "🧟 <b>SIZ ZOMBISIZ!</b>\n"
-                    "<i>🧟 Zombilar jamoasi</i>\n\n"
-                    "Har kecha tirik insonni tishlab zombiga aylantiring! "
-                    "🤵🏼‍♂️ Don va 🔪 Manyak zombi bo'la olmaydi — ular tishlanganda halok bo'ladi.\n"
-                    f"🤝 Zombilar: {zombie_names}\n"
-                    "💬 Tunda bot lichkasida zombi sheriklaringiz bilan gaplashing!"
+                    "🌑 <b>SHAXSIY ISH · MAXFIY</b>\n\n"
+                    "▪ Rolingiz: <tg-spoiler><b>🧟 ZOMBI</b></tg-spoiler>\n"
+                    "▪ Jamoa: <i>🧟 Zombilar to'dasi</i>\n\n"
+                    "<blockquote>"
+                    "Har kecha tirik insonni tishlab zombiga aylantiring.\n"
+                    "🤵🏼‍♂️ Don va 🔪 Manyak zombi bo'la olmaydi — ular tishlanganda halok bo'ladi."
+                    "</blockquote>\n\n"
+                    f"🤝 Safdoshlar: <b>{escape(zombie_names)}</b>\n"
+                    "<i>Tunda bot lichkasida zombi sheriklaringiz bilan shivirlashing.</i>"
                 )
             else:
                 team_info = ""
                 if game.mode in ("classic", "fast") and role.faction == Faction.MAFIA and len(mafia_team) > 1:
-                    team_info = f"\n🤝 Mafiya: {mafia_names}"
+                    team_info = f"\n\n🤝 <b>Oila a'zolari:</b> {escape(mafia_names)}"
                 elif game.mode == "zombie":
-                    team_info = "\n🧟 <b>Zombi rejimi:</b> Barcha rollar birlashib zombilarni yo'q qiling!"
+                    team_info = "\n\n🧟 <b>Zombi rejimi:</b> <i>Barcha rollar birlashib zombilarni yo'q qiling.</i>"
                 elif game.mode == "para":
                     if p.partner_id is not None and p.partner_id in game.players:
                         partner = game.players[p.partner_id]
                         team_info = (
-                            f"\n💞 <b>Juftingiz:</b> {escape(partner.full_name)} ({partner.role.label})\n"
-                            "💬 Bot lichkasida yozsangiz juftingizga boradi!\n"
-                            "⚠️ Biringiz o'lsangiz, ikkinchingiz ham avtomatik o'lasiz!"
+                            f"\n\n💞 <b>Juftingiz:</b> {escape(partner.full_name)} ({partner.role.label})\n"
+                            "<i>Bot lichkasida yozsangiz juftingizga yetib boradi.\n"
+                            "⚠️ Biringiz halok bo'lsangiz, ikkinchingiz ham avtomatik ketasiz.</i>"
                         )
                     else:
-                        team_info = "\n💔 O'yinchilar soni toq bo'lgani uchun bu o'yinda yolg'izsiz."
+                        team_info = "\n\n💔 <i>O'yinchilar soni toq — bu o'yinda yolg'izsiz.</i>"
                 elif game.mode == "clan":
                     if p.team == "red":
-                        team_info = f"\n🔴 <b>Klaningiz: Qizil klan</b>\n🤝 A'zolar: {red_names}\n💬 Tunda lichkada klan chati ishlaydi!"
+                        team_info = (
+                            f"\n\n🔴 <b>Qizil klan</b>\n"
+                            f"🤝 A'zolar: {escape(red_names)}\n"
+                            "<i>Tunda lichkada klan chati ishlaydi.</i>"
+                        )
                     else:
-                        team_info = f"\n🔵 <b>Klaningiz: Ko'k klan</b>\n🤝 A'zolar: {blue_names}\n💬 Tunda lichkada klan chati ishlaydi!"
+                        team_info = (
+                            f"\n\n🔵 <b>Ko'k klan</b>\n"
+                            f"🤝 A'zolar: {escape(blue_names)}\n"
+                            "<i>Tunda lichkada klan chati ishlaydi.</i>"
+                        )
 
                 text = (
-                    f"🎭 <b>SIZNING ROLINGIZ: {role.label}</b>\n"
-                    f"<i>{role.faction_label}</i>\n\n"
-                    f"{role.description}"
+                    "🌑 <b>SHAXSIY ISH · MAXFIY</b>\n\n"
+                    f"▪ Rolingiz: <tg-spoiler><b>{role.label}</b></tg-spoiler>\n"
+                    f"▪ Jamoa: <i>{role.faction_label}</i>\n\n"
+                    f"<blockquote>{role.description}</blockquote>"
                     f"{hero_info}"
                     f"{team_info}"
                 )
@@ -1085,7 +1100,8 @@ class GameManager:
                     tasks.append(
                         self._send_dm(
                             p.user_id,
-                            f"🌙 <b>{game.day_number}-tun · 🧟 Zombi hujumi</b>\nKimni tishlaysiz?",
+                            f"🧟 <b>{game.day_number}-TUN · INFEKSIYA</b>\n\n"
+                            "<blockquote><i>Zulmatda kimni o'z safingizga tortasiz?</i></blockquote>",
                             reply_markup=night_targets_kb(game.chat_id, "zombie", z_targets),
                         )
                     )
@@ -1093,7 +1109,7 @@ class GameManager:
 
             eff_role = p.effective_role_id
             dub_note = (
-                f"🎭 <b>Dublyor ({get_role(p.stolen_role_id).label} rolida · 1 tun)</b>\n"
+                f"🎭 <b>Dublyor ({get_role(p.stolen_role_id).label} · 1 tun)</b>\n"
                 if (p.role_id == RoleId.DUBLYOR and p.stolen_role_id is not None)
                 else ""
             )
@@ -1110,7 +1126,8 @@ class GameManager:
                 tasks.append(
                     self._send_dm(
                         p.user_id,
-                        f"{dub_note}🌙 <b>{game.day_number}-tun</b> · Nishonni tanlang:",
+                        f"{dub_note}🌑 <b>{game.day_number}-TUN · BUYRUQ</b>\n\n"
+                        "<blockquote><i>Shahar jim. Kimning nomi qora ro'yxatga tushadi?</i></blockquote>",
                         reply_markup=night_targets_kb(game.chat_id, "mafia", targets),
                     )
                 )
@@ -1124,7 +1141,8 @@ class GameManager:
                 tasks.append(
                     self._send_dm(
                         p.user_id,
-                        f"{dub_note}🌙 <b>{game.day_number}-tun</b> · Kimga hujum qilasiz?",
+                        f"{dub_note}🔪 <b>{game.day_number}-TUN · OV BOSHLANDI</b>\n\n"
+                        "<blockquote><i>Zulmat seniki. Bu kecha kimning iziga tushasan?</i></blockquote>",
                         reply_markup=night_targets_kb(game.chat_id, "maniac", targets),
                     )
                 )
@@ -1134,7 +1152,8 @@ class GameManager:
                 tasks.append(
                     self._send_dm(
                         p.user_id,
-                        f"{dub_note}🌙 <b>{game.day_number}-tun</b> · Snayper (o'q: {ammo_lbl}). Kimga otasiz?",
+                        f"{dub_note}🎯 <b>{game.day_number}-TUN · NISHON</b>  ·  O'q: <b>{ammo_lbl}</b>\n\n"
+                        "<blockquote><i>Bir dona aniq zarba. Kimga o'q uzasiz?</i></blockquote>",
                         reply_markup=night_targets_kb(game.chat_id, "sniper", targets, allow_skip=True),
                     )
                 )
@@ -1142,7 +1161,8 @@ class GameManager:
                 tasks.append(
                     self._send_dm(
                         p.user_id,
-                        f"{dub_note}🌙 <b>{game.day_number}-tun</b> · Kimni davolaysiz?",
+                        f"{dub_note}🩺 <b>{game.day_number}-TUN · QUTQARUV</b>\n\n"
+                        "<blockquote><i>Bu kecha kimning hayotini saqlab qolasiz?</i></blockquote>",
                         reply_markup=night_targets_kb(
                             game.chat_id,
                             "doctor",
@@ -1156,7 +1176,8 @@ class GameManager:
                 tasks.append(
                     self._send_dm(
                         p.user_id,
-                        f"{dub_note}🌙 <b>{game.day_number}-tun · Komissar</b>\nHarakatni tanlang:",
+                        f"{dub_note}🕵️ <b>{game.day_number}-TUN · TERGOV</b>\n\n"
+                        "<blockquote><i>Shubhalini tekshirasizmi yoki o'q bilan hukm chiqarasizmi?</i></blockquote>",
                         reply_markup=commissar_mode_kb(game.chat_id),
                     )
                 )
@@ -1165,7 +1186,8 @@ class GameManager:
                 tasks.append(
                     self._send_dm(
                         p.user_id,
-                        f"{dub_note}🌙 <b>{game.day_number}-tun</b> · Kimni chalg'itasiz?",
+                        f"{dub_note}💃🏼 <b>{game.day_number}-TUN · CHALG'ITISH</b>\n\n"
+                        "<blockquote><i>Bu kecha kimning rejalarini buzasiz?</i></blockquote>",
                         reply_markup=night_targets_kb(
                             game.chat_id,
                             "lover",
@@ -1179,7 +1201,8 @@ class GameManager:
                 tasks.append(
                     self._send_dm(
                         p.user_id,
-                        f"{dub_note}🌙 <b>{game.day_number}-tun</b> · Kimni tekshiruvdan himoya qilasiz?",
+                        f"{dub_note}👨🏼‍💼 <b>{game.day_number}-TUN · HIMOYA</b>\n\n"
+                        "<blockquote><i>Kimni Komissar tekshiruvidan yashirasiz?</i></blockquote>",
                         reply_markup=night_targets_kb(
                             game.chat_id,
                             "lawyer",
@@ -1194,7 +1217,8 @@ class GameManager:
                 tasks.append(
                     self._send_dm(
                         p.user_id,
-                        f"{dub_note}🌙 <b>{game.day_number}-tun · 🛡️ Qorovul</b>\nKimni qo'riqlaysiz?",
+                        f"{dub_note}🛡️ <b>{game.day_number}-TUN · SOQCHILIK</b>\n\n"
+                        "<blockquote><i>Kimning hayotini o'z tanangiz bilan to'sasiz?</i></blockquote>",
                         reply_markup=night_targets_kb(
                             game.chat_id,
                             "bodyguard",
@@ -1209,7 +1233,8 @@ class GameManager:
                 tasks.append(
                     self._send_dm(
                         p.user_id,
-                        f"{dub_note}🌙 <b>{game.day_number}-tun · 🧙🏼‍♂️ Sehrgar</b>\nKimni sehrlaysiz?",
+                        f"{dub_note}🧙🏼‍♂️ <b>{game.day_number}-TUN · SEHR</b>\n\n"
+                        "<blockquote><i>Kimning qalqonini zulmatda yo'q qilasiz?</i></blockquote>",
                         reply_markup=night_targets_kb(
                             game.chat_id,
                             "wizard",
@@ -1224,7 +1249,8 @@ class GameManager:
                 tasks.append(
                     self._send_dm(
                         p.user_id,
-                        f"🌙 <b>{game.day_number}-tun · 🎭 Dublyor</b>\nKimning ishini o'g'irlaysiz?",
+                        f"🎭 <b>{game.day_number}-TUN · QIYOFADOSH</b>\n\n"
+                        "<blockquote><i>Kimning ishini o'g'irlab, keyingi tun o'rnidan harakat qilasiz?</i></blockquote>",
                         reply_markup=night_targets_kb(
                             game.chat_id,
                             "dublyor",
@@ -1239,7 +1265,8 @@ class GameManager:
                 tasks.append(
                     self._send_dm(
                         p.user_id,
-                        f"{dub_note}🌙 <b>{game.day_number}-tun · 📰 Jurnalist</b>\nSolishtirish uchun <b>1-o'yinchini</b> tanlang:",
+                        f"{dub_note}📰 <b>{game.day_number}-TUN · SURISHTIRUV</b>\n\n"
+                        "<blockquote><i>Solishtirish uchun <b>1-o'yinchini</b> tanlang.</i></blockquote>",
                         reply_markup=night_targets_kb(
                             game.chat_id,
                             "journ1",
@@ -1254,8 +1281,8 @@ class GameManager:
                 tasks.append(
                     self._send_dm(
                         p.user_id,
-                        f"🌙 <b>{game.day_number}-tun</b> · {p.hero.label} (Lv.{p.hero_level})\n"
-                        f"Geroy himoyasini yoqasizmi?",
+                        f"🌑 <b>{game.day_number}-TUN · QALQON</b>\n\n"
+                        f"<blockquote><i>{p.hero.label} (Lv.{p.hero_level}) hushyor. Tungi himoyani yoqasizmi?</i></blockquote>",
                         reply_markup=night_shield_only_kb(game.chat_id, shield_pct),
                     )
                 )
@@ -1299,24 +1326,24 @@ class GameManager:
     ) -> str:
         if outcome.saved_by_doctor:
             return (
-                f"👨🏼‍⚕️ {defender.mention_html} ga {attacker_label} hujum qildi, "
-                f"ammo <b>Doktor</b> uni qutqarib qoldi!"
+                f"<blockquote>🩺 <b>QUTQARILDI:</b> <b>{defender.mention_html}</b>\n"
+                f"<i>{attacker_label} hujum qildi, ammo <b>Doktor</b> so'nggi soniyada hayotini saqlab qoldi.</i></blockquote>"
             )
 
         if outcome.saved_by_shield_item:
             return (
-                f"🛡️ {defender.mention_html} ga {attacker_label} hujum qildi, "
-                f"ammo <b>Himoya buyumi</b> uni o'limdan saqlab qoldi!"
+                f"<blockquote>🛡️ <b>OMON QOLDI:</b> <b>{defender.mention_html}</b>\n"
+                f"<i>{attacker_label} zarba berdi, ammo <b>Himoya buyumi</b> hujumni qaytardi.</i></blockquote>"
             )
 
-        # No Hero involved -> clean classic Mafia message (NO HP shown)
+        # No Hero involved -> clean classic noir Mafia message (NO HP shown)
         if not outcome.hero_involved:
             if outcome.killed:
                 return (
-                    f"💀 {defender.mention_html} ({defender.role.label}) "
-                    f"bu kecha {attacker_label} qo'lidan halok bo'ldi."
+                    f"<blockquote>🔪 <b>QURBON:</b> <b>{defender.mention_html}</b> ({defender.role.label})\n"
+                    f"<i>{attacker_label} qorong'ida iz qoldirmay ishni yakunladi.</i></blockquote>"
                 )
-            return f"🩸 {defender.mention_html} hujumdan tirik qoldi."
+            return f"<blockquote>🩸 <b>{defender.mention_html}</b> hujumdan tirik qoldi.</blockquote>"
 
         # Hero combat occurred -> show Hero % and HP cleanly
         bonus_str = (
@@ -1328,28 +1355,28 @@ class GameManager:
         if outcome.killed:
             if outcome.used_hero_defense and outcome.defender_hero_name:
                 return (
-                    f"💀 {defender.mention_html} ({defender.role.label}) halok bo'ldi!\n"
-                    f"⚔️ {attacker_label}{bonus_str} uning geroyi {outcome.defender_hero_name} "
-                    f"(Lv.{outcome.defender_hero_level}, {outcome.defense_pct}% himoya) qalqonini yorib o'tdi "
-                    f"(-{outcome.effective_damage} HP)."
+                    f"<blockquote>💀 <b>QURBON:</b> <b>{defender.mention_html}</b> ({defender.role.label})\n"
+                    f"⚔️ {attacker_label}{bonus_str} — <b>{outcome.defender_hero_name}</b> "
+                    f"(Lv.{outcome.defender_hero_level}, {outcome.defense_pct}%) qalqonini yorib o'tdi "
+                    f"(<b>-{outcome.effective_damage} HP</b>).</blockquote>"
                 )
             return (
-                f"💀 {defender.mention_html} ({defender.role.label}) halok bo'ldi!\n"
-                f"⚔️ {attacker_label}{bonus_str} · -{outcome.effective_damage} HP"
+                f"<blockquote>💀 <b>QURBON:</b> <b>{defender.mention_html}</b> ({defender.role.label})\n"
+                f"⚔️ {attacker_label}{bonus_str}  ·  <b>-{outcome.effective_damage} HP</b></blockquote>"
             )
 
         medkit_txt = " (+40 HP 💊)" if outcome.used_medkit else ""
         if outcome.used_hero_defense and outcome.defender_hero_name:
             return (
-                f"🛡️ {defender.mention_html} tirik qoldi!\n"
-                f"{attacker_label}{bonus_str} hujum qildi, ammo geroy <b>{outcome.defender_hero_name}</b> "
-                f"(Lv.{outcome.defender_hero_level}, -{outcome.defense_pct}%) zarbani to'sdi.\n"
-                f"❤️ Qolgan jon: <b>{defender.hp}/{defender.max_hp} HP</b>{medkit_txt}"
+                f"<blockquote>🛡️ <b>OMON QOLDI:</b> <b>{defender.mention_html}</b>\n"
+                f"<i>{attacker_label}{bonus_str} hujum qildi, ammo <b>{outcome.defender_hero_name}</b> "
+                f"(Lv.{outcome.defender_hero_level}, -{outcome.defense_pct}%) zarbani to'sdi.</i>\n"
+                f"❤️ Jon: <b>{defender.hp}/{defender.max_hp} HP</b>{medkit_txt}</blockquote>"
             )
 
         return (
-            f"🩸 {defender.mention_html} yaralandi (-{outcome.effective_damage} HP), tirik qoldi!\n"
-            f"❤️ Qolgan jon: <b>{defender.hp}/{defender.max_hp} HP</b>{medkit_txt}"
+            f"<blockquote>🩸 <b>YARALANDI:</b> <b>{defender.mention_html}</b> (-{outcome.effective_damage} HP)\n"
+            f"❤️ Jon: <b>{defender.hp}/{defender.max_hp} HP</b>{medkit_txt}</blockquote>"
         )
 
     def _apply_para_linked_deaths(self, game: GameState) -> List[str]:
@@ -1670,7 +1697,10 @@ class GameManager:
             dub.stolen_role_id = stolen_rid
 
         if not reports:
-            reports.append("🕊️ Tun tinch o'tdi — hech kim jabrlanmadi.")
+            reports.append(
+                "<blockquote>🕊️ <b>TUN TINCH O'TDI</b>\n"
+                "<i>Tongda hech kim yo'qolmadi. Soyalar jim qoldi.</i></blockquote>"
+            )
 
         game.night.clear()
         return reports
@@ -1684,8 +1714,9 @@ class GameManager:
         _, _, vote_dur, lynch_dur = self._phase_durations(game)
         await self._send_group(
             game.chat_id,
-            f"🗳️ <b>OVOZ BERISH</b>  ·  ⏳ {vote_dur}s\n\n"
-            "<i>Bot lichkasida shubhali o'yinchiga ovoz bering.</i>",
+            "🗳️ <b>OVOZ BERISH BOSHLANDI</b>\n\n"
+            "<blockquote><i>Shubhalini bot lichkasida belgilang. Har bir ovoz hal qiluvchi.</i></blockquote>\n\n"
+            f"⏳ <b>Vaqt: {vote_dur}s</b>",
         )
 
         await asyncio.gather(
@@ -1747,9 +1778,10 @@ class GameManager:
 
         lynch_msg = await self._send_group(
             game.chat_id,
-            f"⚖️ <b>SHAHAR HUKMI</b>  ·  ⏳ {lynch_dur}s\n\n"
-            f"👤 Nomzod: {candidate.mention_html}  ·  <b>{vote_num} ovoz</b>\n"
-            "<i>Ushbu o'yinchi osilsinmi?</i>",
+            "⚖️ <b>SHAHAR HUKMI</b>\n\n"
+            f"<blockquote>👤 Nomzod: <b>{candidate.mention_html}</b>  ·  <b>{vote_num} ovoz</b>\n"
+            "<i>Shahar uning taqdirini hal qilmoqda. Osilsinmi?</i></blockquote>\n\n"
+            f"⏳ <b>Vaqt: {lynch_dur}s</b>",
             reply_markup=lynch_kb(game.chat_id, 0, 0, day_number=game.day_number),
         )
         if lynch_msg is not None:
@@ -1765,8 +1797,8 @@ class GameManager:
             candidate.alive = False
             candidate.hp = 0
             msg = (
-                f"🪢 {candidate.mention_html} osildi!\n"
-                f"Roli: <b>{candidate.role.label}</b> ({candidate.role.faction_label})"
+                f"🪢 {candidate.mention_html} <b>osildi!</b>\n"
+                f"<blockquote>🎭 Roli: <b>{candidate.role.label}</b> · <i>{candidate.role.faction_label}</i></blockquote>"
             )
 
             # Suicide (Joker) wins solo immediately when lynched!
@@ -1830,17 +1862,20 @@ class GameManager:
         player_dm_meta: List[Tuple[PlayerState, bool, int, int]] = []
 
         for p in game.players.values():
-            won = (
-                (winner_side == "peaceful" and p.role.faction == Faction.PEACEFUL)
-                or (winner_side == "mafia" and p.role.faction == Faction.MAFIA)
-                or (winner_side == "maniac" and p.role_id == RoleId.MANIAC)
-                or (winner_side == "suicide" and p.user_id == game.suicide_winner_id)
-                or (winner_side == "zombies" and p.is_zombie)
-                or (winner_side == "humans" and not p.is_zombie)
-                or (winner_side == "pair" and p.alive)
-                or (winner_side == "clan_red" and p.team == "red")
-                or (winner_side == "clan_blue" and p.team == "blue")
-            )
+            # Dead players CANNOT win (except Suicide whose solo win condition is being lynched)
+            if winner_side == "suicide":
+                won = p.user_id == game.suicide_winner_id
+            else:
+                won = p.alive and (
+                    (winner_side == "peaceful" and p.role.faction == Faction.PEACEFUL)
+                    or (winner_side == "mafia" and p.role.faction == Faction.MAFIA)
+                    or (winner_side == "maniac" and p.role_id == RoleId.MANIAC)
+                    or (winner_side == "zombies" and p.is_zombie)
+                    or (winner_side == "humans" and not p.is_zombie)
+                    or (winner_side == "pair" and p.alive)
+                    or (winner_side == "clan_red" and p.team == "red")
+                    or (winner_side == "clan_blue" and p.team == "blue")
+                )
             coin_reward = self.config.win_coin_reward if won else self.config.participation_coin_reward
             olmos_reward = self.config.win_olmos_reward if won else 0
             coin_reward += p.kills * self.config.kill_coin_bonus
@@ -1871,11 +1906,11 @@ class GameManager:
             if game.mode == "clan" and p.team:
                 team_dot = "🔴" if p.team == "red" else "🔵"
                 role_disp = f"{team_dot} {role_disp}"
-            entry_line = f"    {p.mention_html} — {role_disp}"
             if won:
-                winners_lines.append(entry_line)
+                winners_lines.append(f"    ▪ <b>{p.mention_html}</b> — {role_disp}")
             else:
-                losers_lines.append(entry_line)
+                name_disp = f"<s>{escape(p.full_name)}</s>" if not p.alive else p.mention_html
+                losers_lines.append(f"    ▪ {name_disp} — {role_disp}")
 
         balances_map, ref_notifications = await self.db.finish_game_batch(
             game.chat_id,
@@ -1885,12 +1920,15 @@ class GameManager:
         dm_payloads: List[Tuple[int, str]] = []
         for p, won, coin_reward, olmos_reward in player_dm_meta:
             # Build personal DM reward message (never shown in group)
+            death_note = ""
             if winner_side == "draw":
                 dm_title = "🤝 <b>Durrang!</b>"
             elif won:
                 dm_title = "🏆 <b>Tabriklaymiz — g'alaba!</b>"
             else:
                 dm_title = "💔 <b>O'yin tugadi — mag'lubiyat</b>"
+                if not p.alive:
+                    death_note = "\n<i>O'yin davomida halok bo'lganingiz uchun g'alaba hisoblanmadi.</i>"
 
             reward_lines = [f"💵 Xon Coin: <b>+{coin_reward:,}</b>"]
             if olmos_reward > 0:
@@ -1900,14 +1938,16 @@ class GameManager:
             bal = balances_map.get(p.user_id)
             if bal is not None:
                 balance_line = (
-                    f"\n\n💳 Balansingiz: <b>{bal[0]:,} 💵</b> · "
+                    f"\n\n💳 Balansingiz: <b>{bal[0]:,} 💵</b>  ·  "
                     f"<b>{bal[1]:,} 💎</b>"
                 )
 
             dm_text = (
-                f"{dm_title}\n\n"
+                f"{dm_title}{death_note}\n\n"
+                "<blockquote>"
                 f"🎭 Rolingiz: <b>{p.role.label}</b>\n"
                 + "\n".join(reward_lines)
+                + "</blockquote>"
                 + balance_line
             )
             dm_payloads.append((p.user_id, dm_text))
@@ -1944,9 +1984,9 @@ class GameManager:
             *(
                 self._send_dm(
                     ref_uid,
-                    f"🤝 <b>Referal bonusi!</b>\n"
-                    f"Do'stingiz <b>{friend_name}</b> ilk o'yinini yakunladi!\n"
-                    f"+{r_coin:,} 💵 Xon Coin · +{r_olmos:,} 💎 Olmos",
+                    "🤝 <b>REFERAL MUKOFOTI!</b>\n\n"
+                    f"<blockquote>Do'stingiz <b>{escape(friend_name)}</b> ilk o'yinini yakunladi!\n"
+                    f"💵 <b>+{r_coin:,} Xon Coin</b>  ·  💎 <b>+{r_olmos:,} Olmos</b></blockquote>",
                 )
                 for ref_uid, r_coin, r_olmos, friend_name in ref_notifications
             ),
@@ -1957,9 +1997,12 @@ class GameManager:
 
     def format_alive_list(self, game: GameState) -> str:
         alive = game.alive_players()
-        lines = [f"👥 <b>Tirik o'yinchilar ({len(alive)}):</b>"]
-        for idx, p in enumerate(alive, start=1):
-            lines.append(f"    {idx}. {p.mention_html}")
+        dead = [p for p in game.players.values() if not p.alive]
+        lines = [f"👥 <b>SHAHAR RO'YXATI</b>  ·  Tirik: <b>{len(alive)}</b>", ""]
+        for p in alive:
+            lines.append(f"▪ <b>{p.mention_html}</b>")
+        for p in dead:
+            lines.append(f"▪ <s>{escape(p.full_name)}</s>")
         return "\n".join(lines)
 
     async def _run_game_loop(self, game: GameState) -> None:
@@ -1974,9 +2017,9 @@ class GameManager:
 
             await self._send_group(
                 game.chat_id,
-                "🎭 <b>O'YIN BOSHLANDI!</b>\n\n"
-                "Rollar barcha o'yinchilarga bot lichkasida yuborildi.\n"
-                "<i>Shaharda tun yaqinlashmoqda...</i>",
+                "🌑 <b>O'YIN BOSHLANDI</b>\n\n"
+                "<blockquote><i>Maxfiy rollar bot lichkasida tarqatildi.\n"
+                "Shahar uzra qorong'ilik tushmoqda — hech kimga ishonmang.</i></blockquote>",
             )
 
             while game.phase != GamePhase.FINISHED:
@@ -1988,9 +2031,10 @@ class GameManager:
                 night_event = game.begin_phase(GamePhase.NIGHT)
 
                 night_text = (
-                    f"🌃 <b>{game.day_number}-TUN KIRIB KELDI</b>  ·  ⏳ {night_dur}s\n\n"
-                    "<i>Ko'chalar jimjit... Shahar uyquga ketdi.\n"
-                    "Aktiv rollar bot lichkasida tanlov qiling.</i>"
+                    f"🌑 <b>{game.day_number}-TUN KIRIB KELDI</b>\n\n"
+                    "<blockquote><i>Shahar chiroqlari so'ndi. Soyalar harakatga keltirildi.\n"
+                    "Aktiv rollar — bot lichkasida buyruqlarni bajaring.</i></blockquote>\n\n"
+                    f"⏳ <b>Tun davomiyligi: {night_dur}s</b>"
                 )
                 if game.day_number == 1:
                     night_text += "\n\n" + self.format_alive_list(game)
@@ -2003,13 +2047,13 @@ class GameManager:
                 alive_before_night = {p.user_id for p in game.alive_players()}
                 morning_reports = await self.resolve_night(game)
                 morning_text = (
-                    f"🌅 <b>{game.day_number}-TONG OTDI</b>\n\n"
-                    "<i>Quyosh chiqdi, shahar uyg'onmoqda...</i>"
+                    f"🌅 <b>TUN ORTDA QOLDI · {game.day_number}-TONG</b>\n\n"
+                    "<i>Shahar sukunatini tonggi xabarlar buzdi...</i>"
                 )
                 await self._send_group_phase_media(game.chat_id, "day", morning_text)
                 for report in morning_reports:
                     if self.bot is not None:
-                        await asyncio.sleep(0.2)
+                        await asyncio.sleep(0.8)
                     await self._send_group(game.chat_id, report)
 
                 winner = game.check_winner()
@@ -2024,15 +2068,16 @@ class GameManager:
                 await self.open_last_will(game, night_dead)
 
                 if self.bot is not None:
-                    await asyncio.sleep(0.2)
+                    await asyncio.sleep(0.6)
                 await self._send_group(game.chat_id, self.format_alive_list(game))
 
                 # -------- DAY DISCUSSION --------
                 game.begin_phase(GamePhase.DAY)
                 await self._send_group(
                     game.chat_id,
-                    f"💬 <b>MUHOKAMA VAQTI</b>  ·  ⏳ {day_dur}s\n\n"
-                    "<i>Tungi voqealarni muhokama qiling va mafiyani aniqlang!</i>",
+                    "☀️ <b>MUHOKAMA VAQTI</b>\n\n"
+                    "<blockquote><i>Quyosh ko'tarildi. Ko'zlar bir-biriga qadalgan — bugun kimdan shubhalanasiz?</i></blockquote>\n\n"
+                    f"⏳ <b>Muhokama: {day_dur}s</b>",
                 )
                 await asyncio.sleep(day_dur)
 

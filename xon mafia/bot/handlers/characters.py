@@ -67,12 +67,14 @@ def build_role_detail_text(role_id: RoleId) -> str:
     ammo_line = f"\n🔫 O'qlar soni: <b>{role.initial_ammo} ta</b>" if role.initial_ammo > 0 else ""
 
     return (
-        f"🎭 <b>{role.label}</b>\n\n"
-        f"🏴 Jamoa: <b>{role.faction_label}</b>\n"
-        f"❤️ Boshlang'ich jon: <b>{role.base_hp} HP</b>\n"
-        f"⚔️ Asosiy zarar: <b>{role.base_damage}</b>{ammo_line}\n\n"
-        f"📜 <b>Vazifasi:</b>\n{role.description}\n\n"
-        f"🦸 <b>Geroy bilan ishlashi:</b>\n{hero_mode}"
+        f"🎭 <b>{role.label}</b>\n"
+        f"<i>{role.faction_label}</i>\n\n"
+        "<blockquote>"
+        f"❤️ Jon: <b>{role.base_hp} HP</b>  ·  ⚔️ Zarar: <b>{role.base_damage}</b>{ammo_line}\n\n"
+        f"{role.description}"
+        "</blockquote>\n\n"
+        f"🦸 <b>Geroy bilan ishlashi</b>\n"
+        f"<blockquote>{hero_mode}</blockquote>"
     )
 
 

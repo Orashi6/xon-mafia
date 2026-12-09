@@ -22,15 +22,16 @@ async def _build_stars_shop_view(db: Database, user_id: int):
     vip_line = "👑 VIP faol!" if user.is_vip else f"👑 VIP (30 kun): <b>{vip_price:,} 💎</b>"
 
     text = (
-        "💎 <b>OLMOS DO'KONI (⭐ Telegram Stars)</b>\n\n"
-        f"💳 Balansingiz: <b>{user.olmos:,} 💎 Olmos</b> · <b>{user.xon_coin:,} 💵</b>\n"
+        "💎 <b>OLMOS VA VIP DO'KONI</b>  ·  <i>⭐ Telegram Stars</i>\n\n"
+        f"💳 Balans: <b>{user.olmos:,} 💎</b>  ·  <b>{user.xon_coin:,} 💵</b>\n"
         f"{vip_line}\n\n"
-        "<b>💎 Olmos nimaga kerak?</b>\n"
-        "• 🦸 Epik, Afsonaviy va Mifik Geroylar (Soya Qotili, Qora Ajdaho, Buyuk Xon)\n"
-        "• ⬆️ Geroylarni <b>Lv.6 → Lv.10</b> ga ko'tarish (maksimal +% zarar va himoya)\n"
-        "• ⚜️ <b>Super Himoya</b> (2 marta qutqaradi), 🎭 <b>Aktiv rol</b>, ⚡ <b>2x Mukofot</b>\n"
-        "• 👑 <b>VIP maqomi</b> (+50% Xon Coin daromad, +5% Geroy kuchayishi)\n\n"
-        "👇 Paketni tanlang va Telegram Stars bilan darhol oling:"
+        "<blockquote>"
+        "▪ 👑 <b>Buyuk Xon</b> — yagona afsonaviy Mifik geroy\n"
+        "▪ ⬆️ Buyuk Xonni <b>Lv.6 → Lv.10</b> ga kuchaytirish\n"
+        "▪ ⚜️ Super Himoya, 🎭 Aktiv rol va ⚡ 2x Mukofot\n"
+        "▪ 👑 <b>VIP</b> — +50% Xon Coin va +5% Geroy kuchayishi"
+        "</blockquote>\n\n"
+        "<i>Paketni tanlang va Stars bilan darhol oling:</i>"
     )
     return text, stars_shop_kb(packages, vip_price)
 
@@ -158,8 +159,10 @@ async def on_successful_payment(message: Message, db: Database) -> None:
     )
     bal = updated.olmos if updated else olmos
     await message.answer(
-        "🎉 <b>TO'LOV MUVAFFAQIYATLI AMALGA OSHIRILDI!</b>\n\n"
+        "🎉 <b>TO'LOV MUVAFFAQIYATLI!</b>\n\n"
+        "<blockquote>"
         f"💎 Qo'shildi: <b>+{olmos:,} Olmos</b> (⭐ {stars:,} Stars)\n"
-        f"💳 Yangi balansingiz: <b>{bal:,} 💎 Olmos</b>",
+        f"💳 Yangi balans: <b>{bal:,} 💎 Olmos</b>"
+        "</blockquote>",
         parse_mode="HTML",
     )

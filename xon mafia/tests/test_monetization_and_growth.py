@@ -59,7 +59,7 @@ def test_stars_packages_payments_and_vip(tmp_path: Path):
 
 def test_vip_combat_super_shield_and_double_reward(tmp_path: Path):
     # VIP adds +5% Hero Damage and +5% Hero Defense
-    hero = get_hero("iron_guard")
+    hero = get_hero("great_xon")
     assert hero is not None
     don_normal = PlayerState(user_id=1, full_name="Don", role_id=RoleId.DON, hero=hero, hero_level=1, is_vip=False)
     don_vip = PlayerState(user_id=2, full_name="DonVIP", role_id=RoleId.DON, hero=hero, hero_level=1, is_vip=True)

@@ -145,7 +145,7 @@ def test_economy_heroes_and_items_lifecycle(tmp_path: Path):
             assert ok2 is False
 
             # Add funds and test exchange
-            await db.add_balance(1001, coin=20000, olmos=50, reason="test_topup")
+            await db.add_balance(1001, coin=40000, olmos=250, reason="test_topup")
             ok_ex, _ = await db.exchange_coin_to_olmos(1001, 4)
             assert ok_ex is True
             ok_ex2, _ = await db.exchange_olmos_to_coin(1001, 2)
@@ -161,24 +161,22 @@ def test_economy_heroes_and_items_lifecycle(tmp_path: Path):
             assert u2_after.xon_coin == cfg.starting_xon_coin + 500
             assert u2_after.olmos == cfg.starting_olmos + 3
 
-            # Buy coin hero & olmos hero
-            ok_h1, _ = await db.buy_hero(1001, "iron_guard")
+            # Buy exclusive Buyuk Xon hero and upgrade up to level 6
+            ok_h1, _ = await db.buy_hero(1001, "great_xon")
             assert ok_h1 is True
             active = await db.get_active_hero(1001)
             assert active is not None
-            assert active.hero.id == "iron_guard"
+            assert active.hero.id == "great_xon"
             assert active.level == 1
 
-            ok_h2, _ = await db.buy_hero(1001, "shadow_assassin")
-            assert ok_h2 is True
-            ok_eq, _ = await db.equip_hero(1001, "shadow_assassin")
+            ok_eq, _ = await db.equip_hero(1001, "great_xon")
             assert ok_eq is True
 
             # Upgrade hero up to level 6 (tests both coin-only and coin+olmos tiers)
             for expected_lvl in range(2, 7):
-                ok_up, _ = await db.upgrade_hero(1001, "shadow_assassin")
+                ok_up, _ = await db.upgrade_hero(1001, "great_xon")
                 assert ok_up is True
-                owned = await db.get_owned_hero(1001, "shadow_assassin")
+                owned = await db.get_owned_hero(1001, "great_xon")
                 assert owned is not None
                 assert owned.level == expected_lvl
 
@@ -207,7 +205,7 @@ def test_economy_heroes_and_items_lifecycle(tmp_path: Path):
 
             stats = await db.get_bot_stats()
             assert stats["total_users"] == 2
-            assert stats["total_heroes_owned"] == 2
+            assert stats["total_heroes_owned"] == 1
         finally:
             await db.close()
 

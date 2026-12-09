@@ -62,64 +62,47 @@ def _hero_card_text(
             next_dmg = hero.damage_bonus_pct(owned.level + 1)
             next_def = hero.defense_pct(owned.level + 1, active=True)
             extra_upgrade = (
-                f"\n\n⬆️ <b>Keyingi daraja (Lv.{owned.level + 1}):</b>\n"
-                f"• ⚔️ Damage bonusi: +{dmg_now}% ➜ <b>+{next_dmg}%</b>\n"
-                f"• 🛡️ Himoya kuchi: {def_now}% ➜ <b>{next_def}%</b>\n"
-                f"• Narxi: <b>{' + '.join(parts)}</b>"
+                f"\n\n⬆️ <b>Keyingi daraja (Lv.{owned.level + 1})</b>\n"
+                "<blockquote>"
+                f"⚔️ Zarar: +{dmg_now}% ➜ <b>+{next_dmg}%</b>\n"
+                f"🛡️ Himoya: {def_now}% ➜ <b>{next_def}%</b>\n"
+                f"💰 Narxi: <b>{' + '.join(parts)}</b>"
+                "</blockquote>"
             )
         else:
             extra_upgrade = "\n\n🏆 <b>Maksimal darajaga yetgan!</b>"
 
     return (
-        f"🦸 <b>{hero.label}</b> ({hero.rarity.label})\n\n"
-        f"📜 {hero.description}\n\n"
+        f"🦸 <b>{hero.label}</b>  ·  <i>{hero.rarity.label}</i>\n\n"
+        f"<blockquote>{hero.description}</blockquote>\n\n"
         f"{status_line}\n\n"
-        f"📊 <b>Qobiliyatlar (Lv.{lvl}):</b>\n"
-        f"• ⚔️ Damage rollarda: <b>+{dmg_now}%</b> (Lv.{MAX_HERO_LEVEL}: +{dmg_max}%)\n"
-        f"• 🛡️ Tinch rollarda himoya: <b>{def_now}%</b> (Lv.{MAX_HERO_LEVEL}: {def_max}%)"
+        f"📊 <b>Qobiliyatlar (Lv.{lvl})</b>\n"
+        "<blockquote>"
+        f"⚔️ Hujum rollarda: <b>+{dmg_now}%</b> <i>(max: +{dmg_max}%)</i>\n"
+        f"🛡️ Tinch rollarda: <b>{def_now}%</b> <i>(max: {def_max}%)</i>"
+        "</blockquote>"
         f"{extra_upgrade}\n\n"
-        f"💳 Balansingiz: <b>{coin:,} 💵</b> | <b>{olmos:,} 💎</b>"
+        f"💳 Balans: <b>{coin:,} 💵</b>  ·  <b>{olmos:,} 💎</b>"
     )
 
 
 async def _hero_shop_view(db: Database, user_id: int):
-    user, owned, hero_prices = await asyncio.gather(
+    user, owned, (p_coin, p_olmos) = await asyncio.gather(
         db.get_user(user_id),
-        db.get_user_heroes(user_id),
-        db.get_all_hero_prices(),
+        db.get_owned_hero(user_id, "great_xon"),
+        db.get_hero_price("great_xon"),
     )
     assert user is not None
-    owned_ids = {h.hero.id for h in owned}
-    text = (
-        "🦸 <b>GEROYLAR DO'KONI</b>\n\n"
-        f"💵 Xon Coin: <b>{user.xon_coin:,}</b> | 💎 Olmos: <b>{user.olmos:,}</b>\n\n"
-        "• <b>Damage beruvchi rollar</b> bilan geroyingiz darajasiga qarab <b>+% ko'proq damage</b> beradi.\n"
-        "• <b>Tinch / oddiy rollar</b> bilan geroyingiz sizni <b>🛡️ himoya qiladi</b>!\n\n"
-        "👇 Batafsil ko'rish uchun geroyni tanlang:"
-    )
-    return text, hero_shop_kb(owned_ids, hero_prices=hero_prices)
+    hero = get_hero("great_xon")
+    assert hero is not None
+    p_txt = format_price_pair(p_coin, p_olmos)
+    text = _hero_card_text(hero, owned, user.xon_coin, user.olmos, price_text=p_txt)
+    kb = my_hero_detail_kb(owned) if owned is not None else hero_detail_kb(hero, False, price_text=p_txt)
+    return text, kb
 
 
 async def _my_heroes_view(db: Database, user_id: int):
-    user, owned = await asyncio.gather(
-        db.get_user(user_id),
-        db.get_user_heroes(user_id),
-    )
-    assert user is not None
-    if not owned:
-        text = (
-            "⚔️ <b>MENING GEROYLARIM</b>\n\n"
-            "Sizda hali geroy yo'q.\n"
-            "Do'kondan 💵 Xon Coin yoki 💎 Olmos evaziga ilk geroyingizni sotib oling!"
-        )
-    else:
-        text = (
-            f"⚔️ <b>MENING GEROYLARIM ({len(owned)} ta)</b>\n\n"
-            f"💵 Xon Coin: <b>{user.xon_coin:,}</b> | 💎 Olmos: <b>{user.olmos:,}</b>\n\n"
-            "🟢 — o'yinda faol ishlatiladigan geroy.\n"
-            "👇 Tanlash yoki darajasini oshirish uchun geroyni bosing:"
-        )
-    return text, my_heroes_kb(owned)
+    return await _hero_shop_view(db, user_id)
 
 
 async def _item_shop_view(db: Database, user_id: int):
@@ -129,17 +112,17 @@ async def _item_shop_view(db: Database, user_id: int):
         db.get_all_item_prices(),
     )
     assert user is not None
-    lines = [
-        "🛒 <b>BUYUMLAR DO'KONI</b>",
-        "",
-        f"💵 Xon Coin: <b>{user.xon_coin:,}</b> | 💎 Olmos: <b>{user.olmos:,}</b>",
-        "",
-    ]
+    item_lines = []
     for item in list_items():
         c, o = item_prices.get(item.id, (item.price_coin, item.price_olmos))
-        lines.append(f"• <b>{item.label}</b> ({format_price_pair(c, o)}) — {item.description}")
-    lines.append("\n👇 Sotib olish uchun buyumni bosing:")
-    return "\n".join(lines), item_shop_kb(inv, item_prices=item_prices)
+        item_lines.append(f"• <b>{item.label}</b> ({format_price_pair(c, o)}) — {item.description}")
+    text = (
+        "🛒 <b>BUYUMLAR DO'KONI</b>\n\n"
+        f"💳 Balans: <b>{user.xon_coin:,} 💵</b>  ·  <b>{user.olmos:,} 💎</b>\n\n"
+        "<blockquote>" + "\n".join(item_lines) + "</blockquote>\n\n"
+        "<i>Sotib olish uchun buyumni tanlang:</i>"
+    )
+    return text, item_shop_kb(inv, item_prices=item_prices)
 
 
 @router.message(Command("shop"))

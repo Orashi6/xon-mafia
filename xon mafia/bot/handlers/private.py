@@ -38,12 +38,14 @@ def _user_profile_link(user_id: int, full_name: str) -> str:
 
 def _home_text(full_name: str, coin: int, olmos: int, welcome_banner: str = "") -> str:
     return (
-        f"🎩 <b>XON MAFIA</b>\n"
-        f"Salom, <b>{escape(full_name)}</b>!\n"
-        f"{welcome_banner}\n"
+        "🌑 <b>XON MAFIA</b>\n"
+        f"<i>Soya jamiyatiga xush kelibsiz, <b>{escape(full_name)}</b>.</i>"
+        f"{welcome_banner}\n\n"
+        "<blockquote>"
         f"💵 Xon Coin: <b>{coin:,}</b>\n"
-        f"💎 Olmos: <b>{olmos:,}</b>\n\n"
-        "Kerakli bo'limni tanlang:"
+        f"💎 Olmos: <b>{olmos:,}</b>"
+        "</blockquote>\n\n"
+        "<i>Bu shaharda hech kimga ishonma. Bo'limni tanlang:</i>"
     )
 
 
@@ -57,51 +59,53 @@ async def _build_profile_text(db: Database, user_id: int) -> str:
         db.get_user_pair(user_id),
     )
     if user is None:
-        return "❌ Profil topilmadi. /start bosing."
+        return "❌ Profil topilmadi. <code>/start</code> bosing."
 
     if active_hero:
         hero_line = (
-            f"🦸 Faol geroy: <b>{active_hero.hero.label}</b> (Lv.{active_hero.level})\n"
-            f"   ├ ⚔️ Damage bonusi: <b>+{active_hero.damage_bonus_pct}%</b>\n"
-            f"   └ 🛡️ Himoya kuchi: <b>{active_hero.defense_pct(True)}%</b> "
-            f"(passiv: {active_hero.defense_pct(False)}%)"
+            f"▪ <b>{active_hero.hero.label}</b> · Lv.{active_hero.level}\n"
+            f"    ⚔️ Hujum: <b>+{active_hero.damage_bonus_pct}%</b>  ·  "
+            f"🛡️ Himoya: <b>{active_hero.defense_pct(True)}%</b>"
         )
     else:
-        hero_line = "🦸 Faol geroy: <i>Tanlanmagan</i>"
+        hero_line = "▪ 👑 Buyuk Xon: <i>Sotib olinmagan</i>"
 
     if items:
         inv_parts = []
         for item_id, qty in items.items():
             meta = get_item(item_id)
             if meta:
-                inv_parts.append(f"{meta.label} x{qty}")
+                inv_parts.append(f"{meta.label} ×{qty}")
         inv_line = ", ".join(inv_parts)
     else:
         inv_line = "<i>Bo'sh</i>"
 
     winrate = (user.wins / user.games_played * 100) if user.games_played > 0 else 0.0
-    vip_badge = " 👑 VIP" if user.is_vip else ""
-    vip_line = f"👑 VIP: <b>Faol ({user.vip_until[:10]} gacha)</b>\n" if user.is_vip and user.vip_until else ""
-    clan_line = f"🏰 Klan: <b>[{escape(clan.tag)}] {escape(clan.name)}</b>\n" if clan else ""
-    pair_line = f"💍 Para: {_user_profile_link(pair[0], pair[1])}\n" if pair else ""
+    vip_badge = " 👑" if user.is_vip else ""
+    meta_lines = [f"🆔 ID: <code>{user.user_id}</code>"]
+    if clan:
+        meta_lines.append(f"🏰 Klan: <b>[{escape(clan.tag)}] {escape(clan.name)}</b>")
+    if pair:
+        meta_lines.append(f"💍 Para: {_user_profile_link(pair[0], pair[1])}")
+    if user.is_vip and user.vip_until:
+        meta_lines.append(f"👑 VIP: <b>{user.vip_until[:10]} gacha</b>")
 
     return (
-        f"👤 <b>PROFIL — {escape(user.full_name)}{vip_badge}</b>\n"
-        f"🆔 ID: <code>{user.user_id}</code>\n"
-        f"{clan_line}"
-        f"{pair_line}"
-        f"{vip_line}\n"
+        f"👤 <b>{escape(user.full_name)}{vip_badge}</b>\n"
+        + "\n".join(meta_lines)
+        + "\n\n"
+        "<blockquote>"
         f"💵 Xon Coin: <b>{user.xon_coin:,}</b>\n"
-        f"💎 Olmos: <b>{user.olmos:,}</b>\n\n"
+        f"💎 Olmos: <b>{user.olmos:,}</b>"
+        "</blockquote>\n\n"
         f"{hero_line}\n"
-        f"📚 Jami geroylar: <b>{len(owned_heroes)}</b> ta\n"
-        f"🎒 Buyumlar: {inv_line}\n\n"
-        f"📊 <b>Statistika:</b>\n"
-        f"• O'yinlar: <b>{user.games_played}</b> | G'alabalar: <b>{user.wins}</b> ({winrate:.1f}%)\n"
-        f"• O'ldirishlar: <b>{user.kills}</b>\n"
-        f"• Jami berilgan damage: <b>{user.total_damage_dealt:,}</b>\n"
-        f"• Geroy to'sgan damage: <b>{user.total_damage_blocked:,}</b>\n"
-        f"• 🔥 Kunlik seriya: <b>{user.daily_streak}/7</b>"
+        f"▪ 🎒 Buyumlar: {inv_line}\n\n"
+        "📊 <b>Statistika</b>\n"
+        "<blockquote>"
+        f"🎮 O'yinlar: <b>{user.games_played}</b>  ·  🏆 G'alaba: <b>{user.wins}</b> ({winrate:.1f}%)\n"
+        f"🔪 O'ldirishlar: <b>{user.kills}</b>\n"
+        f"⚔️ Zarar: <b>{user.total_damage_dealt:,}</b>  ·  🛡️ To'silgan: <b>{user.total_damage_blocked:,}</b>"
+        "</blockquote>"
     )
 
 
@@ -109,29 +113,28 @@ def _rules_text() -> str:
     return (
         "📖 <b>XON MAFIA — QOIDALAR</b>\n\n"
         "<b>1. O'yin boshlash</b>\n"
-        "Botni guruhga qo'shing va <code>/game</code> yozing (kamida 4 kishi).\n\n"
-        "<b>2. Valyutalar</b>\n"
-        "• 💵 <b>Xon Coin</b> — o'yinlar, kunlik bonus va almashish orqali topiladi.\n"
-        "• 💎 <b>Olmos</b> — g'alabalar, 7-kunlik bonus va almashish orqali olinadi.\n\n"
-        "<b>3. 🦸 Geroylar tizimi</b>\n"
-        "• Damage rollarda (Don, Mafiya, Manyak, Snayper, Komissar, Kamikadze): "
-        "Geroy darajasiga (Lv.1–10) qarab zarba <b>foizda (+%)</b> kuchayadi.\n"
-        "• Tinch rollarda (Tinch aholi, Doktor, Mashuqa, Advokat): "
-        "Geroy kechasi zarbani <b>foizda kamaytirib</b> sizni himoya qiladi.\n"
-        "• Jon (HP) faqat Geroy bilan hujum/himoya bo'lganda hisoblanadi.\n\n"
-        "<b>4. Buyruqlar</b>\n"
+        "<blockquote>Botni guruhga qo'shing va <code>/game</code> yozing (kamida 4 kishi).\n"
+        "Rejimlar: <code>classic</code> · <code>fast</code> · <code>zombi</code> · <code>para</code> · <code>clan</code></blockquote>\n\n"
+        "<b>2. G'alaba sharti</b>\n"
+        "<blockquote>O'yinda faqat <b>tirik qolgan</b> g'olib jamoa a'zolari g'alaba qozonadi. "
+        "O'yin davomida halok bo'lgan o'yinchi g'olib bo'la olmaydi.</blockquote>\n\n"
+        "<b>3. Valyutalar va 👑 Buyuk Xon</b>\n"
+        "<blockquote>▪ 💵 <b>Xon Coin</b> — o'yinlar, sandiqlar va almashish orqali topiladi.\n"
+        "▪ 💎 <b>Olmos</b> — g'alabalar, sandiqlar, referal va Stars orqali olinadi.\n"
+        "▪ 👑 <b>Buyuk Xon</b> — yagona afsonaviy geroy: hujumchi rollarda <b>+% zarar</b>, tinch rollarda <b>% himoya</b> beradi.</blockquote>\n\n"
+        "<b>4. Asosiy buyruqlar</b>\n"
         "<code>/profile</code> · <code>/characters</code> · <code>/shop</code> · "
-        "<code>/heroes</code> · <code>/bonus</code> · <code>/top</code> · "
-        "<code>/money</code> · <code>/give</code>"
+        "<code>/heroes</code> · <code>/case</code> · <code>/clan</code> · "
+        "<code>/para</code> · <code>/top</code> · <code>/give</code>"
     )
 
 
 async def _build_leaderboard_text(db: Database, metric: str) -> str:
     titles = {
-        "wins": "🏆 ENG KO'P G'ALABA QOZONGANLAR",
-        "xon_coin": "💵 ENG BOY O'YINCHILAR (XON COIN)",
-        "olmos": "💎 ENG KO'P OLMOS EGALARI",
-        "damage": "⚔️ ENG KUCHLI HUJUMCHILAR (DAMAGE)",
+        "wins": "🏆 TOP 10 — G'ALABALAR",
+        "xon_coin": "💵 TOP 10 — XON COIN",
+        "olmos": "💎 TOP 10 — OLMOS",
+        "damage": "⚔️ TOP 10 — ZARAR",
     }
     rows = await db.get_leaderboard(metric=metric, limit=10)
     lines = [f"<b>{titles.get(metric, titles['wins'])}</b>", ""]
@@ -142,14 +145,14 @@ async def _build_leaderboard_text(db: Database, metric: str) -> str:
         for idx, u in enumerate(rows, start=1):
             icon = medals.get(idx, f"{idx}.")
             if metric == "wins":
-                val = f"{u.wins} g'alaba ({u.games_played} o'yin)"
+                val = f"<b>{u.wins}</b> g'alaba <i>({u.games_played} o'yin)</i>"
             elif metric == "xon_coin":
-                val = f"{u.xon_coin:,} 💵"
+                val = f"<b>{u.xon_coin:,}</b> 💵"
             elif metric == "olmos":
-                val = f"{u.olmos:,} 💎"
+                val = f"<b>{u.olmos:,}</b> 💎"
             else:
-                val = f"{u.total_damage_dealt:,} ⚔️"
-            lines.append(f"{icon} <b>{escape(u.full_name)}</b> — {val}")
+                val = f"<b>{u.total_damage_dealt:,}</b> ⚔️"
+            lines.append(f"    {icon} <b>{escape(u.full_name)}</b> — {val}")
     return "\n".join(lines)
 
 
@@ -231,19 +234,6 @@ async def cmd_profile(message: Message, db: Database) -> None:
     text = await _build_profile_text(db, message.from_user.id)
     kb = back_home_kb() if message.chat.type == "private" else None
     await message.answer(text, parse_mode="HTML", reply_markup=kb)
-
-
-@router.message(Command("bonus"))
-async def cmd_bonus(message: Message, db: Database) -> None:
-    if message.from_user is None:
-        return
-    await db.ensure_user(
-        message.from_user.id,
-        message.from_user.full_name,
-        message.from_user.username,
-    )
-    _, msg = await db.claim_daily_bonus(message.from_user.id)
-    await message.answer(msg, parse_mode="HTML")
 
 
 @router.message(Command("top"))
@@ -399,8 +389,9 @@ async def _execute_currency_transfer(
         sender_link = _user_profile_link(message.from_user.id, message.from_user.full_name)
         receiver_link = _user_profile_link(receiver_id, receiver_name)
         await message.answer(
-            f"✅ {sender_link} ➜ {receiver_link}\n"
-            f"💸 <b>{amount:,} {label}</b> o'tkazildi.",
+            "💸 <b>O'TKAZMA MUVAFFAQIYATLI</b>\n\n"
+            f"<blockquote>{sender_link} ➜ {receiver_link}\n"
+            f"Miqdor: <b>{amount:,} {label}</b></blockquote>",
             parse_mode="HTML",
         )
     else:
@@ -438,10 +429,12 @@ async def cmd_money(message: Message, command: CommandObject, db: Database, conf
     hero_txt = f"\n🦸 Geroy: <b>{active_hero.hero.label}</b> (Lv.{active_hero.level})" if active_hero else ""
     caller_link = _user_profile_link(caller.user_id, caller.full_name)
     balance_text = (
-        f"💰 {caller_link}\n"
+        f"💳 <b>HAMYON</b> · {caller_link}\n\n"
+        "<blockquote>"
         f"💵 Xon Coin: <b>{caller.xon_coin:,}</b>\n"
         f"💎 Olmos: <b>{caller.olmos:,}</b>"
         f"{hero_txt}"
+        "</blockquote>"
     )
 
     if message.chat.type != "private":
@@ -505,21 +498,6 @@ async def cb_menu_profile(cb: CallbackQuery, db: Database) -> None:
     await cb.answer()
 
 
-@router.callback_query(F.data == "menu:daily")
-async def cb_menu_daily(cb: CallbackQuery, db: Database) -> None:
-    await db.ensure_user(cb.from_user.id, cb.from_user.full_name, cb.from_user.username)
-    ok, msg = await db.claim_daily_bonus(cb.from_user.id)
-    await cb.answer(msg if not ok else "🎁 Bonus olindi!", show_alert=True)
-    if ok:
-        user = await db.get_user(cb.from_user.id)
-        assert user is not None
-        await _safe_edit(
-            cb,
-            f"{msg}\n\n💵 Xon Coin: <b>{user.xon_coin:,}</b>\n💎 Olmos: <b>{user.olmos:,}</b>",
-            reply_markup=back_home_kb(),
-        )
-
-
 @router.callback_query(F.data == "menu:exchange")
 async def cb_menu_exchange(cb: CallbackQuery, db: Database) -> None:
     user, (buy_price, sell_price) = await asyncio.gather(
@@ -528,8 +506,10 @@ async def cb_menu_exchange(cb: CallbackQuery, db: Database) -> None:
     )
     text = (
         "💱 <b>VALYUTA AYIRBOSHLASH</b>\n\n"
+        "<blockquote>"
         f"💵 Xon Coin: <b>{user.xon_coin:,}</b>\n"
-        f"💎 Olmos: <b>{user.olmos:,}</b>\n\n"
+        f"💎 Olmos: <b>{user.olmos:,}</b>"
+        "</blockquote>\n\n"
         f"📈 Sotib olish: <b>{buy_price:,} 💵 = 1 💎</b>\n"
         f"📉 Sotish: <b>1 💎 = {sell_price:,} 💵</b>"
     )
@@ -562,8 +542,10 @@ async def cb_exchange_action(cb: CallbackQuery, db: Database) -> None:
         text = (
             "💱 <b>VALYUTA AYIRBOSHLASH</b>\n\n"
             f"{msg}\n\n"
+            "<blockquote>"
             f"💵 Xon Coin: <b>{user.xon_coin:,}</b>\n"
-            f"💎 Olmos: <b>{user.olmos:,}</b>\n\n"
+            f"💎 Olmos: <b>{user.olmos:,}</b>"
+            "</blockquote>\n\n"
             f"📈 Sotib olish: <b>{buy_price:,} 💵 = 1 💎</b>\n"
             f"📉 Sotish: <b>1 💎 = {sell_price:,} 💵</b>"
         )

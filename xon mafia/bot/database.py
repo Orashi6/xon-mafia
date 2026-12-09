@@ -1342,7 +1342,7 @@ class Database:
                 hero_id,
                 self._now_iso(),
             )
-            if not user["active_hero_id"]:
+            if not user["active_hero_id"] or get_hero(str(user["active_hero_id"])) is None:
                 await s.execute(
                     "UPDATE users SET active_hero_id = ? WHERE user_id = ?",
                     hero_id,
@@ -1373,7 +1373,7 @@ class Database:
                 clamped_lvl,
                 self._now_iso(),
             )
-            if not user["active_hero_id"]:
+            if not user["active_hero_id"] or get_hero(str(user["active_hero_id"])) is None:
                 await s.execute(
                     "UPDATE users SET active_hero_id = ? WHERE user_id = ?",
                     hero_id,
@@ -2549,7 +2549,7 @@ class Database:
                     )
                     await self._log_tx(s, user_id, "olmos", prize_olmos, "case_prize:olmos")
                     return True, f"📦 <b>Oddiy sandiq ochildi!</b>\n\n🎉 Yutuq: <b>+{prize_olmos} 💎 Olmos</b>"
-                hero_id = random.choice(["iron_guard", "xon_warrior", "wolf_hunter", "frost_shield"])
+                hero_id = "great_xon"
                 hero = get_hero(hero_id)
                 assert hero is not None
                 existing = await s.fetchone(
@@ -2564,7 +2564,7 @@ class Database:
                         hero_id,
                         self._now_iso(),
                     )
-                    if not user["active_hero_id"]:
+                    if not user["active_hero_id"] or get_hero(str(user["active_hero_id"])) is None:
                         await s.execute(
                             "UPDATE users SET active_hero_id = ? WHERE user_id = ?",
                             hero_id,
@@ -2619,7 +2619,7 @@ class Database:
                 )
                 await self._log_tx(s, user_id, "olmos", jackpot, "case_prize:jackpot")
                 return True, f"💎 <b>Olmos sandig'i ochildi!</b>\n\n🔥 JACKPOT: <b>+{jackpot} 💎 Olmos</b>!"
-            hero_id = random.choice(["shadow_assassin", "flame_knight", "black_dragon", "great_xon"])
+            hero_id = "great_xon"
             hero = get_hero(hero_id)
             assert hero is not None
             existing = await s.fetchone(
@@ -2634,7 +2634,7 @@ class Database:
                     hero_id,
                     self._now_iso(),
                 )
-                if not user["active_hero_id"]:
+                if not user["active_hero_id"] or get_hero(str(user["active_hero_id"])) is None:
                     await s.execute(
                         "UPDATE users SET active_hero_id = ? WHERE user_id = ?",
                         hero_id,

@@ -46,12 +46,14 @@ async def _render_my_clan(db: Database, user_id: int) -> tuple[str, bool]:
         clan_price = await db.get_clan_create_price()
         text = (
             "🏰 <b>KLANLAR (MAFIYA OILALARI)</b>\n\n"
-            "Siz hali hech qaysi klanda emassiz.\n\n"
+            "<i>Siz hali hech qaysi klanda emassiz.</i>\n\n"
+            "<blockquote>"
             f"• Yangi klan ochish ({clan_price:,} 💵):\n"
             "  <code>/clan create XON Xonlar</code>\n"
             "• Klanga qo'shilish:\n"
-            "  <code>/clan join XON</code>\n\n"
-            "<i>Har bir o'yin g'alabasi (+10 ball) va kill (+3 ball) klan reytingini oshiradi!</i>"
+            "  <code>/clan join XON</code>"
+            "</blockquote>\n\n"
+            "<i>Har bir g'alaba (+10 ball) va kill (+3 ball) klan reytingini oshiradi!</i>"
         )
         return text, False
 
@@ -60,7 +62,7 @@ async def _render_my_clan(db: Database, user_id: int) -> tuple[str, bool]:
     for m in members:
         crown = "👑 " if m["role"] == "leader" else "• "
         member_lines.append(
-            f"{crown}{_profile_link(m['user_id'], m['full_name'])} (🏆 {m['wins']})"
+            f"    {crown}{_profile_link(m['user_id'], m['full_name'])}  ·  🏆 {m['wins']}"
         )
 
     leader_hint = (
@@ -70,10 +72,12 @@ async def _render_my_clan(db: Database, user_id: int) -> tuple[str, bool]:
     )
     text = (
         f"🏰 <b>[{escape(clan.tag)}] {escape(clan.name)}</b>\n\n"
-        f"⭐ Ball: <b>{clan.score:,}</b> · 🏆 G'alabalar: <b>{clan.wins}</b> · 🎮 O'yinlar: <b>{clan.games_played}</b>\n"
-        f"👥 A'zolar: <b>{clan.member_count}/{CLAN_MAX_MEMBERS}</b>\n\n"
+        "<blockquote>"
+        f"⭐ Ball: <b>{clan.score:,}</b>  ·  🏆 G'alaba: <b>{clan.wins}</b>  ·  🎮 O'yin: <b>{clan.games_played}</b>\n"
+        f"👥 A'zolar: <b>{clan.member_count}/{CLAN_MAX_MEMBERS}</b>"
+        "</blockquote>\n\n"
         + "\n".join(member_lines)
-        + f"\n\n📨 Qo'shilish kodi: <code>/clan join {escape(clan.tag)}</code>"
+        + f"\n\n📨 Qo'shilish: <code>/clan join {escape(clan.tag)}</code>"
         + leader_hint
     )
     return text, True
@@ -85,16 +89,16 @@ async def _render_clan_top(db: Database) -> str:
         return (
             "🏆 <b>KLANLAR REYTINGI — TOP 10</b>\n\n"
             "<i>Hali birorta ham klan yaratilmagan.</i>\n"
-            f"Birinchi bo'lib oching: <code>/clan create XON Xonlar</code>"
+            "Birinchi bo'lib oching: <code>/clan create XON Xonlar</code>"
         )
 
     medals = {1: "🥇", 2: "🥈", 3: "🥉"}
-    lines = ["🏆 <b>KLANLAR REYTINGI — TOP 10</b>\n"]
+    lines = ["🏆 <b>KLANLAR REYTINGI — TOP 10</b>", ""]
     for idx, c in enumerate(clans, start=1):
         prefix = medals.get(idx, f"{idx}.")
         lines.append(
-            f"{prefix} <b>[{escape(c.tag)}] {escape(c.name)}</b> — "
-            f"⭐ <b>{c.score:,}</b> · 🏆 {c.wins} · 👥 {c.member_count}/{CLAN_MAX_MEMBERS}"
+            f"    {prefix} <b>[{escape(c.tag)}] {escape(c.name)}</b> — "
+            f"⭐ <b>{c.score:,}</b>  ·  🏆 {c.wins}  ·  👥 {c.member_count}/{CLAN_MAX_MEMBERS}"
         )
     return "\n".join(lines)
 

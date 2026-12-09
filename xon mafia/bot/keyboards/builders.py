@@ -20,35 +20,31 @@ def main_menu_kb(
     kb = InlineKeyboardBuilder()
     kb.row(
         InlineKeyboardButton(text="👤 Profil", callback_data="menu:profile"),
-        InlineKeyboardButton(text="🎁 Bonus", callback_data="menu:daily"),
+        InlineKeyboardButton(text="🏆 Reyting", callback_data="menu:top:wins"),
     )
     kb.row(
-        InlineKeyboardButton(text="🦸 Geroylar", callback_data="menu:hero_shop"),
-        InlineKeyboardButton(text="⚔️ Mening geroylarim", callback_data="menu:my_heroes"),
-    )
-    kb.row(
-        InlineKeyboardButton(text="📦 Sandiqlar", callback_data="menu:cases"),
+        InlineKeyboardButton(text="👑 Buyuk Xon", callback_data="menu:hero_shop"),
         InlineKeyboardButton(text="🛒 Buyumlar", callback_data="menu:item_shop"),
     )
     kb.row(
+        InlineKeyboardButton(text="📦 Sandiqlar", callback_data="menu:cases"),
         InlineKeyboardButton(text="💎 Olmos / VIP", callback_data="menu:buy_olmos"),
+    )
+    kb.row(
         InlineKeyboardButton(text="💱 Almashish", callback_data="menu:exchange"),
-    )
-    kb.row(
         InlineKeyboardButton(text="🤝 Referal", callback_data="menu:ref"),
-        InlineKeyboardButton(text="🏷️ Promokod", callback_data="menu:promo"),
     )
     kb.row(
-        InlineKeyboardButton(text="🎭 Rollar", callback_data="chars:roles"),
+        InlineKeyboardButton(text="🏷️ Promokod", callback_data="menu:promo"),
         InlineKeyboardButton(text="🏰 Klan", callback_data="menu:clan"),
     )
     kb.row(
-        InlineKeyboardButton(text="🏆 Reyting", callback_data="menu:top:wins"),
+        InlineKeyboardButton(text="🎭 Rollar", callback_data="chars:roles"),
         InlineKeyboardButton(text="📖 Qoidalar", callback_data="menu:rules"),
     )
     if is_admin:
         kb.row(
-            InlineKeyboardButton(text="🛠️ Admin", callback_data="adm:home"),
+            InlineKeyboardButton(text="🛠️ Admin panel", callback_data="adm:home"),
         )
     if bot_username:
         kb.row(
@@ -118,8 +114,7 @@ def hero_detail_kb(
             )
         )
     kb.row(
-        InlineKeyboardButton(text="⬅️ Do'konga qaytish", callback_data="menu:hero_shop"),
-        InlineKeyboardButton(text="🏠 Menyu", callback_data="menu:home"),
+        InlineKeyboardButton(text="⬅️ Asosiy menyu", callback_data="menu:home"),
     )
     return kb.as_markup()
 
@@ -175,8 +170,7 @@ def my_hero_detail_kb(owned: OwnedHero) -> InlineKeyboardMarkup:
         )
 
     kb.row(
-        InlineKeyboardButton(text="⬅️ Mening geroylarim", callback_data="menu:my_heroes"),
-        InlineKeyboardButton(text="🏠 Menyu", callback_data="menu:home"),
+        InlineKeyboardButton(text="⬅️ Asosiy menyu", callback_data="menu:home"),
     )
     return kb.as_markup()
 

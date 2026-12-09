@@ -157,7 +157,7 @@ def test_new_roles_bodyguard_wizard_suicide_mafia_chat_and_single_game_per_playe
                     user_id=5,
                     full_name="Civ",
                     role_id=RoleId.CIVILIAN,
-                    hero=get_hero("frost_shield"),
+                    hero=get_hero("great_xon"),
                     hero_level=5,
                 ),
                 6: PlayerState(user_id=6, full_name="Suicide", role_id=RoleId.SUICIDE),
@@ -710,10 +710,10 @@ def test_admin_configurable_all_prices(tmp_path: Path):
             await db.ensure_user(1, "Buyer")
             await db.set_balance(1, coin=5000, olmos=100)
 
-            # 1. Custom hero price (switch iron_guard to 2000 coin)
-            await db.set_hero_price("iron_guard", coin=2000, olmos=0)
-            assert await db.get_hero_price("iron_guard") == (2000, 0)
-            ok_h, _ = await db.buy_hero(1, "iron_guard")
+            # 1. Custom hero price (switch great_xon to 2000 coin)
+            await db.set_hero_price("great_xon", coin=2000, olmos=0)
+            assert await db.get_hero_price("great_xon") == (2000, 0)
+            ok_h, _ = await db.buy_hero(1, "great_xon")
             assert ok_h is True
             assert (await db.get_user(1)).xon_coin == 3000
 
@@ -730,7 +730,7 @@ def test_admin_configurable_all_prices(tmp_path: Path):
 
             # Reload from DB after cache clear to verify persistence
             db._cache_custom_prices = None
-            assert await db.get_hero_price("iron_guard") == (2000, 0)
+            assert await db.get_hero_price("great_xon") == (2000, 0)
             assert await db.get_item_price("shield") == (0, 7)
             assert await db.get_case_prices() == (250, 12)
             assert await db.get_clan_create_price() == 750
@@ -743,7 +743,7 @@ def test_admin_configurable_all_prices(tmp_path: Path):
 
             # Reset restores all defaults
             await db.reset_all_custom_prices()
-            assert await db.get_hero_price("iron_guard") == (1200, 0)
+            assert await db.get_hero_price("great_xon") == (0, 180)
             assert await db.get_case_prices() == (NORMAL_CASE_PRICE_COIN, OLMOS_CASE_PRICE_OLMOS)
         finally:
             await db.close()
@@ -1066,3 +1066,52 @@ def test_phase_media_global_group_override_and_game_duration_format(tmp_path: Pa
             await db.close()
 
     _run(scenario())
+
+
+def test_bonus_removed_from_menu_and_private_handlers():
+    from bot.handlers import private as private_mod
+    from bot.keyboards.builders import main_menu_kb
+    from bot.models.heroes import list_heroes
+
+    kb = main_menu_kb("xon_mafia_bot", is_admin=True)
+    all_callbacks = [
+        btn.callback_data
+        for row in kb.inline_keyboard
+        for btn in row
+        if btn.callback_data
+    ]
+    assert "menu:daily" not in all_callbacks
+    assert not hasattr(private_mod, "cmd_bonus")
+    assert not hasattr(private_mod, "cb_menu_daily")
+    assert "/bonus" not in private_mod._rules_text()
+
+    # Only Buyuk Xon remains in the hero system
+    heroes = list_heroes()
+    assert len(heroes) == 1
+    assert heroes[0].id == "great_xon"
+    assert heroes[0].name == "Buyuk Xon"
+
+    # Noir roster uses ▪ and <s>strikethrough</s> for dead players, and role briefings use <tg-spoiler>
+    async def check_noir_ui():
+        gm = GameManager(bot=None, db=None, config=Config(bot_token="test"))
+        dms = []
+
+        async def fake_dm(uid, text, reply_markup=None):
+            dms.append((uid, text))
+            return True
+
+        gm._send_dm = fake_dm
+        g = GameState(chat_id=-1001, creator_id=1)
+        g.players = {
+            1: PlayerState(user_id=1, full_name="Alice", role_id=RoleId.DOCTOR, alive=True),
+            2: PlayerState(user_id=2, full_name="Charlie", role_id=RoleId.DON, alive=False),
+        }
+        roster = gm.format_alive_list(g)
+        assert "▪ <b>" in roster and "Alice" in roster
+        assert "▪ <s>Charlie</s>" in roster
+
+        await gm._send_role_briefings(g)
+        assert len(dms) == 2
+        assert all("<tg-spoiler>" in txt and "<blockquote>" in txt for _, txt in dms)
+
+    _run(check_noir_ui())

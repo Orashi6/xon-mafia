@@ -42,7 +42,8 @@ async def cb_night_action(cb: CallbackQuery, game_manager: GameManager) -> None:
             if cb.message is not None:
                 try:
                     await cb.message.edit_text(
-                        f"🌙 <b>{game.day_number}-tun · Komissar</b>\nHarakatni tanlang:",
+                        f"🕵️ <b>{game.day_number}-TUN · TERGOV</b>\n\n"
+                        "<blockquote><i>Shubhalini tekshirasizmi yoki o'q bilan hukm chiqarasizmi?</i></blockquote>",
                         parse_mode="HTML",
                         reply_markup=commissar_mode_kb(chat_id),
                     )
@@ -54,10 +55,16 @@ async def cb_night_action(cb: CallbackQuery, game_manager: GameManager) -> None:
         targets = [t for t in game.alive_players() if t.user_id != cb.from_user.id]
         if target_id == 0:
             sub_action = "comm_check"
-            prompt = f"🔍 <b>{game.day_number}-tun · Tekshirish</b>\nKimni tekshirasiz?"
+            prompt = (
+                f"🔍 <b>{game.day_number}-TUN · TEKSHIRUV</b>\n\n"
+                "<blockquote><i>Kimning yashirin dosyesini ochasiz?</i></blockquote>"
+            )
         else:
             sub_action = "comm_shoot"
-            prompt = f"🔫 <b>{game.day_number}-tun · Otish</b>\nKimga o'q uzasiz?"
+            prompt = (
+                f"🔫 <b>{game.day_number}-TUN · OTISH</b>\n\n"
+                "<blockquote><i>Adolat o'qini kimga yo'naltirasiz?</i></blockquote>"
+            )
 
         if cb.message is not None:
             try:
@@ -90,9 +97,9 @@ async def cb_night_action(cb: CallbackQuery, game_manager: GameManager) -> None:
             ]
             try:
                 await cb.message.edit_text(
-                    f"🌙 <b>{game.day_number}-tun · 📰 Jurnalist</b>\n"
-                    f"1-o'yinchi: <b>{first_name}</b>\n"
-                    "Endi solishtirish uchun <b>2-o'yinchini</b> tanlang:",
+                    f"📰 <b>{game.day_number}-TUN · SURISHTIRUV</b>\n\n"
+                    f"<blockquote>▪ 1-o'yinchi: <b>{first_name}</b>\n"
+                    "<i>Endi solishtirish uchun <b>2-o'yinchini</b> tanlang.</i></blockquote>",
                     parse_mode="HTML",
                     reply_markup=night_targets_kb(chat_id, "journ2", targets2, allow_skip=True),
                 )

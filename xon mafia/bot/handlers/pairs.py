@@ -124,8 +124,9 @@ async def cmd_para(message: Message, command: CommandObject, db: Database) -> No
     )
 
     await message.answer(
-        f"💍 {_profile_link(sender.id, sender.full_name)} ➜ {_profile_link(target_id, target_name)}\n\n"
-        "<b>Para (juftlik) bo'lishni taklif qildi!</b>\n"
+        "💍 <b>PARA TAKLIFI</b>\n\n"
+        f"<blockquote>{_profile_link(sender.id, sender.full_name)} ➜ {_profile_link(target_id, target_name)}\n"
+        "Juftlik bo'lishni taklif qildi!</blockquote>\n\n"
         "<i>Qabul qilasizmi? (2 daqiqa amal qiladi)</i>",
         parse_mode="HTML",
         reply_markup=_proposal_kb(pid),
@@ -186,9 +187,9 @@ async def cb_para_response(cb: CallbackQuery, db: Database) -> None:
     if cb.message is not None:
         try:
             await cb.message.edit_text(
-                f"💍 <b>TABRIKLAYMIZ!</b>\n\n"
-                f"{from_link} ❤️ {to_link}\n"
-                "Endi rasmiy <b>para (juftlik)</b>! Paralar rejimida birga jang qilasizlar!",
+                "💍 <b>TABRIKLAYMIZ!</b>\n\n"
+                f"<blockquote>{from_link} ❤️ {to_link}\n"
+                "Endi rasmiy <b>para (juftlik)</b>!</blockquote>",
                 parse_mode="HTML",
                 reply_markup=None,
             )

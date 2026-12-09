@@ -51,16 +51,16 @@ def test_night_resolution_with_hero_combat_and_win_check(tmp_path: Path):
                     user_id=4,
                     full_name="Civ",
                     role_id=RoleId.CIVILIAN,
-                    hero=get_hero("frost_shield"),
-                    hero_level=4,  # 35 + 3*5 = 50% active defense
+                    hero=get_hero("great_xon"),
+                    hero_level=2,  # 45 + 1*5 = 50% active defense
                     items={"medkit": 1},
                 ),
                 5: PlayerState(
                     user_id=5,
                     full_name="Manyak",
                     role_id=RoleId.MANIAC,
-                    hero=get_hero("shadow_assassin"),
-                    hero_level=3,  # +46% -> 146 dmg
+                    hero=get_hero("great_xon"),
+                    hero_level=3,  # +67% -> 167 dmg
                 ),
             }
 
@@ -77,15 +77,15 @@ def test_night_resolution_with_hero_combat_and_win_check(tmp_path: Path):
             reports = await gm.resolve_night(game)
             assert len(reports) == 2
 
-            # Civilian took 50 dmg (50% blocked by Frost Shield Lv.4) -> 50 HP -> +40 Medkit = 90 HP!
+            # Civilian took 50 dmg (50% blocked by Buyuk Xon Lv.2) -> 50 HP -> +40 Medkit = 90 HP!
             assert game.players[4].alive is True
             assert game.players[4].hp == 90
             assert game.players[4].damage_blocked == 50
 
-            # Commissar had no Hero/Doctor -> eliminated by Manyak (146 dmg)
+            # Commissar had no Hero/Doctor -> eliminated by Manyak (167 dmg)
             assert game.players[3].alive is False
             assert game.players[5].kills == 1
-            assert game.players[5].damage_dealt == 146
+            assert game.players[5].damage_dealt == 167
 
             # Medkit consumed from DB
             inv4 = await db.get_user_items(4)
@@ -230,7 +230,7 @@ def test_finish_game_winners_losers_in_group_and_rewards_in_dm(tmp_path: Path):
         db = Database(cfg.database_path, cfg)
         await db.init()
         try:
-            for uid, name in [(1, "Don"), (2, "Doc"), (3, "Civ")]:
+            for uid, name in [(1, "Don"), (2, "Doc"), (3, "Civ"), (4, "DeadCiv")]:
                 await db.ensure_user(uid, name)
 
             group_msgs = []
@@ -254,6 +254,7 @@ def test_finish_game_winners_losers_in_group_and_rewards_in_dm(tmp_path: Path):
                 1: PlayerState(user_id=1, full_name="Don", role_id=RoleId.DON, alive=False),
                 2: PlayerState(user_id=2, full_name="Doc", role_id=RoleId.DOCTOR, alive=True),
                 3: PlayerState(user_id=3, full_name="Civ", role_id=RoleId.CIVILIAN, alive=True),
+                4: PlayerState(user_id=4, full_name="DeadCiv", role_id=RoleId.CIVILIAN, alive=False),
             }
 
             await gm._finish_game(game, "peaceful")
@@ -265,18 +266,28 @@ def test_finish_game_winners_losers_in_group_and_rewards_in_dm(tmp_path: Path):
             assert "Boshqa ishtirokchilar:" in group_txt
             assert "O'yin davomiyligi:" in group_txt
             assert "Doc" in group_txt and "Civ" in group_txt and "Don" in group_txt
+            # DeadCiv is Peaceful but DIED -> must appear in Boshqa ishtirokchilar, NOT G'oliblar!
+            winners_part, others_part = group_txt.split("Boshqa ishtirokchilar:", 1)
+            assert "Doc" in winners_part and "Civ" in winners_part
+            assert "DeadCiv" not in winners_part and "DeadCiv" in others_part
             # Rewards must NOT be shown in group summary, only sent in DMs
             assert f"+{cfg.win_coin_reward}" not in group_txt
             assert "💵" not in group_txt
             assert "💎" not in group_txt
 
-            # Every player received personal DM with their reward
-            assert set(dm_msgs.keys()) == {1, 2, 3}
+            # Every player received personal DM with their reward; dead teammate did NOT win
+            assert set(dm_msgs.keys()) == {1, 2, 3, 4}
             assert f"+{cfg.win_coin_reward:,}" in dm_msgs[2]
             assert f"+{cfg.win_olmos_reward:,}" in dm_msgs[2]
             assert f"+{cfg.participation_coin_reward:,}" in dm_msgs[1]
+            assert f"+{cfg.participation_coin_reward:,}" in dm_msgs[4]
+            assert f"+{cfg.win_olmos_reward:,}" not in dm_msgs[4]
             assert "g'alaba" in dm_msgs[2].lower()
             assert "mag'lubiyat" in dm_msgs[1].lower()
+            assert "halok" in dm_msgs[4].lower()
+
+            dead_civ_prof = await db.get_user(4)
+            assert dead_civ_prof is not None and dead_civ_prof.wins == 0 and dead_civ_prof.games_played == 1
         finally:
             await db.close()
 
