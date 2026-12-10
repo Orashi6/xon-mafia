@@ -12,6 +12,16 @@ from typing import Any, AsyncIterator, Dict, List, Mapping, Optional, Set, Tuple
 from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 
 from bot.config import Config
+from bot.models.extras import (
+    DEFAULT_RATING,
+    LEAGUES,
+    MIN_RATING,
+    League,
+    calculate_rating_delta,
+    get_gift,
+    get_league_for_rating,
+    list_gifts,
+)
 from bot.models.heroes import (
     MAX_HERO_LEVEL,
     Hero,
@@ -112,6 +122,12 @@ class UserProfile:
     queued_role: Optional[str] = None
     vip_badge: str = "👑"
     last_words: str = ""
+    rating: int = DEFAULT_RATING
+    highest_league: str = "bronze"
+
+    @property
+    def league(self) -> League:
+        return get_league_for_rating(self.rating)
 
     @property
     def is_vip(self) -> bool:
@@ -181,6 +197,7 @@ class GroupSettings:
     vote_time: int = 0
     allow_items: bool = True
     allow_heroes: bool = True
+    random_events: bool = True
 
 
 @dataclass(frozen=True)
@@ -217,6 +234,26 @@ class ClanInfo:
     @property
     def next_level_xp(self) -> Optional[int]:
         return clan_xp_for_next_level(self.level)
+
+
+@dataclass(frozen=True)
+class ClanWarInfo:
+    id: int
+    challenger_clan_id: int
+    target_clan_id: int
+    challenger_tag: str
+    challenger_name: str
+    target_tag: str
+    target_name: str
+    currency: str
+    stake: int
+    challenger_score: int
+    target_score: int
+    status: str  # "pending" | "active" | "finished" | "declined"
+    winner_clan_id: Optional[int]
+    started_at: str
+    ends_at: str
+    created_at: str
 
 
 DEFAULT_STAR_PACKAGES: List[Tuple[int, int]] = [
@@ -530,6 +567,47 @@ POSTGRES_SCHEMA_STATEMENTS = [
         created_at TEXT NOT NULL
     )
     """,
+    "ALTER TABLE users ADD COLUMN IF NOT EXISTS rating INTEGER NOT NULL DEFAULT 1000",
+    "ALTER TABLE users ADD COLUMN IF NOT EXISTS highest_league TEXT NOT NULL DEFAULT 'bronze'",
+    "ALTER TABLE group_settings ADD COLUMN IF NOT EXISTS random_events INTEGER NOT NULL DEFAULT 1",
+    """
+    CREATE TABLE IF NOT EXISTS user_gifts (
+        id BIGSERIAL PRIMARY KEY,
+        sender_id BIGINT NOT NULL,
+        receiver_id BIGINT NOT NULL,
+        gift_id TEXT NOT NULL,
+        note TEXT NOT NULL DEFAULT '',
+        created_at TEXT NOT NULL
+    )
+    """,
+    "CREATE INDEX IF NOT EXISTS idx_user_gifts_receiver ON user_gifts (receiver_id, created_at DESC)",
+    """
+    CREATE TABLE IF NOT EXISTS user_role_stats (
+        user_id BIGINT NOT NULL,
+        role_id TEXT NOT NULL,
+        games_played INTEGER NOT NULL DEFAULT 0,
+        wins INTEGER NOT NULL DEFAULT 0,
+        kills INTEGER NOT NULL DEFAULT 0,
+        PRIMARY KEY (user_id, role_id)
+    )
+    """,
+    """
+    CREATE TABLE IF NOT EXISTS clan_wars (
+        id BIGSERIAL PRIMARY KEY,
+        challenger_clan_id BIGINT NOT NULL REFERENCES clans(id) ON DELETE CASCADE,
+        target_clan_id BIGINT NOT NULL REFERENCES clans(id) ON DELETE CASCADE,
+        currency TEXT NOT NULL DEFAULT 'xon_coin',
+        stake BIGINT NOT NULL DEFAULT 0,
+        challenger_score INTEGER NOT NULL DEFAULT 0,
+        target_score INTEGER NOT NULL DEFAULT 0,
+        status TEXT NOT NULL DEFAULT 'pending',
+        winner_clan_id BIGINT,
+        started_at TEXT NOT NULL DEFAULT '',
+        ends_at TEXT NOT NULL DEFAULT '',
+        created_at TEXT NOT NULL
+    )
+    """,
+    "CREATE INDEX IF NOT EXISTS idx_clan_wars_status ON clan_wars (status, ends_at)",
 ]
 
 SQLITE_SCHEMA_SCRIPT = """
@@ -738,6 +816,45 @@ CREATE TABLE IF NOT EXISTS sub_admins (
     permissions TEXT NOT NULL DEFAULT 'all',
     created_at TEXT NOT NULL
 );
+
+CREATE TABLE IF NOT EXISTS user_gifts (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    sender_id INTEGER NOT NULL,
+    receiver_id INTEGER NOT NULL,
+    gift_id TEXT NOT NULL,
+    note TEXT NOT NULL DEFAULT '',
+    created_at TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_user_gifts_receiver ON user_gifts (receiver_id, created_at DESC);
+
+CREATE TABLE IF NOT EXISTS user_role_stats (
+    user_id INTEGER NOT NULL,
+    role_id TEXT NOT NULL,
+    games_played INTEGER NOT NULL DEFAULT 0,
+    wins INTEGER NOT NULL DEFAULT 0,
+    kills INTEGER NOT NULL DEFAULT 0,
+    PRIMARY KEY (user_id, role_id)
+);
+
+CREATE TABLE IF NOT EXISTS clan_wars (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    challenger_clan_id INTEGER NOT NULL,
+    target_clan_id INTEGER NOT NULL,
+    currency TEXT NOT NULL DEFAULT 'xon_coin',
+    stake INTEGER NOT NULL DEFAULT 0,
+    challenger_score INTEGER NOT NULL DEFAULT 0,
+    target_score INTEGER NOT NULL DEFAULT 0,
+    status TEXT NOT NULL DEFAULT 'pending',
+    winner_clan_id INTEGER,
+    started_at TEXT NOT NULL DEFAULT '',
+    ends_at TEXT NOT NULL DEFAULT '',
+    created_at TEXT NOT NULL,
+    FOREIGN KEY (challenger_clan_id) REFERENCES clans(id) ON DELETE CASCADE,
+    FOREIGN KEY (target_clan_id) REFERENCES clans(id) ON DELETE CASCADE
+);
+
+CREATE INDEX IF NOT EXISTS idx_clan_wars_status ON clan_wars (status, ends_at);
 """
 
 
@@ -830,6 +947,14 @@ class Database:
                 await self._sqlite_conn.execute(
                     "ALTER TABLE users ADD COLUMN last_words TEXT NOT NULL DEFAULT ''"
                 )
+            if "rating" not in cols:
+                await self._sqlite_conn.execute(
+                    "ALTER TABLE users ADD COLUMN rating INTEGER NOT NULL DEFAULT 1000"
+                )
+            if "highest_league" not in cols:
+                await self._sqlite_conn.execute(
+                    "ALTER TABLE users ADD COLUMN highest_league TEXT NOT NULL DEFAULT 'bronze'"
+                )
             cur_gs = await self._sqlite_conn.execute("PRAGMA table_info(group_settings)")
             gs_cols = {r["name"] for r in await cur_gs.fetchall()}
             if "spectator_silence" not in gs_cols:
@@ -863,6 +988,7 @@ class Database:
                 ("vote_time", "INTEGER NOT NULL DEFAULT 0"),
                 ("allow_items", "INTEGER NOT NULL DEFAULT 1"),
                 ("allow_heroes", "INTEGER NOT NULL DEFAULT 1"),
+                ("random_events", "INTEGER NOT NULL DEFAULT 1"),
             ):
                 if col_name not in gs_cols:
                     await self._sqlite_conn.execute(
@@ -969,6 +1095,8 @@ class Database:
             queued_role=row.get("queued_role"),
             vip_badge=str(row.get("vip_badge") or "👑"),
             last_words=str(row.get("last_words") or ""),
+            rating=int(row.get("rating", DEFAULT_RATING) or DEFAULT_RATING),
+            highest_league=str(row.get("highest_league") or "bronze"),
         )
 
     async def _log_tx(
@@ -1828,6 +1956,7 @@ class Database:
             "xon_coin": "xon_coin DESC",
             "olmos": "olmos DESC",
             "damage": "total_damage_dealt DESC",
+            "rating": "rating DESC, wins DESC",
         }
         order_by = allowed.get(metric, "wins DESC")
         async with self._session() as s:
@@ -2599,7 +2728,7 @@ class Database:
                 """
                 SELECT chat_id, mode, night_silence, dead_silence, spectator_silence,
                        welcome_enabled, anti_link, anti_flood, admin_only_start, min_players, disabled_roles,
-                       lobby_time, night_time, day_time, vote_time, allow_items, allow_heroes
+                       lobby_time, night_time, day_time, vote_time, allow_items, allow_heroes, random_events
                 FROM group_settings WHERE chat_id = ?
                 """,
                 chat_id,
@@ -2632,6 +2761,7 @@ class Database:
                 vote_time=max(0, int(row.get("vote_time", 0) or 0)),
                 allow_items=bool(int(row.get("allow_items", 1))),
                 allow_heroes=bool(int(row.get("allow_heroes", 1))),
+                random_events=bool(int(row.get("random_events", 1))),
             )
         if len(self._cache_group_settings) > 500:
             self._cache_group_settings.clear()
@@ -2658,6 +2788,7 @@ class Database:
         vote_time: Optional[int] = None,
         allow_items: Optional[bool] = None,
         allow_heroes: Optional[bool] = None,
+        random_events: Optional[bool] = None,
     ) -> GroupSettings:
         cur = await self.get_group_settings(chat_id)
         new_mode = mode if mode in VALID_GAME_MODES else cur.mode
@@ -2680,6 +2811,7 @@ class Database:
         new_vote_t = cur.vote_time if vote_time is None else max(0, min(180, int(vote_time)))
         new_allow_items = cur.allow_items if allow_items is None else bool(allow_items)
         new_allow_heroes = cur.allow_heroes if allow_heroes is None else bool(allow_heroes)
+        new_rand_ev = cur.random_events if random_events is None else bool(random_events)
 
         async with self._session(write=True) as s:
             await s.execute(
@@ -2687,9 +2819,9 @@ class Database:
                 INSERT INTO group_settings (
                     chat_id, mode, night_silence, dead_silence, spectator_silence,
                     welcome_enabled, anti_link, anti_flood, admin_only_start, min_players, disabled_roles,
-                    lobby_time, night_time, day_time, vote_time, allow_items, allow_heroes
+                    lobby_time, night_time, day_time, vote_time, allow_items, allow_heroes, random_events
                 )
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT(chat_id) DO UPDATE SET
                     mode = EXCLUDED.mode,
                     night_silence = EXCLUDED.night_silence,
@@ -2706,7 +2838,8 @@ class Database:
                     day_time = EXCLUDED.day_time,
                     vote_time = EXCLUDED.vote_time,
                     allow_items = EXCLUDED.allow_items,
-                    allow_heroes = EXCLUDED.allow_heroes
+                    allow_heroes = EXCLUDED.allow_heroes,
+                    random_events = EXCLUDED.random_events
                 """,
                 chat_id,
                 new_mode,
@@ -2725,6 +2858,7 @@ class Database:
                 new_vote_t,
                 1 if new_allow_items else 0,
                 1 if new_allow_heroes else 0,
+                1 if new_rand_ev else 0,
             )
         gs = GroupSettings(
             chat_id=chat_id,
@@ -2744,6 +2878,7 @@ class Database:
             vote_time=new_vote_t,
             allow_items=new_allow_items,
             allow_heroes=new_allow_heroes,
+            random_events=new_rand_ev,
         )
         self._cache_group_settings[chat_id] = gs
         return gs
@@ -3949,21 +4084,22 @@ class Database:
         self,
         chat_id: int,
         player_results: List[Dict[str, Any]],
+        *,
+        rating_out: Optional[Dict[int, Tuple[int, int, Optional[League]]]] = None,
     ) -> Tuple[
         Dict[int, Tuple[int, int]],
         List[Tuple[int, int, int, str]],
         Dict[int, Tuple[int, int, int, Optional[int], bool]],
     ]:
-        """Atomically persist ALL players' game results, group stats, clan scores, referral payouts, and Hero XP in 1 transaction.
-
-        Returns (balances_map, ref_notifications, hero_xp_map[uid -> (xp_gained, new_lvl, new_xp, next_req, leveled_up)]).
-        """
+        """Atomically persist ALL players' game results, group stats, clan scores/wars, role stats, ELO/leagues, referrals, and Hero XP."""
         if not player_results:
             return {}, [], {}
 
         balances: Dict[int, Tuple[int, int]] = {}
         ref_notifications: List[Tuple[int, int, int, str]] = []
         hero_xp_map: Dict[int, Tuple[int, int, int, Optional[int], bool]] = {}
+        league_order = {lg.id: idx for idx, lg in enumerate(LEAGUES)}
+        now_iso = self._now_iso()
 
         async with self._session(write=True) as s:
             for item in player_results:
@@ -3975,6 +4111,7 @@ class Database:
                 dmg_blocked = int(item.get("damage_blocked", 0))
                 reward_coin = int(item.get("reward_coin", 0))
                 reward_olmos = int(item.get("reward_olmos", 0))
+                role_id_val = str(item.get("role_id") or "").strip()
                 win_inc = 1 if won else 0
 
                 # 1. Update user stats & rewards
@@ -4002,13 +4139,49 @@ class Database:
                 await self._log_tx(s, uid, "xon_coin", reward_coin, reason)
                 await self._log_tx(s, uid, "olmos", reward_olmos, reason)
 
-                # 2. Fetch updated balance & check first-game referral payout
+                # 1b. Update ELO rating & League progression (1-time promotion bonus per league)
                 urow = await s.fetchone(
-                    "SELECT xon_coin, olmos, referred_by, referral_rewarded FROM users WHERE user_id = ?",
+                    "SELECT xon_coin, olmos, referred_by, referral_rewarded, rating, highest_league FROM users WHERE user_id = ?",
                     uid,
                 )
                 if urow is not None:
-                    balances[uid] = (int(urow["xon_coin"]), int(urow["olmos"]))
+                    cur_rating = int(urow.get("rating", DEFAULT_RATING) or DEFAULT_RATING)
+                    delta_r = calculate_rating_delta(won=won, kills=kills)
+                    new_rating = max(MIN_RATING, cur_rating + delta_r)
+                    actual_delta = new_rating - cur_rating
+                    new_league = get_league_for_rating(new_rating)
+                    highest_id = str(urow.get("highest_league") or "bronze")
+                    promoted_league: Optional[League] = None
+                    bonus_coin = 0
+                    bonus_olmos = 0
+                    if league_order.get(new_league.id, 0) > league_order.get(highest_id, 0):
+                        promoted_league = new_league
+                        highest_id = new_league.id
+                        bonus_coin = new_league.promo_coin
+                        bonus_olmos = new_league.promo_olmos
+                        await s.execute(
+                            "UPDATE users SET rating = ?, highest_league = ?, xon_coin = xon_coin + ?, olmos = olmos + ? WHERE user_id = ?",
+                            new_rating,
+                            highest_id,
+                            bonus_coin,
+                            bonus_olmos,
+                            uid,
+                        )
+                        await self._log_tx(s, uid, "xon_coin", bonus_coin, f"league_up:{new_league.id}")
+                        await self._log_tx(s, uid, "olmos", bonus_olmos, f"league_up:{new_league.id}")
+                    else:
+                        await s.execute(
+                            "UPDATE users SET rating = ? WHERE user_id = ?",
+                            new_rating,
+                            uid,
+                        )
+                    if rating_out is not None:
+                        rating_out[uid] = (new_rating, actual_delta, promoted_league)
+
+                    balances[uid] = (
+                        int(urow["xon_coin"]) + bonus_coin,
+                        int(urow["olmos"]) + bonus_olmos,
+                    )
                     if urow["referred_by"] is not None and int(urow["referral_rewarded"]) == 0:
                         ref_id = int(urow["referred_by"])
                         ref_exists = await s.fetchone("SELECT user_id FROM users WHERE user_id = ?", ref_id)
@@ -4034,6 +4207,23 @@ class Database:
                                 (ref_id, REFERRAL_REWARD_COIN, REFERRAL_REWARD_OLMOS, full_name)
                             )
 
+                # 2b. Record per-role personal stats
+                if role_id_val:
+                    await s.execute(
+                        """
+                        INSERT INTO user_role_stats (user_id, role_id, games_played, wins, kills)
+                        VALUES (?, ?, 1, ?, ?)
+                        ON CONFLICT(user_id, role_id) DO UPDATE SET
+                            games_played = user_role_stats.games_played + 1,
+                            wins = user_role_stats.wins + EXCLUDED.wins,
+                            kills = user_role_stats.kills + EXCLUDED.kills
+                        """,
+                        uid,
+                        role_id_val,
+                        win_inc,
+                        kills,
+                    )
+
                 # 3. Update per-group leaderboard stats
                 await s.execute(
                     """
@@ -4052,7 +4242,7 @@ class Database:
                     kills,
                 )
 
-                # 4. Update clan score & XP if player belongs to a clan
+                # 4. Update clan score, XP & active Clan War score if player belongs to a clan
                 mem = await s.fetchone("SELECT clan_id FROM clan_members WHERE user_id = ?", uid)
                 if mem is not None:
                     cid = int(mem["clan_id"])
@@ -4076,6 +4266,27 @@ class Database:
                         new_clvl,
                         new_cxp,
                         cid,
+                    )
+                    # Add war points to any active Clan War this clan is fighting
+                    await s.execute(
+                        """
+                        UPDATE clan_wars
+                        SET challenger_score = challenger_score + ?
+                        WHERE status = 'active' AND challenger_clan_id = ? AND ends_at >= ?
+                        """,
+                        score_delta,
+                        cid,
+                        now_iso,
+                    )
+                    await s.execute(
+                        """
+                        UPDATE clan_wars
+                        SET target_score = target_score + ?
+                        WHERE status = 'active' AND target_clan_id = ? AND ends_at >= ?
+                        """,
+                        score_delta,
+                        cid,
+                        now_iso,
                     )
 
                 # 4b. Record time-windowed activity log (powers Daily/Weekly/Monthly TOP)
@@ -4489,3 +4700,437 @@ class Database:
         async with self._session() as s:
             await s.fetchone("SELECT 1 AS ok")
         return (time.perf_counter() - t0) * 1000.0
+
+    # ---------------- GIFT SHOP (/gifts, /gift) ----------------
+
+    async def get_gift_price(self, gift_id: str) -> Tuple[int, int]:
+        gift = get_gift(gift_id)
+        if gift is None:
+            return 0, 0
+        data = await self._load_custom_prices()
+        ov = (data.get("gifts") or {}).get(gift_id)
+        if isinstance(ov, list) and len(ov) == 2:
+            return max(0, int(ov[0])), max(0, int(ov[1]))
+        return gift.price_coin, gift.price_olmos
+
+    async def get_all_gift_prices(self) -> Dict[str, Tuple[int, int]]:
+        data = await self._load_custom_prices()
+        ov = data.get("gifts") or {}
+        result: Dict[str, Tuple[int, int]] = {}
+        for g in list_gifts():
+            entry = ov.get(g.id)
+            if isinstance(entry, list) and len(entry) == 2:
+                result[g.id] = (max(0, int(entry[0])), max(0, int(entry[1])))
+            else:
+                result[g.id] = (g.price_coin, g.price_olmos)
+        return result
+
+    async def set_gift_price(self, gift_id: str, *, coin: int = 0, olmos: int = 0) -> Tuple[int, int]:
+        if get_gift(gift_id) is None:
+            raise ValueError("Sovg'a topilmadi.")
+        c, o = max(0, int(coin)), max(0, int(olmos))
+        if c == 0 and o == 0:
+            raise ValueError("Narx 0 dan katta bo'lishi kerak.")
+        data = dict(await self._load_custom_prices())
+        gmap = dict(data.get("gifts") or {})
+        gmap[gift_id] = [c, o]
+        data["gifts"] = gmap
+        await self._save_custom_prices(data)
+        return c, o
+
+    async def send_gift(
+        self,
+        sender_id: int,
+        receiver_id: int,
+        gift_id: str,
+        note: str = "",
+    ) -> Tuple[bool, str]:
+        if sender_id == receiver_id:
+            return False, "❌ O'zingizga sovg'a yubora olmaysiz."
+        gift = get_gift(gift_id)
+        if gift is None:
+            return False, "❌ Bunday sovg'a topilmadi."
+        p_coin, p_olmos = await self.get_gift_price(gift_id)
+        clean_note = " ".join((note or "").strip().split())[:120]
+
+        async with self._session(write=True) as s:
+            sender = await s.fetchone("SELECT xon_coin, olmos FROM users WHERE user_id = ?", sender_id)
+            receiver = await s.fetchone("SELECT full_name FROM users WHERE user_id = ?", receiver_id)
+            if sender is None:
+                return False, "❌ Profilingiz topilmadi. Avval /start bosing."
+            if receiver is None:
+                return False, "❌ Qabul qiluvchi bazada topilmadi."
+            if int(sender["xon_coin"]) < p_coin:
+                return False, f"❌ Yetarli 💵 Xon Coin yo'q! Kerak: {p_coin:,}."
+            if int(sender["olmos"]) < p_olmos:
+                return False, f"❌ Yetarli 💎 Olmos yo'q! Kerak: {p_olmos:,}."
+            await s.execute(
+                "UPDATE users SET xon_coin = xon_coin - ?, olmos = olmos - ? WHERE user_id = ?",
+                p_coin,
+                p_olmos,
+                sender_id,
+            )
+            await self._log_tx(s, sender_id, "xon_coin", -p_coin, f"gift:{gift_id}:{receiver_id}")
+            await self._log_tx(s, sender_id, "olmos", -p_olmos, f"gift:{gift_id}:{receiver_id}")
+            await s.execute(
+                """
+                INSERT INTO user_gifts (sender_id, receiver_id, gift_id, note, created_at)
+                VALUES (?, ?, ?, ?, ?)
+                """,
+                sender_id,
+                receiver_id,
+                gift_id,
+                clean_note,
+                self._now_iso(),
+            )
+            rec_name = str(receiver["full_name"])
+        return True, f"🎁 <b>{gift.label}</b> sovg'asi <b>{rec_name}</b> ga yuborildi!"
+
+    async def get_user_gift_summary(self, user_id: int) -> List[Dict[str, Any]]:
+        async with self._session() as s:
+            rows = await s.fetchall(
+                """
+                SELECT gift_id, COUNT(*) AS cnt
+                FROM user_gifts
+                WHERE receiver_id = ?
+                GROUP BY gift_id
+                ORDER BY cnt DESC
+                """,
+                user_id,
+            )
+        return [{"gift_id": str(r["gift_id"]), "count": int(r["cnt"])} for r in rows]
+
+    async def get_user_recent_gifts(self, user_id: int, limit: int = 10) -> List[Dict[str, Any]]:
+        async with self._session() as s:
+            rows = await s.fetchall(
+                """
+                SELECT g.gift_id, g.sender_id, g.note, g.created_at,
+                       COALESCE(u.full_name, 'Player') AS sender_name
+                FROM user_gifts g
+                LEFT JOIN users u ON u.user_id = g.sender_id
+                WHERE g.receiver_id = ?
+                ORDER BY g.id DESC
+                LIMIT ?
+                """,
+                user_id,
+                limit,
+            )
+        return [
+            {
+                "gift_id": str(r["gift_id"]),
+                "sender_id": int(r["sender_id"]),
+                "sender_name": str(r["sender_name"]),
+                "note": str(r["note"] or ""),
+                "created_at": str(r["created_at"]),
+            }
+            for r in rows
+        ]
+
+    # ---------------- ROLE STATS (/rolestats) ----------------
+
+    async def get_user_role_stats(self, user_id: int) -> List[Dict[str, Any]]:
+        async with self._session() as s:
+            rows = await s.fetchall(
+                """
+                SELECT role_id, games_played, wins, kills
+                FROM user_role_stats
+                WHERE user_id = ?
+                ORDER BY wins DESC, games_played DESC, kills DESC
+                """,
+                user_id,
+            )
+        return [
+            {
+                "role_id": str(r["role_id"]),
+                "games_played": int(r["games_played"]),
+                "wins": int(r["wins"]),
+                "kills": int(r["kills"]),
+            }
+            for r in rows
+        ]
+
+    # ---------------- CLAN WARS (KLANLARARO URUSHLAR) ----------------
+
+    @staticmethod
+    def _row_to_clan_war(r: Mapping[str, Any]) -> ClanWarInfo:
+        return ClanWarInfo(
+            id=int(r["id"]),
+            challenger_clan_id=int(r["challenger_clan_id"]),
+            target_clan_id=int(r["target_clan_id"]),
+            challenger_tag=str(r["c_tag"]),
+            challenger_name=str(r["c_name"]),
+            target_tag=str(r["t_tag"]),
+            target_name=str(r["t_name"]),
+            currency=str(r["currency"]),
+            stake=int(r["stake"]),
+            challenger_score=int(r["challenger_score"]),
+            target_score=int(r["target_score"]),
+            status=str(r["status"]),
+            winner_clan_id=int(r["winner_clan_id"]) if r.get("winner_clan_id") is not None else None,
+            started_at=str(r.get("started_at") or ""),
+            ends_at=str(r.get("ends_at") or ""),
+            created_at=str(r.get("created_at") or ""),
+        )
+
+    async def create_clan_war(
+        self,
+        leader_id: int,
+        target_tag: str,
+        currency: str,
+        stake: int,
+    ) -> Tuple[bool, str]:
+        if currency not in ("xon_coin", "olmos") or stake < 0:
+            return False, "❌ Noto'g'ri valyuta yoki tikish miqdori."
+        clean_tag = (target_tag or "").strip().upper().strip("[]")
+        if not clean_tag:
+            return False, "❌ Raqib klan tegini kiriting (masalan: <code>/clan war TAG 500</code>)."
+
+        async with self._session(write=True) as s:
+            lead = await s.fetchone(
+                "SELECT clan_id, role FROM clan_members WHERE user_id = ?",
+                leader_id,
+            )
+            if lead is None or str(lead["role"]) != "leader":
+                return False, "❌ Faqat klan sardori urush e'lon qila oladi."
+            my_cid = int(lead["clan_id"])
+
+            my_clan = await s.fetchone(
+                "SELECT id, tag, name, treasury_coin, treasury_olmos FROM clans WHERE id = ?",
+                my_cid,
+            )
+            target_clan = await s.fetchone(
+                "SELECT id, tag, name, leader_id FROM clans WHERE UPPER(tag) = ?",
+                clean_tag,
+            )
+            if my_clan is None:
+                return False, "❌ Klaningiz topilmadi."
+            if target_clan is None:
+                return False, f"❌ <code>[{clean_tag}]</code> tegli raqib klan topilmadi."
+            t_cid = int(target_clan["id"])
+            if t_cid == my_cid:
+                return False, "❌ O'z klaningizga urush e'lon qila olmaysiz."
+
+            busy = await s.fetchone(
+                """
+                SELECT id FROM clan_wars
+                WHERE status IN ('pending', 'active')
+                  AND (challenger_clan_id IN (?, ?) OR target_clan_id IN (?, ?))
+                """,
+                my_cid,
+                t_cid,
+                my_cid,
+                t_cid,
+            )
+            if busy is not None:
+                return False, "⚠️ Sizning yoki raqib klaningizda allaqachon faol yoki kutilayotgan urush bor."
+
+            col = "treasury_coin" if currency == "xon_coin" else "treasury_olmos"
+            if stake > 0:
+                if int(my_clan[col]) < stake:
+                    lbl = "💵 Xon Coin" if currency == "xon_coin" else "💎 Olmos"
+                    return (
+                        False,
+                        f"❌ Klan xazinasida yetarli {lbl} yo'q! Avval <code>/clan deposit</code> bilan to'ldiring.",
+                    )
+                if currency == "xon_coin":
+                    await s.execute("UPDATE clans SET treasury_coin = treasury_coin - ? WHERE id = ?", stake, my_cid)
+                else:
+                    await s.execute("UPDATE clans SET treasury_olmos = treasury_olmos - ? WHERE id = ?", stake, my_cid)
+
+            await s.execute(
+                """
+                INSERT INTO clan_wars (
+                    challenger_clan_id, target_clan_id, currency, stake,
+                    challenger_score, target_score, status, created_at
+                )
+                VALUES (?, ?, ?, ?, 0, 0, 'pending', ?)
+                """,
+                my_cid,
+                t_cid,
+                currency,
+                stake,
+                self._now_iso(),
+            )
+        cur_lbl = "💵" if currency == "xon_coin" else "💎"
+        stake_str = f" · Tikish: <b>{stake:,} {cur_lbl}</b>" if stake > 0 else " · Do'stona urush"
+        return (
+            True,
+            f"⚔️ <b>[{my_clan['tag']}]</b> klani <b>[{target_clan['tag']}] {target_clan['name']}</b> ga "
+            f"24 soatlik klan urushi taklif qildi{stake_str}!\n"
+            "<i>Raqib klan sardori <code>/clan</code> → ⚔️ Urushlar orqali qabul qilishi kerak.</i>",
+        )
+
+    async def accept_clan_war(
+        self,
+        leader_id: int,
+        war_id: int,
+        duration_hours: int = 24,
+    ) -> Tuple[bool, str]:
+        async with self._session(write=True) as s:
+            lead = await s.fetchone(
+                "SELECT clan_id, role FROM clan_members WHERE user_id = ?",
+                leader_id,
+            )
+            if lead is None or str(lead["role"]) != "leader":
+                return False, "❌ Faqat klan sardori urushni qabul qila oladi."
+            my_cid = int(lead["clan_id"])
+            war = await s.fetchone(
+                "SELECT * FROM clan_wars WHERE id = ? AND status = 'pending'",
+                war_id,
+            )
+            if war is None or int(war["target_clan_id"]) != my_cid:
+                return False, "❌ Bunday kutilayotgan urush taklifi topilmadi."
+
+            currency = str(war["currency"])
+            stake = int(war["stake"])
+            if stake > 0:
+                my_clan = await s.fetchone(
+                    "SELECT treasury_coin, treasury_olmos FROM clans WHERE id = ?",
+                    my_cid,
+                )
+                col = "treasury_coin" if currency == "xon_coin" else "treasury_olmos"
+                if my_clan is None or int(my_clan[col]) < stake:
+                    lbl = "💵 Xon Coin" if currency == "xon_coin" else "💎 Olmos"
+                    return False, f"❌ Klan xazinasida {stake:,} {lbl} yetarli emas!"
+                if currency == "xon_coin":
+                    await s.execute("UPDATE clans SET treasury_coin = treasury_coin - ? WHERE id = ?", stake, my_cid)
+                else:
+                    await s.execute("UPDATE clans SET treasury_olmos = treasury_olmos - ? WHERE id = ?", stake, my_cid)
+
+            now_dt = dt.datetime.now(dt.timezone.utc)
+            end_dt = now_dt + dt.timedelta(hours=max(1, duration_hours))
+            await s.execute(
+                """
+                UPDATE clan_wars
+                SET status = 'active', started_at = ?, ends_at = ?
+                WHERE id = ?
+                """,
+                now_dt.isoformat(),
+                end_dt.isoformat(),
+                war_id,
+            )
+        return True, f"⚔️ <b>Klanlararo urush BOSHLANDI!</b> ({duration_hours} soat davom etadi — eng ko'p ball yig'gan klan yutadi!)"
+
+    async def decline_clan_war(self, leader_id: int, war_id: int) -> Tuple[bool, str]:
+        async with self._session(write=True) as s:
+            lead = await s.fetchone(
+                "SELECT clan_id, role FROM clan_members WHERE user_id = ?",
+                leader_id,
+            )
+            if lead is None or str(lead["role"]) != "leader":
+                return False, "❌ Faqat klan sardori rad eta/bekor qila oladi."
+            my_cid = int(lead["clan_id"])
+            war = await s.fetchone(
+                "SELECT * FROM clan_wars WHERE id = ? AND status = 'pending'",
+                war_id,
+            )
+            if war is None or my_cid not in (int(war["target_clan_id"]), int(war["challenger_clan_id"])):
+                return False, "❌ Kutilayotgan urush topilmadi."
+
+            # Refund challenger's locked stake
+            stake = int(war["stake"])
+            currency = str(war["currency"])
+            ch_cid = int(war["challenger_clan_id"])
+            if stake > 0:
+                if currency == "xon_coin":
+                    await s.execute("UPDATE clans SET treasury_coin = treasury_coin + ? WHERE id = ?", stake, ch_cid)
+                else:
+                    await s.execute("UPDATE clans SET treasury_olmos = treasury_olmos + ? WHERE id = ?", stake, ch_cid)
+            await s.execute("UPDATE clan_wars SET status = 'declined' WHERE id = ?", war_id)
+        return True, "❌ Urush taklifi bekor qilindi (tikilgan mablag' xazinaga qaytarildi)."
+
+    async def finalize_expired_clan_wars(self) -> List[Dict[str, Any]]:
+        """Resolve all active Clan Wars whose ends_at has passed; returns summary dicts."""
+        now_iso = self._now_iso()
+        resolved: List[Dict[str, Any]] = []
+        async with self._session(write=True) as s:
+            rows = await s.fetchall(
+                """
+                SELECT w.*, c1.tag AS c_tag, c1.name AS c_name, c2.tag AS t_tag, c2.name AS t_name
+                FROM clan_wars w
+                JOIN clans c1 ON c1.id = w.challenger_clan_id
+                JOIN clans c2 ON c2.id = w.target_clan_id
+                WHERE w.status = 'active' AND w.ends_at <> '' AND w.ends_at <= ?
+                """,
+                now_iso,
+            )
+            for r in rows:
+                wid = int(r["id"])
+                c_id = int(r["challenger_clan_id"])
+                t_id = int(r["target_clan_id"])
+                c_score = int(r["challenger_score"])
+                t_score = int(r["target_score"])
+                stake = int(r["stake"])
+                currency = str(r["currency"])
+                winner_id: Optional[int] = None
+
+                if c_score > t_score:
+                    winner_id = c_id
+                elif t_score > c_score:
+                    winner_id = t_id
+
+                if winner_id is not None:
+                    pot = stake * 2
+                    if pot > 0:
+                        if currency == "xon_coin":
+                            await s.execute("UPDATE clans SET treasury_coin = treasury_coin + ? WHERE id = ?", pot, winner_id)
+                        else:
+                            await s.execute("UPDATE clans SET treasury_olmos = treasury_olmos + ? WHERE id = ?", pot, winner_id)
+                    crow = await s.fetchone("SELECT level, xp FROM clans WHERE id = ?", winner_id)
+                    new_l, new_x = self._apply_clan_xp(
+                        int(crow["level"]) if crow else 1,
+                        int(crow["xp"]) if crow else 0,
+                        100,
+                    )
+                    await s.execute(
+                        "UPDATE clans SET score = score + 50, level = ?, xp = ? WHERE id = ?",
+                        new_l,
+                        new_x,
+                        winner_id,
+                    )
+                elif stake > 0:
+                    # Draw -> refund both clans
+                    for cid_ref in (c_id, t_id):
+                        if currency == "xon_coin":
+                            await s.execute("UPDATE clans SET treasury_coin = treasury_coin + ? WHERE id = ?", stake, cid_ref)
+                        else:
+                            await s.execute("UPDATE clans SET treasury_olmos = treasury_olmos + ? WHERE id = ?", stake, cid_ref)
+
+                await s.execute(
+                    "UPDATE clan_wars SET status = 'finished', winner_clan_id = ? WHERE id = ?",
+                    winner_id,
+                    wid,
+                )
+                resolved.append(
+                    {
+                        "war_id": wid,
+                        "challenger_tag": str(r["c_tag"]),
+                        "target_tag": str(r["t_tag"]),
+                        "challenger_score": c_score,
+                        "target_score": t_score,
+                        "winner_clan_id": winner_id,
+                        "pot": stake * 2,
+                        "currency": currency,
+                    }
+                )
+        return resolved
+
+    async def get_clan_wars_for_clan(self, clan_id: int) -> List[ClanWarInfo]:
+        await self.finalize_expired_clan_wars()
+        async with self._session() as s:
+            rows = await s.fetchall(
+                """
+                SELECT w.*, c1.tag AS c_tag, c1.name AS c_name, c2.tag AS t_tag, c2.name AS t_name
+                FROM clan_wars w
+                JOIN clans c1 ON c1.id = w.challenger_clan_id
+                JOIN clans c2 ON c2.id = w.target_clan_id
+                WHERE w.challenger_clan_id = ? OR w.target_clan_id = ?
+                ORDER BY
+                    CASE w.status WHEN 'active' THEN 0 WHEN 'pending' THEN 1 ELSE 2 END,
+                    w.id DESC
+                LIMIT 10
+                """,
+                clan_id,
+                clan_id,
+            )
+        return [self._row_to_clan_war(r) for r in rows]

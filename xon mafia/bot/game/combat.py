@@ -115,6 +115,7 @@ def resolve_attack(
     *,
     is_healed_by_doctor: bool = False,
     rng_roll: Optional[float] = None,
+    event_bonus_pct: int = 0,
 ) -> CombatOutcome:
     """Resolve a primary character attack (1-shot instant kill unless saved by Doctor, Shield, or Hero Protection)."""
     raw_damage, _ = calculate_attack_damage(attacker)
@@ -157,6 +158,8 @@ def resolve_attack(
 
     # 2. Peaceful Hero Protection (% chance to completely block the lethal attack)
     defense_pct, used_hero_def = calculate_defense_pct(defender)
+    if used_hero_def and event_bonus_pct > 0:
+        defense_pct = min(92, defense_pct + event_bonus_pct)
     if used_hero_def and defense_pct > 0:
         roll = random.random() if rng_roll is None else rng_roll
         if roll < (defense_pct / 100.0):
@@ -221,12 +224,15 @@ def resolve_hero_strike(
     *,
     is_healed_by_doctor: bool = False,
     rng_roll: Optional[float] = None,
+    event_bonus_pct: int = 0,
 ) -> CombatOutcome:
     """Resolve a secondary Hero-only percentage strike on a 2nd target (no HP bar).
 
     The Hero strikes with `hero_pct%` lethal chance (reduced by defender's Hero defense if peaceful).
     """
     _, hero_pct = calculate_hero_strike_damage(attacker)
+    if hero_pct > 0 and event_bonus_pct > 0:
+        hero_pct = min(100, hero_pct + event_bonus_pct)
     attacker_hero_name = attacker.hero.label if attacker.hero else None
     defender_hero_name = defender.hero.label if defender.hero else None
 
@@ -268,6 +274,8 @@ def resolve_hero_strike(
         )
 
     defense_pct, used_hero_def = calculate_defense_pct(defender)
+    if used_hero_def and event_bonus_pct > 0:
+        defense_pct = min(92, defense_pct + event_bonus_pct)
     net_pct = int(round(hero_pct * (1.0 - defense_pct / 100.0)))
     roll = random.random() if rng_roll is None else rng_roll
 

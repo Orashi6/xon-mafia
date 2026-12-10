@@ -13,6 +13,7 @@ from aiogram.exceptions import TelegramAPIError, TelegramRetryAfter
 
 from bot.config import Config
 from bot.database import VALID_GAME_MODES, Database
+from bot.models.extras import League, get_league_for_rating
 from bot.game.combat import (
     CombatOutcome,
     calculate_attack_damage,
@@ -35,6 +36,25 @@ from bot.models.roles import ACTIONABLE_STEAL_ROLES, Faction, RoleId, distribute
 
 logger = logging.getLogger(__name__)
 LAST_WILL_DURATION = 45
+
+NIGHT_EVENTS: Dict[str, Tuple[str, str]] = {
+    "fog": (
+        "🌫️ <b>QALIN TUMAN TUSHDI!</b>",
+        "Bu kecha shaharni qalin tuman qopladi — Komissar tekshiruvi, Jurnalist va Kuzatuvchi hech narsa ko'ra olmaydi!",
+    ),
+    "blackout": (
+        "⚡ <b>SHAHARDA CHIROQ O'CHDI!</b>",
+        "Ertaga kunduzgi ovoz berish <b>yashirin</b> o'tadi — kim kimga ovoz bergani guruhda ko'rinmaydi!",
+    ),
+    "full_moon": (
+        "🌕 <b>TO'LIN OY KECHASI!</b>",
+        "Bu kecha 👑 Buyuk Xon geroy zarbasi va himoyasi <b>+15%</b> kuchayadi!",
+    ),
+    "airdrop": (
+        "🎁 <b>SIRLI TUSHUM!</b>",
+        "Zulmatda shahar osmonidan maxfiy yuk tushdi — tasodifiy tirik o'yinchilardan biri bepul <b>🛡️ Himoya</b> oldi!",
+    ),
+}
 
 
 def format_game_duration(seconds: float) -> str:
@@ -429,6 +449,7 @@ class GameManager:
                 vote_time=gs.vote_time,
                 allow_items=gs.allow_items,
                 allow_heroes=gs.allow_heroes,
+                random_events=gs.random_events,
                 double_event=double_ev,
             )
             self.games[chat_id] = game
@@ -988,7 +1009,9 @@ class GameManager:
             target_id,
             day_number=day_number,
         )
-        if ok and group_msg:
+        game = self.games.get(chat_id)
+        is_blackout = game is not None and game.current_night_event == "blackout"
+        if ok and group_msg and not is_blackout:
             await self._send_group(chat_id, group_msg)
         return ok, dm_msg
 
@@ -1736,6 +1759,40 @@ class GameManager:
             "<blockquote><i>Serjant halok bo'lgan Komissarning o'rnini egalladi!</i></blockquote>",
         )
 
+    async def roll_night_event(
+        self,
+        game: GameState,
+        *,
+        force_event: Optional[str] = None,
+    ) -> Optional[str]:
+        """Possibly trigger a Random Night Event (Night 2+, 35% chance) and return group banner text."""
+        game.current_night_event = None
+        if force_event is not None:
+            if force_event not in NIGHT_EVENTS:
+                return None
+            chosen = force_event
+        else:
+            if not game.random_events or game.day_number < 2:
+                return None
+            if random.random() >= 0.35:
+                return None
+            chosen = random.choice(list(NIGHT_EVENTS.keys()))
+
+        game.current_night_event = chosen
+        title, desc = NIGHT_EVENTS[chosen]
+        if chosen == "airdrop":
+            alive = game.alive_players()
+            if alive:
+                lucky = random.choice(alive)
+                lucky.items["shield"] = lucky.items.get("shield", 0) + 1
+                await self._send_dm(
+                    lucky.user_id,
+                    "🎁 <b>SIRLI TUSHUM!</b>\n\n"
+                    "<blockquote>Omadingiz kuldi! Ushbu o'yin uchun bepul <b>🛡️ Himoya</b> oldingiz "
+                    "(hujum bo'lsa avtomatik ishlaydi).</blockquote>",
+                )
+        return f"{title}\n<blockquote><i>{desc}</i></blockquote>"
+
     async def resolve_night(self, game: GameState) -> List[str]:
         """Resolve all submitted night actions and return separate morning event messages."""
         reports: List[str] = []
@@ -1827,7 +1884,9 @@ class GameManager:
             lawyer_protected_id = game.night.lawyer_target
             _record_visit(lawyers[0], lawyer_protected_id)
 
-        # 2b. Journalist compares two players' factions
+        # 2b. Journalist compares two players' factions (blocked by Fog event)
+        is_fog = game.current_night_event == "fog"
+        event_bonus_pct = 15 if game.current_night_event == "full_moon" else 0
         journalists = game.alive_by_role(RoleId.JOURNALIST)
         if (
             journalists
@@ -1836,22 +1895,28 @@ class GameManager:
             and game.night.journalist_second is not None
         ):
             journ = journalists[0]
-            p1 = game.players.get(game.night.journalist_first)
-            p2 = game.players.get(game.night.journalist_second)
-            if p1 and p2 and p1.alive and p2.alive and p1.user_id != p2.user_id:
-                def _perceived_faction(pl: PlayerState) -> Faction:
-                    if pl.user_id == lawyer_protected_id:
-                        return Faction.PEACEFUL
-                    if pl.user_id == wizard_cursed_id:
-                        return Faction.MAFIA
-                    return pl.role.faction
-
-                same = _perceived_faction(p1) == _perceived_faction(p2)
-                verdict = "✅ <b>BIR JAMOADA!</b>" if same else "⚡ <b>HAR XIL JAMOADA!</b>"
+            if is_fog:
                 await self._send_dm(
                     journ.user_id,
-                    f"📰 <b>Jurnalist tekshiruvi:</b>\n{p1.full_name} va {p2.full_name} — {verdict}",
+                    "🌫️ <b>Qalin tuman!</b> Bu kecha surishtiruv natijasi ko'rinmadi.",
                 )
+            else:
+                p1 = game.players.get(game.night.journalist_first)
+                p2 = game.players.get(game.night.journalist_second)
+                if p1 and p2 and p1.alive and p2.alive and p1.user_id != p2.user_id:
+                    def _perceived_faction(pl: PlayerState) -> Faction:
+                        if pl.user_id == lawyer_protected_id:
+                            return Faction.PEACEFUL
+                        if pl.user_id == wizard_cursed_id:
+                            return Faction.MAFIA
+                        return pl.role.faction
+
+                    same = _perceived_faction(p1) == _perceived_faction(p2)
+                    verdict = "✅ <b>BIR JAMOADA!</b>" if same else "⚡ <b>HAR XIL JAMOADA!</b>"
+                    await self._send_dm(
+                        journ.user_id,
+                        f"📰 <b>Jurnalist tekshiruvi:</b>\n{p1.full_name} va {p2.full_name} — {verdict}",
+                    )
 
         # 3. Doctor heals
         doctor_healed_id: Optional[int] = None
@@ -1873,6 +1938,11 @@ class GameManager:
                 _record_visit(comm, target.user_id)
                 if game.night.commissar_mode == "shoot":
                     commissar_shoot_pair = (comm, target)
+                elif is_fog:
+                    await self._send_dm(
+                        comm.user_id,
+                        "🌫️ <b>Qalin tuman!</b> Bu kecha tekshiruv natijasi ko'rinmadi.",
+                    )
                 else:
                     used_fake_docs = False
                     if target.user_id != lawyer_protected_id and target.role.faction != Faction.PEACEFUL:
@@ -1958,6 +2028,7 @@ class GameManager:
                 attacker,
                 actual_defender,
                 is_healed_by_doctor=(actual_defender.user_id == doctor_healed_id),
+                event_bonus_pct=event_bonus_pct,
             )
             if outcome.consumed_super_shield:
                 await self.db.consume_item(actual_defender.user_id, "super_shield")
@@ -2000,6 +2071,7 @@ class GameManager:
                 h_attacker,
                 actual_def,
                 is_healed_by_doctor=(actual_def.user_id == doctor_healed_id),
+                event_bonus_pct=event_bonus_pct,
             )
             if h_outcome.consumed_super_shield:
                 await self.db.consume_item(actual_def.user_id, "super_shield")
@@ -2100,28 +2172,34 @@ class GameManager:
                     "<i>Farishta uni zulmatdan qutqarib, hayotga qaytardi!</i></blockquote>"
                 )
 
-        # 6c. Watcher (Kuzatuvchi) report: who visited the watched player tonight
+        # 6c. Watcher (Kuzatuvchi) report: who visited the watched player tonight (blocked by Fog)
         watchers = [w for w in game.alive_by_role(RoleId.WATCHER) if not w.blocked_this_night]
         if watchers and game.night.watcher_target is not None:
             watcher = watchers[0]
             watched = game.players.get(game.night.watcher_target)
             if watched is not None:
                 watcher.last_night_target = watched.user_id
-                visitors = [
-                    v for v in visitors_by_target.get(watched.user_id, [])
-                    if v.user_id != watcher.user_id
-                ]
-                if visitors:
-                    v_names = ", ".join(f"<b>{escape(v.full_name)}</b>" for v in visitors)
+                if is_fog:
                     w_report = (
-                        f"🔎 <b>Kuzatuv natijasi ({escape(watched.full_name)}):</b>\n"
-                        f"<blockquote>Bu kecha uning oldiga kelganlar: {v_names}</blockquote>"
+                        f"🌫️ <b>Qalin tuman!</b> ({escape(watched.full_name)})\n"
+                        "<blockquote><i>Tumanda kim kelganini ko'rib bo'lmadi.</i></blockquote>"
                     )
                 else:
-                    w_report = (
-                        f"🔎 <b>Kuzatuv natijasi ({escape(watched.full_name)}):</b>\n"
-                        "<blockquote><i>Bu kecha uning oldiga hech kim kelmadi.</i></blockquote>"
-                    )
+                    visitors = [
+                        v for v in visitors_by_target.get(watched.user_id, [])
+                        if v.user_id != watcher.user_id
+                    ]
+                    if visitors:
+                        v_names = ", ".join(f"<b>{escape(v.full_name)}</b>" for v in visitors)
+                        w_report = (
+                            f"🔎 <b>Kuzatuv natijasi ({escape(watched.full_name)}):</b>\n"
+                            f"<blockquote>Bu kecha uning oldiga kelganlar: {v_names}</blockquote>"
+                        )
+                    else:
+                        w_report = (
+                            f"🔎 <b>Kuzatuv natijasi ({escape(watched.full_name)}):</b>\n"
+                            "<blockquote><i>Bu kecha uning oldiga hech kim kelmadi.</i></blockquote>"
+                        )
                 await self._send_dm(watcher.user_id, w_report)
 
         # Para mode: linked partner deaths after night kills
@@ -2152,10 +2230,15 @@ class GameManager:
 
         alive = game.alive_players()
         _, _, vote_dur, lynch_dur = self._phase_durations(game)
+        blackout_note = (
+            "\n⚡ <i>Chiroq o'chgan — ovozlar yashirin hisoblanadi!</i>"
+            if game.current_night_event == "blackout"
+            else ""
+        )
         await self._send_group(
             game.chat_id,
             "🗳️ <b>OVOZ BERISH BOSHLANDI</b>\n\n"
-            "<blockquote><i>Shubhalini bot lichkasida belgilang. Har bir ovoz hal qiluvchi.</i></blockquote>\n\n"
+            f"<blockquote><i>Shubhalini bot lichkasida belgilang. Har bir ovoz hal qiluvchi.</i>{blackout_note}</blockquote>\n\n"
             f"⏳ <b>Vaqt: {vote_dur}s</b>",
         )
 
@@ -2380,6 +2463,7 @@ class GameManager:
                     "reward_coin": coin_reward,
                     "reward_olmos": olmos_reward,
                     "hero_id": p.hero.id if p.hero is not None else None,
+                    "role_id": p.role_id.value,
                 }
             )
             player_dm_meta.append((p, won, coin_reward, olmos_reward))
@@ -2394,10 +2478,13 @@ class GameManager:
                 name_disp = f"<s>{escape(p.full_name)}</s>" if not p.alive else p.mention_html
                 losers_lines.append(f"    ▪ {name_disp} — {role_disp}")
 
+        rating_map: Dict[int, Tuple[int, int, Optional[League]]] = {}
         balances_map, ref_notifications, hero_xp_map = await self.db.finish_game_batch(
             game.chat_id,
             batch_payload,
+            rating_out=rating_map,
         )
+        await self.db.finalize_expired_clan_wars()
 
         dm_payloads: List[Tuple[int, str]] = []
         for p, won, coin_reward, olmos_reward in player_dm_meta:
@@ -2429,6 +2516,16 @@ class GameManager:
                     )
                 else:
                     reward_lines.append(f"👑 {p.hero.label}: <b>MAX Lv.{new_lvl}</b>")
+
+            r_info = rating_map.get(p.user_id)
+            if r_info is not None:
+                new_r, delta_r, promo_lg = r_info
+                lg = get_league_for_rating(new_r)
+                reward_lines.append(f"{lg.emoji} Reyting: <b>{new_r}</b> ({delta_r:+d}) · <i>{lg.name}</i>")
+                if promo_lg is not None:
+                    reward_lines.append(
+                        f"🎉 <b>YANGI LIGA: {promo_lg.label}!</b> (+{promo_lg.promo_coin:,} 💵 · +{promo_lg.promo_olmos} 💎)"
+                    )
 
             balance_line = ""
             bal = balances_map.get(p.user_id)
@@ -2526,6 +2623,7 @@ class GameManager:
                 # -------- NIGHT --------
                 game.night.clear()
                 night_event = game.begin_phase(GamePhase.NIGHT)
+                event_banner = await self.roll_night_event(game)
 
                 night_text = (
                     f"🌑 <b>{game.day_number}-TUN KIRIB KELDI</b>\n\n"
@@ -2537,6 +2635,8 @@ class GameManager:
                     night_text += "\n\n" + self.format_alive_list(game)
 
                 await self._send_group_phase_media(game.chat_id, "night", night_text)
+                if event_banner:
+                    await self._send_group(game.chat_id, event_banner)
                 await self._send_night_prompts(game)
                 await self._wait_event(night_event, night_dur)
 

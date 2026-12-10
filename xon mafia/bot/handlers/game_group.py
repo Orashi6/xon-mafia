@@ -309,7 +309,8 @@ def _settings_text(gs: GroupSettings) -> str:
         "<blockquote>"
         f"🎮 Rejim: <b>{mode_desc}</b>\n"
         f"🎒 Buyumlar: <b>{'✅' if gs.allow_items else '❌'}</b>  ·  "
-        f"👑 Geroylar: <b>{'✅' if gs.allow_heroes else '❌'}</b>\n"
+        f"👑 Geroylar: <b>{'✅' if gs.allow_heroes else '❌'}</b>  ·  "
+        f"🌪️ Hodisalar: <b>{'✅' if gs.random_events else '❌'}</b>\n"
         f"🌙 Tungi sukunat: <b>{'✅' if gs.night_silence else '❌'}</b>  ·  "
         f"💀 O'liklar: <b>{'✅' if gs.dead_silence else '❌'}</b>  ·  "
         f"👀 Tomoshabin: <b>{'✅' if gs.spectator_silence else '❌'}</b>\n"
@@ -575,6 +576,8 @@ async def cb_group_settings(cb: CallbackQuery, db: Database, config: Config) -> 
         gs = await db.update_group_settings(chat_id, allow_items=not gs.allow_items)
     elif field == "heroes":
         gs = await db.update_group_settings(chat_id, allow_heroes=not gs.allow_heroes)
+    elif field == "events":
+        gs = await db.update_group_settings(chat_id, random_events=not gs.random_events)
     elif field == "night":
         gs = await db.update_group_settings(chat_id, night_silence=not gs.night_silence)
     elif field == "dead":

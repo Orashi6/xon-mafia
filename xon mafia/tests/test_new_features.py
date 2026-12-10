@@ -408,3 +408,188 @@ def test_group_timers_toggles_tep_2x_event_subadmins_monitor_csv_recovery(tmp_pa
             await db.close()
 
     _run(scenario())
+
+
+def test_clan_wars_lifecycle_scoring_and_payout(tmp_path: Path):
+    async def scenario():
+        cfg = Config(bot_token="test", database_path=str(tmp_path / "clanwars.db"))
+        db = Database(cfg.database_path, cfg)
+        await db.init()
+        try:
+            for uid, name in [(1, "BossA"), (2, "BossB")]:
+                await db.ensure_user(uid, name)
+                await db.add_balance(uid, coin=5000, olmos=20, reason="test")
+
+            assert (await db.create_clan(1, "ALPHA", "Alpha Clan"))[0] is True
+            assert (await db.create_clan(2, "BETA", "Beta Clan"))[0] is True
+            assert (await db.deposit_clan_treasury(1, "xon_coin", 1000))[0] is True
+            assert (await db.deposit_clan_treasury(2, "xon_coin", 1000))[0] is True
+
+            # Challenge BETA for 500 Coin
+            ok_c, _ = await db.create_clan_war(1, "BETA", "xon_coin", 500)
+            assert ok_c is True
+            c1 = await db.get_user_clan(1)
+            c2 = await db.get_user_clan(2)
+            assert c1 is not None and c2 is not None
+            assert c1.treasury_coin == 500  # 500 locked in war escrow
+
+            wars = await db.get_clan_wars_for_clan(c2.id)
+            assert len(wars) == 1 and wars[0].status == "pending"
+
+            # Accept war -> locks BETA's 500 too
+            ok_a, _ = await db.accept_clan_war(2, wars[0].id, duration_hours=24)
+            assert ok_a is True
+            c2_after = await db.get_user_clan(2)
+            assert c2_after is not None and c2_after.treasury_coin == 500
+
+            # BossA wins a game -> ALPHA scores in active war!
+            await db.finish_game_batch(
+                -10077,
+                [
+                    {"user_id": 1, "full_name": "BossA", "won": True, "kills": 2, "reward_coin": 100, "reward_olmos": 1, "role_id": "don"},
+                    {"user_id": 2, "full_name": "BossB", "won": False, "kills": 0, "reward_coin": 30, "reward_olmos": 0, "role_id": "civilian"},
+                ],
+            )
+            wars_mid = await db.get_clan_wars_for_clan(c1.id)
+            assert wars_mid[0].challenger_score == 16  # 10 + 2*3
+            assert wars_mid[0].target_score == 2
+
+            # Force war expiration and finalize -> ALPHA wins combined 1000 Coin pot + 100 XP!
+            async with db._session(write=True) as s:
+                await s.execute("UPDATE clan_wars SET ends_at = '2020-01-01T00:00:00+00:00' WHERE id = ?", wars[0].id)
+            resolved = await db.finalize_expired_clan_wars()
+            assert len(resolved) == 1 and resolved[0]["winner_clan_id"] == c1.id
+            c1_final = await db.get_user_clan(1)
+            assert c1_final is not None and c1_final.treasury_coin == 1500  # 500 remaining + 1000 pot!
+            assert c1_final.level >= 2
+        finally:
+            await db.close()
+
+    _run(scenario())
+
+
+def test_gifts_role_stats_and_elo_leagues(tmp_path: Path):
+    from bot.handlers.private import _build_leagues_info_text, _build_my_gifts_text, _build_profile_text, _build_role_stats_text
+
+    async def scenario():
+        cfg = Config(bot_token="test", database_path=str(tmp_path / "gifts_elo.db"))
+        db = Database(cfg.database_path, cfg)
+        await db.init()
+        try:
+            await db.ensure_user(1, "Sender")
+            await db.ensure_user(2, "Receiver")
+            await db.add_balance(1, coin=2000, olmos=30, reason="test")
+
+            # Admin custom gift price
+            await db.set_gift_price("rose", coin=100, olmos=0)
+            assert await db.get_gift_price("rose") == (100, 0)
+
+            # Send gifts (self-gift rejected)
+            assert (await db.send_gift(1, 1, "rose"))[0] is False
+            assert (await db.send_gift(1, 2, "rose"))[0] is True
+            assert (await db.send_gift(1, 2, "crown"))[0] is True
+
+            summary = await db.get_user_gift_summary(2)
+            assert len(summary) == 2
+            gifts_txt = await _build_my_gifts_text(db, 2)
+            assert "Atirgul" in gifts_txt and "Buyuk Toj" in gifts_txt
+
+            # Role stats & ELO League promotion (1000 -> 1050+ promotes to Silver once!)
+            rating_out = {}
+            for _ in range(2):
+                await db.finish_game_batch(
+                    -10088,
+                    [{"user_id": 2, "full_name": "Receiver", "won": True, "kills": 1, "reward_coin": 100, "reward_olmos": 1, "role_id": "commissar"}],
+                    rating_out=rating_out,
+                )
+            u2 = await db.get_user(2)
+            assert u2 is not None
+            assert u2.rating == 1000 + 28 * 2  # 1056 -> Silver League!
+            assert u2.league.id == "silver"
+            assert rating_out[2][2] is not None and rating_out[2][2].id == "silver"
+
+            rstats = await db.get_user_role_stats(2)
+            assert len(rstats) == 1 and rstats[0]["role_id"] == "commissar" and rstats[0]["wins"] == 2
+            rs_txt = await _build_role_stats_text(db, 2)
+            assert "Komissar" in rs_txt and "100%" in rs_txt
+
+            prof_txt = await _build_profile_text(db, 2)
+            assert "Kumush" in prof_txt and "1056 ELO" in prof_txt and "🌹" in prof_txt
+
+            lg_txt = _build_leagues_info_text(u2.rating)
+            assert "Kumush" in lg_txt and "Buyuk Xon" in lg_txt
+
+            top_elo = await _build_leaderboard_text(db, "rating")
+            assert "ELO" in top_elo and "Receiver" in top_elo
+        finally:
+            await db.close()
+
+    _run(scenario())
+
+
+def test_random_night_events_fog_blackout_full_moon_and_airdrop(tmp_path: Path):
+    async def scenario():
+        cfg = Config(bot_token="test", database_path=str(tmp_path / "events.db"))
+        db = Database(cfg.database_path, cfg)
+        await db.init()
+        try:
+            for uid in (1, 2, 3, 4):
+                await db.ensure_user(uid, f"P{uid}")
+
+            dms = []
+            group_msgs = []
+            gm = GameManager(bot=None, db=db, config=cfg)
+
+            async def fake_dm(uid, text, reply_markup=None):
+                dms.append((uid, text))
+                return True
+
+            async def fake_group(chat_id, text, reply_markup=None):
+                group_msgs.append(text)
+
+            gm._send_dm = fake_dm
+            gm._send_group = fake_group
+
+            game = GameState(chat_id=-10099, creator_id=1, phase=GamePhase.NIGHT, day_number=2, random_events=True)
+            gm.games[-10099] = game
+            game.players = {
+                1: PlayerState(user_id=1, full_name="Don", role_id=RoleId.DON),
+                2: PlayerState(user_id=2, full_name="Comm", role_id=RoleId.COMMISSAR),
+                3: PlayerState(user_id=3, full_name="Watcher", role_id=RoleId.WATCHER),
+                4: PlayerState(user_id=4, full_name="Civ", role_id=RoleId.CIVILIAN, hero=get_hero("great_xon"), hero_level=1),
+            }
+
+            # 1. FOG blocks Commissar check & Watcher
+            banner = await gm.roll_night_event(game, force_event="fog")
+            assert banner is not None and "TUMAN" in banner
+            gm.submit_night_action(-10099, 2, "comm_check", 1)
+            gm.submit_night_action(-10099, 3, "watcher", 1)
+            await gm.resolve_night(game)
+            assert any("Qalin tuman" in txt for uid, txt in dms if uid == 2)
+            assert any("Qalin tuman" in txt for uid, txt in dms if uid == 3)
+
+            # 2. AIRDROP gives a free shield to one alive player
+            before_shields = sum(p.items.get("shield", 0) for p in game.alive_players())
+            ab = await gm.roll_night_event(game, force_event="airdrop")
+            assert ab is not None and "TUSHUM" in ab
+            after_shields = sum(p.items.get("shield", 0) for p in game.alive_players())
+            assert after_shields == before_shields + 1
+
+            # 3. BLACKOUT hides day vote group announcements
+            await gm.roll_night_event(game, force_event="blackout")
+            game.begin_phase(GamePhase.VOTING)
+            group_msgs.clear()
+            ok_v, _ = await gm.handle_day_vote(-10099, 2, 1, day_number=2)
+            assert ok_v is True
+            assert len(group_msgs) == 0  # Secret ballot!
+
+            # 4. Group settings random_events toggle persists
+            gs_off = await db.update_group_settings(-10099, random_events=False)
+            assert gs_off.random_events is False
+            gs_on = await db.update_group_settings(-10099, random_events=True)
+            assert gs_on.random_events is True
+        finally:
+            await db.close()
+
+    _run(scenario())
+

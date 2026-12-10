@@ -20,6 +20,7 @@ from bot.keyboards.builders import (
     profile_kb,
     vip_badge_picker_kb,
 )
+from bot.models.extras import LEAGUES, get_gift, get_next_league
 from bot.models.items import get_item
 from bot.models.roles import ROLES, RoleId
 
@@ -53,13 +54,14 @@ def _home_text(full_name: str, coin: int, olmos: int, welcome_banner: str = "") 
 
 
 async def _build_profile_text(db: Database, user_id: int) -> str:
-    user, active_hero, owned_heroes, items, clan, pair = await asyncio.gather(
+    user, active_hero, owned_heroes, items, clan, pair, gift_summary = await asyncio.gather(
         db.get_user(user_id),
         db.get_active_hero(user_id),
         db.get_user_heroes(user_id),
         db.get_user_items(user_id),
         db.get_user_clan(user_id),
         db.get_user_pair(user_id),
+        db.get_user_gift_summary(user_id),
     )
     if user is None:
         return "❌ Profil topilmadi. <code>/start</code> bosing."
@@ -85,9 +87,25 @@ async def _build_profile_text(db: Database, user_id: int) -> str:
     else:
         inv_line = "<i>Bo'sh</i>"
 
+    gifts_line = ""
+    if gift_summary:
+        g_parts = []
+        for g_entry in gift_summary[:6]:
+            gm_item = get_gift(g_entry["gift_id"])
+            if gm_item:
+                g_parts.append(f"{gm_item.emoji}×{g_entry['count']}")
+        if g_parts:
+            gifts_line = f"\n▪ 🎁 Sovg'alar: {' '.join(g_parts)}"
+
     winrate = (user.wins / user.games_played * 100) if user.games_played > 0 else 0.0
     vip_badge = f" {user.vip_badge}" if user.is_vip else ""
-    meta_lines = [f"🆔 ID: <code>{user.user_id}</code>"]
+    lg = user.league
+    nxt_lg = get_next_league(user.rating)
+    lg_prog = f" <i>(keyingi: {nxt_lg.emoji} {nxt_lg.min_rating})</i>" if nxt_lg else " <i>(MAX)</i>"
+    meta_lines = [
+        f"🆔 ID: <code>{user.user_id}</code>",
+        f"🎖️ Liga: <b>{lg.label}</b> · <b>{user.rating} ELO</b>{lg_prog}",
+    ]
     if clan:
         meta_lines.append(f"🏰 Klan: <b>[{escape(clan.tag)}] {escape(clan.name)}</b> (Lv.{clan.level})")
     if pair:
@@ -112,7 +130,7 @@ async def _build_profile_text(db: Database, user_id: int) -> str:
         f"💎 Olmos: <b>{user.olmos:,}</b>"
         "</blockquote>\n\n"
         f"{hero_line}\n"
-        f"▪ 🎒 Buyumlar: {inv_line}\n\n"
+        f"▪ 🎒 Buyumlar: {inv_line}{gifts_line}\n\n"
         "📊 <b>Statistika</b>\n"
         "<blockquote>"
         f"🎮 O'yinlar: <b>{user.games_played}</b>  ·  🏆 G'alaba: <b>{user.wins}</b> ({winrate:.1f}%)\n"
@@ -120,6 +138,86 @@ async def _build_profile_text(db: Database, user_id: int) -> str:
         f"⚔️ Zarar: <b>{user.total_damage_dealt:,}</b>  ·  🛡️ To'silgan: <b>{user.total_damage_blocked:,}</b>"
         "</blockquote>"
     )
+
+
+async def _build_role_stats_text(db: Database, user_id: int) -> str:
+    rows = await db.get_user_role_stats(user_id)
+    if not rows:
+        return (
+            "📊 <b>ROLLAR STATISTIKASI</b>\n\n"
+            "<i>Hali o'yinlar yakunlanmagan — o'yin o'ynaganingizdan so'ng har bir rolingiz bo'yicha "
+            "g'alaba foizi va statistikangiz shu yerda ko'rinadi!</i>"
+        )
+    lines = ["📊 <b>MENING ROLLARIM STATISTIKASI</b>", ""]
+    best = max(rows, key=lambda r: (r["wins"], r["wins"] / max(1, r["games_played"])))
+    try:
+        best_lbl = ROLES[RoleId(best["role_id"])].label
+    except ValueError:
+        best_lbl = best["role_id"]
+    best_wr = best["wins"] / max(1, best["games_played"]) * 100
+    lines.append(f"🌟 Eng kuchli rolingiz: <b>{best_lbl}</b> ({best_wr:.0f}% g'alaba)\n")
+    for r in rows[:12]:
+        try:
+            rlbl = ROLES[RoleId(r["role_id"])].label
+        except ValueError:
+            rlbl = r["role_id"]
+        wr = r["wins"] / max(1, r["games_played"]) * 100
+        kill_part = f" · 🔪 {r['kills']}" if r["kills"] > 0 else ""
+        lines.append(
+            f"    ▪ <b>{rlbl}</b> — 🎮 {r['games_played']} · 🏆 {r['wins']} ({wr:.0f}%){kill_part}"
+        )
+    return "\n".join(lines)
+
+
+async def _build_my_gifts_text(db: Database, user_id: int) -> str:
+    summary, recent = await asyncio.gather(
+        db.get_user_gift_summary(user_id),
+        db.get_user_recent_gifts(user_id, limit=8),
+    )
+    if not summary:
+        return (
+            "🎁 <b>MENING SOVG'ALARIM</b>\n\n"
+            "<i>Sizga hali sovg'a yuborilmagan.</i>\n"
+            "Guruhda do'stlaringizga reply qilib <code>/gift</code> yozib sovg'a yuborishingiz mumkin!"
+        )
+    total_cnt = sum(x["count"] for x in summary)
+    sum_parts = []
+    for item in summary:
+        g = get_gift(item["gift_id"])
+        if g:
+            sum_parts.append(f"{g.label} ×<b>{item['count']}</b>")
+    lines = [
+        f"🎁 <b>MENING SOVG'ALARIM ({total_cnt} ta)</b>\n",
+        "<blockquote>" + "  ·  ".join(sum_parts) + "</blockquote>\n",
+        "<b>Oxirgi sovg'alar:</b>",
+    ]
+    for r in recent:
+        g = get_gift(r["gift_id"])
+        glbl = g.label if g else r["gift_id"]
+        lines.append(f"    • {glbl} — {_user_profile_link(r['sender_id'], r['sender_name'])}")
+    return "\n".join(lines)
+
+
+def _build_leagues_info_text(rating: int) -> str:
+    cur = get_next_league(rating)
+    lines = [
+        "🎖️ <b>REYTING LIGALARI (ELO)</b>\n",
+        f"Sizning joriy reytingingiz: <b>{rating} ELO</b>\n",
+        "<blockquote>",
+    ]
+    for lg in LEAGUES:
+        bonus = (
+            f" (+{lg.promo_coin:,} 💵 · +{lg.promo_olmos} 💎)"
+            if (lg.promo_coin > 0 or lg.promo_olmos > 0)
+            else ""
+        )
+        mark = "✅ " if rating >= lg.min_rating else "• "
+        lines.append(f"{mark}<b>{lg.label}</b> — {lg.min_rating}+ ELO{bonus}")
+    lines.append("</blockquote>")
+    if cur is not None:
+        lines.append(f"\n⬆️ Keyingi liga (<b>{cur.label}</b>) uchun yana <b>{cur.min_rating - rating} ELO</b> kerak!")
+    lines.append("\n<i>G'alaba: +25 ELO (+3/kill) · Mag'lubiyat: -15 ELO (min 800)</i>")
+    return "\n".join(lines)
 
 
 def _rules_text() -> str:
@@ -168,6 +266,7 @@ async def _build_leaderboard_text(db: Database, metric: str) -> str:
 
     titles = {
         "wins": "🏆 TOP 10 — G'ALABALAR",
+        "rating": "🎖️ TOP 10 — REYTING LIGALARI (ELO)",
         "xon_coin": "💵 TOP 10 — XON COIN",
         "olmos": "💎 TOP 10 — OLMOS",
         "damage": "⚔️ TOP 10 — ZARAR",
@@ -182,6 +281,8 @@ async def _build_leaderboard_text(db: Database, metric: str) -> str:
             icon = medals.get(idx, f"{idx}.")
             if metric == "wins":
                 val = f"<b>{u.wins}</b> g'alaba <i>({u.games_played} o'yin)</i>"
+            elif metric == "rating":
+                val = f"{u.league.emoji} <b>{u.rating:,}</b> ELO <i>({u.league.name})</i>"
             elif metric == "xon_coin":
                 val = f"<b>{u.xon_coin:,}</b> 💵"
             elif metric == "olmos":
@@ -271,6 +372,48 @@ async def cmd_profile(message: Message, db: Database) -> None:
     text = await _build_profile_text(db, message.from_user.id)
     kb = profile_kb(is_vip=u.is_vip) if message.chat.type == "private" else None
     await message.answer(text, parse_mode="HTML", reply_markup=kb)
+
+
+@router.message(Command("rolestats"))
+async def cmd_rolestats(message: Message, db: Database) -> None:
+    if message.from_user is None:
+        return
+    await db.ensure_user(message.from_user.id, message.from_user.full_name, message.from_user.username)
+    text = await _build_role_stats_text(db, message.from_user.id)
+    kb = back_home_kb() if message.chat.type == "private" else None
+    await message.answer(text, parse_mode="HTML", reply_markup=kb)
+
+
+@router.message(Command("leagues", "liga"))
+async def cmd_leagues(message: Message, db: Database) -> None:
+    if message.from_user is None:
+        return
+    u = await db.ensure_user(message.from_user.id, message.from_user.full_name, message.from_user.username)
+    kb = back_home_kb() if message.chat.type == "private" else None
+    await message.answer(_build_leagues_info_text(u.rating), parse_mode="HTML", reply_markup=kb)
+
+
+@router.callback_query(F.data == "prof:rolestats")
+async def cb_prof_rolestats(cb: CallbackQuery, db: Database) -> None:
+    user = await db.ensure_user(cb.from_user.id, cb.from_user.full_name, cb.from_user.username)
+    text = await _build_role_stats_text(db, cb.from_user.id)
+    await _safe_edit(cb, text, reply_markup=profile_kb(is_vip=user.is_vip))
+    await cb.answer()
+
+
+@router.callback_query(F.data == "prof:gifts")
+async def cb_prof_gifts(cb: CallbackQuery, db: Database) -> None:
+    user = await db.ensure_user(cb.from_user.id, cb.from_user.full_name, cb.from_user.username)
+    text = await _build_my_gifts_text(db, cb.from_user.id)
+    await _safe_edit(cb, text, reply_markup=profile_kb(is_vip=user.is_vip))
+    await cb.answer()
+
+
+@router.callback_query(F.data == "prof:leagues")
+async def cb_prof_leagues(cb: CallbackQuery, db: Database) -> None:
+    user = await db.ensure_user(cb.from_user.id, cb.from_user.full_name, cb.from_user.username)
+    await _safe_edit(cb, _build_leagues_info_text(user.rating), reply_markup=profile_kb(is_vip=user.is_vip))
+    await cb.answer()
 
 
 @router.message(Command("lastwords"))

@@ -9,7 +9,7 @@ from aiogram.filters import Command, CommandObject
 from aiogram.types import CallbackQuery, InlineKeyboardButton, InlineKeyboardMarkup, Message
 from aiogram.utils.keyboard import InlineKeyboardBuilder
 
-from bot.database import ClanInfo, Database
+from bot.database import ClanInfo, ClanWarInfo, Database
 
 router = Router(name="clans")
 
@@ -35,9 +35,10 @@ def _clan_kb(
                 InlineKeyboardButton(text=f"📨 Arizalar ({req_count})", callback_data="clan:reqs"),
             )
         kb.row(
+            InlineKeyboardButton(text="⚔️ Urushlar", callback_data="clan:wars"),
             InlineKeyboardButton(text="🏆 Klanlar TOP", callback_data="clan:top"),
-            InlineKeyboardButton(text="🚪 Chiqish", callback_data="clan:leave"),
         )
+        kb.row(InlineKeyboardButton(text="🚪 Chiqish", callback_data="clan:leave"))
     else:
         kb.row(InlineKeyboardButton(text="🏆 Klanlar TOP", callback_data="clan:top"))
     if is_private:
@@ -58,6 +59,78 @@ def _clan_requests_kb(reqs: list, *, is_private: bool = True) -> InlineKeyboardM
     if is_private:
         kb.row(InlineKeyboardButton(text="🏠 Menyu", callback_data="menu:home"))
     return kb.as_markup()
+
+
+def _clan_wars_kb(
+    wars: list[ClanWarInfo],
+    my_clan_id: int,
+    *,
+    is_leader: bool = False,
+    is_private: bool = True,
+) -> InlineKeyboardMarkup:
+    kb = InlineKeyboardBuilder()
+    if is_leader:
+        for w in wars:
+            if w.status == "pending":
+                if w.target_clan_id == my_clan_id:
+                    kb.row(
+                        InlineKeyboardButton(text=f"✅ [{w.challenger_tag}] qabul qilish", callback_data=f"clan:war_acc:{w.id}"),
+                        InlineKeyboardButton(text="❌ Rad etish", callback_data=f"clan:war_dec:{w.id}"),
+                    )
+                elif w.challenger_clan_id == my_clan_id:
+                    kb.row(
+                        InlineKeyboardButton(text=f"❌ [{w.target_tag}] taklifini bekor qilish", callback_data=f"clan:war_dec:{w.id}"),
+                    )
+    kb.row(
+        InlineKeyboardButton(text="🔄 Yangilash", callback_data="clan:wars"),
+        InlineKeyboardButton(text="⬅️ Mening klanim", callback_data="clan:my"),
+    )
+    if is_private:
+        kb.row(InlineKeyboardButton(text="🏠 Menyu", callback_data="menu:home"))
+    return kb.as_markup()
+
+
+async def _render_clan_wars(db: Database, clan: ClanInfo) -> tuple[str, list[ClanWarInfo]]:
+    wars = await db.get_clan_wars_for_clan(clan.id)
+    lines = [f"⚔️ <b>[{escape(clan.tag)}] KLANLARARO URUSHLAR</b>", ""]
+    if not wars:
+        lines.append("<i>Hozircha faol yoki o'tgan klan urushlari yo'q.</i>")
+    else:
+        for w in wars[:6]:
+            cur_ico = "💵" if w.currency == "xon_coin" else "💎"
+            pot_str = f"Fond: <b>{w.stake * 2:,} {cur_ico}</b>" if w.stake > 0 else "Do'stona"
+            if w.status == "active":
+                lines.append(
+                    f"🔥 <b>FAOL:</b> [{escape(w.challenger_tag)}] <b>{w.challenger_score}</b> : "
+                    f"<b>{w.target_score}</b> [{escape(w.target_tag)}]\n"
+                    f"    {pot_str} · Tugash: <code>{w.ends_at[5:16].replace('T', ' ')} UTC</code>"
+                )
+            elif w.status == "pending":
+                lines.append(
+                    f"⏳ <b>KUTILMOQDA:</b> [{escape(w.challenger_tag)}] ⚔️ [{escape(w.target_tag)}] "
+                    f"({w.stake:,} {cur_ico})"
+                )
+            elif w.status == "finished":
+                if w.winner_clan_id == w.challenger_clan_id:
+                    res = f"🏆 [{escape(w.challenger_tag)}]"
+                elif w.winner_clan_id == w.target_clan_id:
+                    res = f"🏆 [{escape(w.target_tag)}]"
+                else:
+                    res = "🤝 Durrang"
+                lines.append(
+                    f"🏁 [{escape(w.challenger_tag)}] {w.challenger_score}:{w.target_score} [{escape(w.target_tag)}] — {res}"
+                )
+    lines.extend(
+        [
+            "",
+            "<blockquote>"
+            "⚔️ Urush e'lon qilish (sardor, 24 soat):\n"
+            "<code>/clan war RAQIB_TAG 500</code>\n"
+            "<code>/clan war RAQIB_TAG 5 olmos</code>"
+            "</blockquote>",
+        ]
+    )
+    return "\n".join(lines), wars
 
 
 def _clan_top_kb(*, is_private: bool = True) -> InlineKeyboardMarkup:
@@ -262,6 +335,32 @@ async def cmd_clan(message: Message, command: CommandObject, db: Database) -> No
         await message.answer(msg, parse_mode="HTML")
         return
 
+    if sub in ("war", "urush", "wars"):
+        tokens = raw.split()[1:]
+        if not tokens:
+            clan = await db.get_user_clan(message.from_user.id)
+            if clan is None:
+                await message.answer("❌ Urushlarni ko'rish uchun avval klanga qo'shiling.")
+                return
+            wtext, wars = await _render_clan_wars(db, clan)
+            await message.answer(
+                wtext,
+                parse_mode="HTML",
+                reply_markup=_clan_wars_kb(
+                    wars,
+                    clan.id,
+                    is_leader=(clan.leader_id == message.from_user.id),
+                    is_private=is_private,
+                ),
+            )
+            return
+        target_tag = tokens[0]
+        amount, currency = _parse_clan_currency(tokens[1:])
+        stake = amount if (amount is not None and amount >= 0) else 0
+        _, msg = await db.create_clan_war(message.from_user.id, target_tag, currency, stake)
+        await message.answer(msg, parse_mode="HTML")
+        return
+
     if sub == "top":
         await message.answer(
             await _render_clan_top(db),
@@ -276,6 +375,7 @@ async def cmd_clan(message: Message, command: CommandObject, db: Database) -> No
         "• <code>/clan</code> — Mening klanim\n"
         f"• <code>/clan create TAG Nomi</code> — Klan ochish ({clan_price:,} 💵)\n"
         "• <code>/clan join TAG</code> — Qo'shilish / Ariza yuborish\n"
+        "• <code>/clan war TAG 500 [olmos]</code> — 24 soatlik klan urushi\n"
         "• <code>/clan deposit 500 [olmos]</code> — Xazinaga qo'shish\n"
         "• <code>/clan payout ID 500 [olmos]</code> — Xazinadan mukofot (sardor)\n"
         "• <code>/clan leave</code> — Chiqish\n"
@@ -374,6 +474,53 @@ async def cb_clan_reject(cb: CallbackQuery, db: Database) -> None:
     _, msg = await db.reject_clan_request(cb.from_user.id, int(raw))
     await cb.answer(msg, show_alert=True)
     await cb_clan_reqs(cb, db)
+
+
+@router.callback_query(F.data == "clan:wars")
+async def cb_clan_wars(cb: CallbackQuery, db: Database) -> None:
+    is_private = cb.message is not None and cb.message.chat.type == "private"
+    clan = await db.get_user_clan(cb.from_user.id)
+    if clan is None:
+        await cb.answer("❌ Siz klanda emassiz.", show_alert=True)
+        return
+    wtext, wars = await _render_clan_wars(db, clan)
+    if cb.message is not None:
+        try:
+            await cb.message.edit_text(
+                wtext,
+                parse_mode="HTML",
+                reply_markup=_clan_wars_kb(
+                    wars,
+                    clan.id,
+                    is_leader=(clan.leader_id == cb.from_user.id),
+                    is_private=is_private,
+                ),
+            )
+        except TelegramAPIError:
+            pass
+    await cb.answer()
+
+
+@router.callback_query(F.data.startswith("clan:war_acc:"))
+async def cb_clan_war_accept(cb: CallbackQuery, db: Database) -> None:
+    raw = (cb.data or "").split(":")[-1]
+    if not raw.isdigit():
+        await cb.answer()
+        return
+    _, msg = await db.accept_clan_war(cb.from_user.id, int(raw))
+    await cb.answer(msg.replace("<b>", "").replace("</b>", ""), show_alert=True)
+    await cb_clan_wars(cb, db)
+
+
+@router.callback_query(F.data.startswith("clan:war_dec:"))
+async def cb_clan_war_decline(cb: CallbackQuery, db: Database) -> None:
+    raw = (cb.data or "").split(":")[-1]
+    if not raw.isdigit():
+        await cb.answer()
+        return
+    _, msg = await db.decline_clan_war(cb.from_user.id, int(raw))
+    await cb.answer(msg.replace("<b>", "").replace("</b>", ""), show_alert=True)
+    await cb_clan_wars(cb, db)
 
 
 @router.callback_query(F.data == "clan:top")

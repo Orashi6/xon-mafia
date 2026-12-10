@@ -2,14 +2,17 @@ from __future__ import annotations
 
 import asyncio
 
+from html import escape
+
 from aiogram import F, Router
 from aiogram.exceptions import TelegramAPIError
-from aiogram.filters import Command
+from aiogram.filters import Command, CommandObject
 from aiogram.types import CallbackQuery, Message
 
 from bot.database import Database, OwnedHero
 from bot.keyboards.builders import (
     format_price_pair,
+    gift_shop_kb,
     hero_detail_kb,
     hero_shop_kb,
     item_shop_kb,
@@ -17,6 +20,7 @@ from bot.keyboards.builders import (
     my_heroes_kb,
     role_shop_kb,
 )
+from bot.models.extras import get_gift, list_gifts
 from bot.models.heroes import (
     MAX_HERO_LEVEL,
     Hero,
@@ -348,3 +352,136 @@ async def cb_role_shop_buy(cb: CallbackQuery, db: Database) -> None:
     await cb.answer(msg.replace("<b>", "").replace("</b>", ""), show_alert=True)
     text, kb = await _role_shop_view(db, cb.from_user.id)
     await _safe_edit(cb, text, reply_markup=kb)
+
+
+# ---------------- GIFT SHOP (/gifts, /gift) ----------------
+
+async def _gift_shop_view(db: Database, user_id: int, target_id: int | None = None, target_name: str = "", *, show_home: bool = True):
+    user, gift_prices = await asyncio.gather(
+        db.get_user(user_id),
+        db.get_all_gift_prices(),
+    )
+    assert user is not None
+    lines = []
+    for g in list_gifts():
+        c, o = gift_prices.get(g.id, (g.price_coin, g.price_olmos))
+        lines.append(f"• <b>{g.label}</b> ({format_price_pair(c, o)}) — <i>{g.description}</i>")
+
+    if target_id is not None:
+        header = f"🎁 <b>{escape(target_name)}</b> ga sovg'a tanlang:"
+        footer = "<i>Quyidagi sovg'alardan birini bosing — darhol yuboriladi!</i>"
+    else:
+        header = "🎁 <b>SOVG'ALAR DO'KONI</b>"
+        footer = (
+            "<i>Sovg'a yuborish: guruhda xabarga reply qilib <code>/gift</code> yozing "
+            "yoki <code>/gift @username</code></i>"
+        )
+
+    text = (
+        f"{header}\n\n"
+        f"💳 Balans: <b>{user.xon_coin:,} 💵</b>  ·  <b>{user.olmos:,} 💎</b>\n\n"
+        "<blockquote>" + "\n".join(lines) + "</blockquote>\n\n"
+        f"{footer}"
+    )
+    return text, gift_shop_kb(gift_prices, target_user_id=target_id, show_home=show_home)
+
+
+@router.message(Command("gifts", "gift"))
+async def cmd_gifts(message: Message, command: CommandObject, db: Database) -> None:
+    if message.from_user is None:
+        return
+    await db.ensure_user(
+        message.from_user.id,
+        message.from_user.full_name,
+        message.from_user.username,
+    )
+    target_id: int | None = None
+    target_name = ""
+
+    raw = (command.args or "").strip()
+    if message.reply_to_message and message.reply_to_message.from_user and not message.reply_to_message.from_user.is_bot:
+        tu = message.reply_to_message.from_user
+        rec = await db.ensure_user(tu.id, tu.full_name, tu.username)
+        target_id = rec.user_id
+        target_name = rec.full_name
+    elif raw:
+        ref = raw.split()[0].lstrip("@")
+        found = await (db.get_user(int(ref)) if ref.isdigit() else db.find_user_by_username(ref))
+        if found is None:
+            await message.answer("❌ Foydalanuvchi bazada topilmadi (reply qiling yoki @username kiriting).")
+            return
+        target_id = found.user_id
+        target_name = found.full_name
+
+    if target_id == message.from_user.id:
+        await message.answer("❌ O'zingizga sovg'a yubora olmaysiz.")
+        return
+
+    is_private = message.chat.type == "private"
+    text, kb = await _gift_shop_view(
+        db,
+        message.from_user.id,
+        target_id=target_id,
+        target_name=target_name,
+        show_home=is_private,
+    )
+    await message.answer(text, parse_mode="HTML", reply_markup=kb)
+
+
+@router.callback_query(F.data == "menu:gifts")
+async def cb_gift_shop(cb: CallbackQuery, db: Database) -> None:
+    await db.ensure_user(cb.from_user.id, cb.from_user.full_name, cb.from_user.username)
+    text, kb = await _gift_shop_view(db, cb.from_user.id, show_home=True)
+    await _safe_edit(cb, text, reply_markup=kb)
+    await cb.answer()
+
+
+@router.callback_query(F.data.startswith("gift:info:"))
+async def cb_gift_info(cb: CallbackQuery) -> None:
+    gid = (cb.data or "").split(":")[2]
+    g = get_gift(gid)
+    if g is None:
+        await cb.answer("Sovg'a topilmadi.", show_alert=True)
+        return
+    await cb.answer(
+        f"{g.label}: guruhda reply qilib /gift yoki /gift @username orqali yuboring!",
+        show_alert=True,
+    )
+
+
+@router.callback_query(F.data.startswith("gift:send:"))
+async def cb_gift_send(cb: CallbackQuery, db: Database) -> None:
+    parts = (cb.data or "").split(":")
+    if len(parts) != 4 or not parts[2].isdigit():
+        await cb.answer("Noto'g'ri so'rov.", show_alert=True)
+        return
+    target_id = int(parts[2])
+    gift_id = parts[3]
+    await db.ensure_user(cb.from_user.id, cb.from_user.full_name, cb.from_user.username)
+    ok, msg = await db.send_gift(cb.from_user.id, target_id, gift_id)
+    await cb.answer(msg.replace("<b>", "").replace("</b>", ""), show_alert=True)
+    if ok and cb.message is not None:
+        gift = get_gift(gift_id)
+        sender_link = f'<a href="tg://user?id={cb.from_user.id}">{escape(cb.from_user.full_name)}</a>'
+        rec = await db.get_user(target_id)
+        rec_name = rec.full_name if rec else f"User {target_id}"
+        rec_link = f'<a href="tg://user?id={target_id}">{escape(rec_name)}</a>'
+        try:
+            await cb.message.edit_text(
+                "🎁 <b>SOVG'A YUBORILDI!</b>\n\n"
+                f"<blockquote>{sender_link} ➜ {rec_link}\n"
+                f"Sovg'a: <b>{gift.label if gift else gift_id}</b></blockquote>",
+                parse_mode="HTML",
+            )
+        except TelegramAPIError:
+            pass
+        if cb.bot is not None:
+            try:
+                await cb.bot.send_message(
+                    target_id,
+                    f"🎁 <b>Yangi sovg'a!</b>\n\n"
+                    f"<blockquote>{sender_link} sizga <b>{gift.label if gift else gift_id}</b> sovg'a qildi!</blockquote>",
+                    parse_mode="HTML",
+                )
+            except TelegramAPIError:
+                pass

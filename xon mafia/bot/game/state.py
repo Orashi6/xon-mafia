@@ -175,6 +175,8 @@ class GameState:
     vote_time: int = 0
     allow_items: bool = True
     allow_heroes: bool = True
+    random_events: bool = False
+    current_night_event: Optional[str] = None
     double_event: bool = False
 
     # Lobby & async coordination

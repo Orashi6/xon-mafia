@@ -15,6 +15,7 @@ from bot.database import (
     VIP_BADGES,
 )
 from bot.game.state import PlayerState
+from bot.models.extras import list_gifts
 from bot.models.heroes import Hero, get_upgrade_cost, list_heroes
 from bot.models.items import list_items
 from bot.models.roles import ROLE_SHOP_CATALOG, ROLES, TOGGLEABLE_ROLES, RoleId
@@ -51,6 +52,7 @@ def main_menu_kb(
         InlineKeyboardButton(text="🎭 Rollar", callback_data="chars:roles"),
     )
     kb.row(
+        InlineKeyboardButton(text="🎁 Sovg'alar", callback_data="menu:gifts"),
         InlineKeyboardButton(text="📖 Qoidalar", callback_data="menu:rules"),
     )
     if is_admin:
@@ -233,6 +235,7 @@ def leaderboard_kb(active_metric: str) -> InlineKeyboardMarkup:
     kb = InlineKeyboardBuilder()
     tabs = [
         ("🏆 G'alabalar", "wins"),
+        ("🎖️ Ligalar (ELO)", "rating"),
         ("💵 Xon Coin", "xon_coin"),
         ("💎 Olmos", "olmos"),
         ("⚔️ Damage", "damage"),
@@ -258,6 +261,7 @@ def leaderboard_kb(active_metric: str) -> InlineKeyboardMarkup:
     ]
     kb.row(buttons[0], buttons[1])
     kb.row(buttons[2], buttons[3])
+    kb.row(buttons[4])
     kb.row(*p_buttons)
     kb.row(InlineKeyboardButton(text="⬅️ Asosiy menyu", callback_data="menu:home"))
     return kb.as_markup()
@@ -265,10 +269,54 @@ def leaderboard_kb(active_metric: str) -> InlineKeyboardMarkup:
 
 def profile_kb(*, is_vip: bool = False) -> InlineKeyboardMarkup:
     kb = InlineKeyboardBuilder()
+    kb.row(
+        InlineKeyboardButton(text="📊 Rollar statistikasi", callback_data="prof:rolestats"),
+        InlineKeyboardButton(text="🎁 Sovg'alarim", callback_data="prof:gifts"),
+    )
+    kb.row(
+        InlineKeyboardButton(text="🎖️ Ligalar", callback_data="prof:leagues"),
+        InlineKeyboardButton(text="🎭 Rol do'koni", callback_data="menu:role_shop"),
+    )
     if is_vip:
         kb.row(InlineKeyboardButton(text="✨ VIP nishon tanlash", callback_data="vip:badges"))
-    kb.row(InlineKeyboardButton(text="🎭 Rol do'koni", callback_data="menu:role_shop"))
     kb.row(InlineKeyboardButton(text="⬅️ Asosiy menyu", callback_data="menu:home"))
+    return kb.as_markup()
+
+
+def gift_shop_kb(
+    gift_prices: Dict[str, Tuple[int, int]],
+    *,
+    target_user_id: Optional[int] = None,
+    show_home: bool = True,
+) -> InlineKeyboardMarkup:
+    kb = InlineKeyboardBuilder()
+    btns: List[InlineKeyboardButton] = []
+    for g in list_gifts():
+        c, o = gift_prices.get(g.id, (g.price_coin, g.price_olmos))
+        price = format_price_pair(c, o, short=True)
+        cb_data = f"gift:send:{target_user_id}:{g.id}" if target_user_id else f"gift:info:{g.id}"
+        btns.append(InlineKeyboardButton(text=f"{g.emoji} {g.name} · {price}", callback_data=cb_data))
+    for i in range(0, len(btns), 2):
+        kb.row(*btns[i:i + 2])
+    if show_home:
+        kb.row(
+            InlineKeyboardButton(text="🎁 Mening sovg'alarim", callback_data="prof:gifts"),
+            InlineKeyboardButton(text="⬅️ Menyu", callback_data="menu:home"),
+        )
+    return kb.as_markup()
+
+
+def admin_gift_prices_kb(gift_prices: Dict[str, Tuple[int, int]]) -> InlineKeyboardMarkup:
+    kb = InlineKeyboardBuilder()
+    for g in list_gifts():
+        c, o = gift_prices.get(g.id, (g.price_coin, g.price_olmos))
+        kb.row(
+            InlineKeyboardButton(
+                text=f"{g.label} · {format_price_pair(c, o, short=True)}",
+                callback_data=f"adm:pgift:{g.id}",
+            )
+        )
+    kb.row(InlineKeyboardButton(text="⬅️ Narxlar menyusi", callback_data="adm:prices"))
     return kb.as_markup()
 
 
@@ -847,9 +895,13 @@ def group_settings_kb(gs: GroupSettings) -> InlineKeyboardMarkup:
     admin_start_lbl = "👑 Faqat admin boshlaydi: ON" if gs.admin_only_start else "👑 Faqat admin boshlaydi: OFF"
     items_lbl = "🎒 Buyumlar: ON" if gs.allow_items else "🎒 Buyumlar: OFF"
     heroes_lbl = "👑 Geroylar: ON" if gs.allow_heroes else "👑 Geroylar: OFF"
+    events_lbl = "🌪️ Tungi hodisalar: ON" if gs.random_events else "🌪️ Tungi hodisalar: OFF"
     kb = InlineKeyboardBuilder()
     kb.row(InlineKeyboardButton(text=mode_lbl, callback_data=f"gset:{gs.chat_id}:mode"))
-    kb.row(InlineKeyboardButton(text=admin_start_lbl, callback_data=f"gset:{gs.chat_id}:adminstart"))
+    kb.row(
+        InlineKeyboardButton(text=admin_start_lbl, callback_data=f"gset:{gs.chat_id}:adminstart"),
+        InlineKeyboardButton(text=events_lbl, callback_data=f"gset:{gs.chat_id}:events"),
+    )
     kb.row(
         InlineKeyboardButton(text=items_lbl, callback_data=f"gset:{gs.chat_id}:items"),
         InlineKeyboardButton(text=heroes_lbl, callback_data=f"gset:{gs.chat_id}:heroes"),
@@ -968,16 +1020,17 @@ def admin_prices_hub_kb() -> InlineKeyboardMarkup:
     )
     kb.row(
         InlineKeyboardButton(text="🎭 Rol do'koni narxi", callback_data="adm:prices:roles"),
+        InlineKeyboardButton(text="🎁 Sovg'alar narxi", callback_data="adm:prices:gifts"),
+    )
+    kb.row(
         InlineKeyboardButton(text="📦 Sandiq & 🏰 Klan", callback_data="adm:prices:other"),
-    )
-    kb.row(
         InlineKeyboardButton(text="⭐ Stars & 👑 VIP", callback_data="adm:stars"),
-        InlineKeyboardButton(text="💱 Almashish kursi", callback_data="adm:rates"),
     )
     kb.row(
+        InlineKeyboardButton(text="💱 Almashish kursi", callback_data="adm:rates"),
         InlineKeyboardButton(text="♻️ Asl narxlar", callback_data="adm:prices:reset"),
-        InlineKeyboardButton(text="⬅️ Admin panel", callback_data="adm:home"),
     )
+    kb.row(InlineKeyboardButton(text="⬅️ Admin panel", callback_data="adm:home"))
     return kb.as_markup()
 
 

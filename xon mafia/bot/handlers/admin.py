@@ -27,6 +27,7 @@ from bot.keyboards.builders import (
     admin_broadcast_scope_kb,
     admin_cancel_input_kb,
     admin_channels_kb,
+    admin_gift_prices_kb,
     admin_grant_hero_kb,
     admin_hero_prices_kb,
     admin_home_kb,
@@ -45,6 +46,7 @@ from bot.keyboards.builders import (
     admin_welcome_kb,
     format_price_pair,
 )
+from bot.models.extras import get_gift
 from bot.models.heroes import get_hero, list_heroes
 from bot.models.items import get_item
 from bot.models.roles import ROLE_SHOP_CATALOG, ROLES, RoleId
@@ -1617,6 +1619,30 @@ async def on_admin_pending_input(message: Message, db: Database, config: Config)
         )
         return
 
+    if action.startswith("pgift:"):
+        gid = action.split(":", 1)[1]
+        gift = get_gift(gid)
+        if gift is None:
+            await message.answer("❌ Sovg'a topilmadi.")
+            return
+        cur_c, cur_o = await db.get_gift_price(gid)
+        parsed = parse_price_input(raw, default_is_olmos=(cur_o > 0 and cur_c == 0))
+        if parsed is None:
+            await message.answer(
+                "❌ Format: <code>300</code>, <code>300 coin</code>, <code>10 olmos</code> yoki <code>200 5</code>",
+                parse_mode="HTML",
+            )
+            return
+        new_c, new_o = await db.set_gift_price(gid, coin=parsed[0], olmos=parsed[1])
+        await db.log_admin_action(message.from_user.id, "set_gift_price", gid, f"{new_c}c/{new_o}o")
+        gift_prices = await db.get_all_gift_prices()
+        await message.answer(
+            f"✅ <b>{gift.label}</b> yangi narxi: <b>{format_price_pair(new_c, new_o)}</b>",
+            parse_mode="HTML",
+            reply_markup=admin_gift_prices_kb(gift_prices),
+        )
+        return
+
     if action == "add_subadmin":
         if not _is_owner_id(message.from_user.id, config):
             await message.answer("❌ Faqat asosiy egasi Sub-Admin qo'sha oladi.")
@@ -1904,6 +1930,44 @@ async def cb_admin_edit_role_price(cb: CallbackQuery, db: Database, config: Conf
         "• <code>800</code> — joriy valyutada\n"
         "• <code>800 coin</code> — faqat Xon Coin da\n"
         "• <code>15 olmos</code> — faqat Olmos da",
+        reply_markup=admin_cancel_input_kb(),
+    )
+    await cb.answer()
+
+
+@router.callback_query(F.data == "adm:prices:gifts")
+async def cb_admin_prices_gifts(cb: CallbackQuery, db: Database, config: Config) -> None:
+    if not await _has_admin_access(cb.from_user.id, db, config):
+        await cb.answer("❌ Faqat adminlar uchun!", show_alert=True)
+        return
+    gift_prices = await db.get_all_gift_prices()
+    await _safe_edit(
+        cb,
+        "🎁 <b>SOVG'ALAR NARXLARI</b>\n\nNarxini o'zgartirmoqchi bo'lgan sovg'ani bosing:",
+        reply_markup=admin_gift_prices_kb(gift_prices),
+    )
+    await cb.answer()
+
+
+@router.callback_query(F.data.startswith("adm:pgift:"))
+async def cb_admin_edit_gift_price(cb: CallbackQuery, db: Database, config: Config) -> None:
+    if not await _has_admin_access(cb.from_user.id, db, config):
+        await cb.answer("❌ Faqat adminlar uchun!", show_alert=True)
+        return
+    gid = (cb.data or "").split(":")[2]
+    gift = get_gift(gid)
+    if gift is None:
+        await cb.answer("❌ Sovg'a topilmadi.", show_alert=True)
+        return
+    cur_c, cur_o = await db.get_gift_price(gid)
+    _pending_admin_action[cb.from_user.id] = f"pgift:{gid}"
+    await _safe_edit(
+        cb,
+        f"🎁 <b>{gift.label}</b> — joriy narxi: <b>{format_price_pair(cur_c, cur_o)}</b>\n\n"
+        "Yangi narxni yuboring:\n"
+        "• <code>300</code> — joriy valyutada\n"
+        "• <code>300 coin</code> — faqat Xon Coin da\n"
+        "• <code>10 olmos</code> — faqat Olmos da",
         reply_markup=admin_cancel_input_kb(),
     )
     await cb.answer()
