@@ -45,10 +45,9 @@ def _home_text(full_name: str, coin: int, olmos: int, welcome_banner: str = "") 
         "🌑 <b>XON MAFIA</b>\n"
         f"<i>Soya jamiyatiga xush kelibsiz, <b>{escape(full_name)}</b>.</i>"
         f"{welcome_banner}\n\n"
-        "<blockquote>"
         f"💵 Xon Coin: <b>{coin:,}</b>\n"
         f"💎 Olmos: <b>{olmos:,}</b>"
-        "</blockquote>\n\n"
+        "\n\n"
         "<i>Bu shaharda hech kimga ishonma. Bo'limni tanlang:</i>"
     )
 
@@ -125,18 +124,15 @@ async def _build_profile_text(db: Database, user_id: int) -> str:
         f"👤 <b>{escape(user.full_name)}{vip_badge}</b>\n"
         + "\n".join(meta_lines)
         + "\n\n"
-        "<blockquote>"
         f"💵 Xon Coin: <b>{user.xon_coin:,}</b>\n"
         f"💎 Olmos: <b>{user.olmos:,}</b>"
-        "</blockquote>\n\n"
+        "\n\n"
         f"{hero_line}\n"
         f"▪ 🎒 Buyumlar: {inv_line}{gifts_line}\n\n"
         "📊 <b>Statistika</b>\n"
-        "<blockquote>"
         f"🎮 O'yinlar: <b>{user.games_played}</b>  ·  🏆 G'alaba: <b>{user.wins}</b> ({winrate:.1f}%)\n"
         f"🔪 O'ldirishlar: <b>{user.kills}</b>\n"
         f"⚔️ Zarar: <b>{user.total_damage_dealt:,}</b>  ·  🛡️ To'silgan: <b>{user.total_damage_blocked:,}</b>"
-        "</blockquote>"
     )
 
 
@@ -188,7 +184,7 @@ async def _build_my_gifts_text(db: Database, user_id: int) -> str:
             sum_parts.append(f"{g.label} ×<b>{item['count']}</b>")
     lines = [
         f"🎁 <b>MENING SOVG'ALARIM ({total_cnt} ta)</b>\n",
-        "<blockquote>" + "  ·  ".join(sum_parts) + "</blockquote>\n",
+        "  ·  ".join(sum_parts) + "\n",
         "<b>Oxirgi sovg'alar:</b>",
     ]
     for r in recent:
@@ -203,7 +199,6 @@ def _build_leagues_info_text(rating: int) -> str:
     lines = [
         "🎖️ <b>REYTING LIGALARI (ELO)</b>\n",
         f"Sizning joriy reytingingiz: <b>{rating} ELO</b>\n",
-        "<blockquote>",
     ]
     for lg in LEAGUES:
         bonus = (
@@ -213,7 +208,6 @@ def _build_leagues_info_text(rating: int) -> str:
         )
         mark = "✅ " if rating >= lg.min_rating else "• "
         lines.append(f"{mark}<b>{lg.label}</b> — {lg.min_rating}+ ELO{bonus}")
-    lines.append("</blockquote>")
     if cur is not None:
         lines.append(f"\n⬆️ Keyingi liga (<b>{cur.label}</b>) uchun yana <b>{cur.min_rating - rating} ELO</b> kerak!")
     lines.append("\n<i>G'alaba: +25 ELO (+3/kill) · Mag'lubiyat: -15 ELO (min 800)</i>")
@@ -224,17 +218,17 @@ def _rules_text() -> str:
     return (
         "📖 <b>XON MAFIA — QOIDALAR</b>\n\n"
         "<b>1. O'yin boshlash</b>\n"
-        "<blockquote>Botni guruhga qo'shing va <code>/game</code> yozing (kamida 4 kishi).\n"
+        "Botni guruhga qo'shing va <code>/game</code> yozing (kamida 4 kishi).\n"
         "Rejimlar: <code>classic</code> · <code>fast</code> · <code>mega</code> · <code>zombi</code> · <code>para</code> · <code>clan</code>\n"
-        "🔥 <b>Mega rejim</b> — tinch aholisiz, har bir o'yinchiga maxsus rol beriladi!</blockquote>\n\n"
+        "🔥 <b>Mega rejim</b> — tinch aholisiz, har bir o'yinchiga maxsus rol beriladi!\n\n"
         "<b>2. G'alaba sharti</b>\n"
-        "<blockquote>O'yinda faqat <b>tirik qolgan</b> g'olib jamoa a'zolari g'alaba qozonadi. "
-        "O'yin davomida halok bo'lgan o'yinchi g'olib bo'la olmaydi.</blockquote>\n\n"
+        "O'yinda faqat <b>tirik qolgan</b> g'olib jamoa a'zolari g'alaba qozonadi. "
+        "O'yin davomida halok bo'lgan o'yinchi g'olib bo'la olmaydi.\n\n"
         "<b>3. Valyutalar va 👑 Buyuk Xon</b>\n"
-        "<blockquote>▪ 💵 <b>Xon Coin</b> — o'yinlar, sandiqlar va almashish orqali topiladi.\n"
-        "▪ 💎 <b>Olmos</b> — g'alabalar, sandiqlar, referal va Stars orqali olinadi.\n"
+        "▪ 💎 <b>Olmos (Asosiy valyuta)</b> — g'alabalar, ligalar, sandiqlar, referal va Stars orqali olinadi. Buyuk Xon, Rol do'koni, VIP, Klan va Premium sovg'alar Olmosda!\n"
+        "▪ 💵 <b>Xon Coin (Yordamchi)</b> — kundalik himoya/dorixona va kunlik limit doirasida 💎 Olmosga almashtirish uchun.\n"
         "▪ 👑 <b>Buyuk Xon</b> — hujumchi rollarda asosiy o'ldirishdan keyin <b>2-nishonga</b> darajaga qarab faqat geroy % zarbasi beradi; tinch rollarda <b>% himoya</b> qiladi.\n"
-        "▪ ⬆️ Geroy darajasini <b>o'yin o'ynab XP yig'ib</b> yoki <b>💎 Olmos</b> evaziga oshirish mumkin.</blockquote>\n\n"
+        "▪ ⬆️ Geroy darajasini <b>o'yin o'ynab XP yig'ib</b> yoki <b>💎 Olmos</b> evaziga oshirish mumkin.\n\n"
         "<b>4. Asosiy buyruqlar</b>\n"
         "<code>/profile</code> · <code>/characters</code> · <code>/shop</code> · "
         "<code>/heroes</code> · <code>/case</code> · <code>/clan</code> · "
@@ -427,7 +421,7 @@ async def cmd_lastwords(message: Message, command: CommandObject, db: Database) 
     )
     raw = (command.args or "").strip()
     if not raw:
-        cur = f"<blockquote><i>«{escape(user.last_words)}»</i></blockquote>" if user.last_words else "<i>O'rnatilmagan</i>"
+        cur = f"<i>«{escape(user.last_words)}»</i>" if user.last_words else "<i>O'rnatilmagan</i>"
         await message.answer(
             "🪦 <b>SO'NGGI SO'Z (/lastwords)</b>\n\n"
             f"Joriy: {cur}\n\n"
@@ -587,19 +581,17 @@ async def _execute_currency_transfer(
         if default_currency == "olmos":
             help_text = (
                 f"💎 <b>Olmos berish (/{cmd_name})</b>\n\n"
-                "<blockquote>"
                 f"▪ Reply qilib: <code>/{cmd_name} 5</code>\n"
                 f"▪ Username / ID: <code>/{cmd_name} @username 5</code>"
-                "</blockquote>\n\n"
+                "\n\n"
                 "<i>💵 Xon Coin berish uchun: <code>/money 500</code></i>"
             )
         else:
             help_text = (
                 f"💵 <b>Xon Coin berish (/{cmd_name})</b>\n\n"
-                "<blockquote>"
                 f"▪ Reply qilib: <code>/{cmd_name} 500</code>\n"
                 f"▪ Username / ID: <code>/{cmd_name} @username 500</code>"
-                "</blockquote>\n\n"
+                "\n\n"
                 "<i>💎 Olmos berish uchun: <code>/give 5</code></i>"
             )
         await message.answer(help_text, parse_mode="HTML")
@@ -646,8 +638,8 @@ async def _execute_currency_transfer(
         receiver_link = _user_profile_link(receiver_id, receiver_name)
         await message.answer(
             "💸 <b>O'TKAZMA MUVAFFAQIYATLI</b>\n\n"
-            f"<blockquote>{sender_link} ➜ {receiver_link}\n"
-            f"Miqdor: <b>{amount:,} {label}</b></blockquote>",
+            f"{sender_link} ➜ {receiver_link}\n"
+            f"Miqdor: <b>{amount:,} {label}</b>",
             parse_mode="HTML",
         )
     else:
@@ -693,11 +685,9 @@ async def cmd_money(message: Message, command: CommandObject, db: Database, conf
     caller_link = _user_profile_link(caller.user_id, caller.full_name)
     balance_text = (
         f"💳 <b>HAMYON</b> · {caller_link}\n\n"
-        "<blockquote>"
         f"💵 Xon Coin: <b>{caller.xon_coin:,}</b>\n"
         f"💎 Olmos: <b>{caller.olmos:,}</b>"
         f"{hero_txt}"
-        "</blockquote>"
     )
 
     if message.chat.type != "private":
@@ -769,22 +759,42 @@ async def cb_menu_profile(cb: CallbackQuery, db: Database) -> None:
     await cb.answer()
 
 
-@router.callback_query(F.data == "menu:exchange")
-async def cb_menu_exchange(cb: CallbackQuery, db: Database) -> None:
-    user, (buy_price, sell_price) = await asyncio.gather(
-        db.ensure_user(cb.from_user.id, cb.from_user.full_name, cb.from_user.username),
+async def _render_exchange_view(db: Database, user_id: int, notice: str = ""):
+    user, (buy_price, sell_price), daily_limit, used_today, sell_enabled = await asyncio.gather(
+        db.get_user(user_id),
         db.get_exchange_rates(),
+        db.get_exchange_daily_limit(),
+        db.get_user_daily_exchanged_olmos(user_id),
+        db.is_olmos_sell_enabled(),
     )
+    assert user is not None
+    rem_line = (
+        f"⏳ Kunlik limit: <b>{used_today:,} / {daily_limit:,} 💎</b> (qolgan: <b>{max(0, daily_limit - used_today):,} 💎</b>)"
+        if daily_limit > 0
+        else "⏳ Kunlik limit: <b>♾️ Cheksiz</b>"
+    )
+    sell_line = (
+        f"\n📉 Sotish: <b>1 💎 = {sell_price:,} 💵</b>"
+        if sell_enabled
+        else "\n🔒 <i>💎 Olmos — asosiy valyuta (Coin'ga sotilmaydi)</i>"
+    )
+    notice_block = f"{notice}\n\n" if notice else ""
     text = (
         "💱 <b>VALYUTA AYIRBOSHLASH</b>\n\n"
-        "<blockquote>"
-        f"💵 Xon Coin: <b>{user.xon_coin:,}</b>\n"
-        f"💎 Olmos: <b>{user.olmos:,}</b>"
-        "</blockquote>\n\n"
-        f"📈 Sotib olish: <b>{buy_price:,} 💵 = 1 💎</b>\n"
-        f"📉 Sotish: <b>1 💎 = {sell_price:,} 💵</b>"
+        f"{notice_block}"
+        f"💎 Olmos: <b>{user.olmos:,}</b>\n"
+        f"💵 Xon Coin: <b>{user.xon_coin:,}</b>\n\n"
+        f"📈 Kurs: <b>{buy_price:,} 💵 Xon Coin = 1 💎 Olmos</b>\n"
+        f"{rem_line}{sell_line}"
     )
-    await _safe_edit(cb, text, reply_markup=exchange_kb(buy_price, sell_price))
+    return text, exchange_kb(buy_price, sell_price, sell_enabled=sell_enabled)
+
+
+@router.callback_query(F.data == "menu:exchange")
+async def cb_menu_exchange(cb: CallbackQuery, db: Database) -> None:
+    await db.ensure_user(cb.from_user.id, cb.from_user.full_name, cb.from_user.username)
+    text, kb = await _render_exchange_view(db, cb.from_user.id)
+    await _safe_edit(cb, text, reply_markup=kb)
     await cb.answer()
 
 
@@ -805,22 +815,8 @@ async def cb_exchange_action(cb: CallbackQuery, db: Database) -> None:
         ok, msg = False, "Noma'lum amal."
 
     await cb.answer(msg, show_alert=not ok)
-    user, (buy_price, sell_price) = await asyncio.gather(
-        db.get_user(cb.from_user.id),
-        db.get_exchange_rates(),
-    )
-    if user:
-        text = (
-            "💱 <b>VALYUTA AYIRBOSHLASH</b>\n\n"
-            f"{msg}\n\n"
-            "<blockquote>"
-            f"💵 Xon Coin: <b>{user.xon_coin:,}</b>\n"
-            f"💎 Olmos: <b>{user.olmos:,}</b>"
-            "</blockquote>\n\n"
-            f"📈 Sotib olish: <b>{buy_price:,} 💵 = 1 💎</b>\n"
-            f"📉 Sotish: <b>1 💎 = {sell_price:,} 💵</b>"
-        )
-        await _safe_edit(cb, text, reply_markup=exchange_kb(buy_price, sell_price))
+    text, kb = await _render_exchange_view(db, cb.from_user.id, notice=msg)
+    await _safe_edit(cb, text, reply_markup=kb)
 
 
 @router.callback_query(F.data.startswith("menu:top:"))

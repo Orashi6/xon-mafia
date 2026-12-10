@@ -80,25 +80,21 @@ def _hero_card_text(
             bar = render_xp_bar(owned.xp, req_xp)
             extra_upgrade = (
                 f"\n\n⬆️ <b>Keyingi daraja (Lv.{owned.level + 1})</b>\n"
-                "<blockquote>"
                 f"📊 Tajriba: <code>{bar}</code> <b>{owned.xp}/{req_xp} XP</b>\n"
                 f"⚔️ 2-nishon zarbasi: {dmg_now}% ➜ <b>{next_dmg}%</b>\n"
                 f"🛡️ Himoya: {def_now}% ➜ <b>{next_def}%</b>\n"
                 f"💎 Tez oshirish: <b>{' + '.join(parts)}</b> <i>(yoki o'yin o'ynab XP yig'ing)</i>"
-                "</blockquote>"
             )
         else:
             extra_upgrade = "\n\n🏆 <b>Maksimal darajaga yetgan (Lv.10)!</b>"
 
     return (
         f"🦸 <b>{hero.label}</b>  ·  <i>{hero.rarity.label}</i>\n\n"
-        f"<blockquote>{hero.description}</blockquote>\n\n"
+        f"{hero.description}\n\n"
         f"{status_line}\n\n"
         f"📊 <b>Qobiliyatlar (Lv.{lvl})</b>\n"
-        "<blockquote>"
         f"⚔️ Hujum rollarda (2-nishon): <b>{dmg_now}%</b> <i>(max: {dmg_max}%)</i>\n"
         f"🛡️ Tinch rollarda himoya: <b>{def_now}%</b> <i>(max: {def_max}%)</i>"
-        "</blockquote>"
         f"{extra_upgrade}\n\n"
         f"💳 Balans: <b>{coin:,} 💵</b>  ·  <b>{olmos:,} 💎</b>"
     )
@@ -137,7 +133,7 @@ async def _item_shop_view(db: Database, user_id: int):
     text = (
         "🛒 <b>BUYUMLAR DO'KONI</b>\n\n"
         f"💳 Balans: <b>{user.xon_coin:,} 💵</b>  ·  <b>{user.olmos:,} 💎</b>\n\n"
-        "<blockquote>" + "\n".join(item_lines) + "</blockquote>\n\n"
+        "\n".join(item_lines) + "\n\n"
         "<i>Sotib olish uchun buyumni tanlang:</i>"
     )
     return text, item_shop_kb(inv, item_prices=item_prices)
@@ -315,10 +311,8 @@ async def _role_shop_view(db: Database, user_id: int):
         "🎭 <b>ROLLAR DO'KONI</b>\n\n"
         f"💳 Balans: <b>{user.xon_coin:,} 💵</b>  ·  <b>{user.olmos:,} 💎</b>\n"
         f"{queued_line}\n"
-        "<blockquote>"
         "Keyingi o'yiningizda kafolatlangan maxsus rol olish uchun rolni tanlang.\n"
         "<i>Agar guruhda bu rol o'chirilgan bo'lsa, band saqlanib qoladi va keyingi mos o'yinda beriladi.</i>"
-        "</blockquote>"
     )
     return text, role_shop_kb(role_prices, queued_role=user.queued_role)
 
@@ -380,7 +374,7 @@ async def _gift_shop_view(db: Database, user_id: int, target_id: int | None = No
     text = (
         f"{header}\n\n"
         f"💳 Balans: <b>{user.xon_coin:,} 💵</b>  ·  <b>{user.olmos:,} 💎</b>\n\n"
-        "<blockquote>" + "\n".join(lines) + "</blockquote>\n\n"
+        "\n".join(lines) + "\n\n"
         f"{footer}"
     )
     return text, gift_shop_kb(gift_prices, target_user_id=target_id, show_home=show_home)
@@ -469,8 +463,8 @@ async def cb_gift_send(cb: CallbackQuery, db: Database) -> None:
         try:
             await cb.message.edit_text(
                 "🎁 <b>SOVG'A YUBORILDI!</b>\n\n"
-                f"<blockquote>{sender_link} ➜ {rec_link}\n"
-                f"Sovg'a: <b>{gift.label if gift else gift_id}</b></blockquote>",
+                f"{sender_link} ➜ {rec_link}\n"
+                f"Sovg'a: <b>{gift.label if gift else gift_id}</b>",
                 parse_mode="HTML",
             )
         except TelegramAPIError:
@@ -480,7 +474,7 @@ async def cb_gift_send(cb: CallbackQuery, db: Database) -> None:
                 await cb.bot.send_message(
                     target_id,
                     f"🎁 <b>Yangi sovg'a!</b>\n\n"
-                    f"<blockquote>{sender_link} sizga <b>{gift.label if gift else gift_id}</b> sovg'a qildi!</blockquote>",
+                    f"{sender_link} sizga <b>{gift.label if gift else gift_id}</b> sovg'a qildi!",
                     parse_mode="HTML",
                 )
             except TelegramAPIError:

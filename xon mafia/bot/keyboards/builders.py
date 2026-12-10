@@ -209,24 +209,26 @@ def item_shop_kb(
     return kb.as_markup()
 
 
-def exchange_kb(buy_price: int, sell_price: int) -> InlineKeyboardMarkup:
+def exchange_kb(
+    buy_price: int,
+    sell_price: int,
+    *,
+    sell_enabled: bool = False,
+) -> InlineKeyboardMarkup:
     kb = InlineKeyboardBuilder()
     kb.row(
         InlineKeyboardButton(text=f"💵 {buy_price:,} -> 1 💎", callback_data="ex:c2o:1"),
+        InlineKeyboardButton(text=f"💵 {buy_price * 2:,} -> 2 💎", callback_data="ex:c2o:2"),
+    )
+    kb.row(
         InlineKeyboardButton(text=f"💵 {buy_price * 5:,} -> 5 💎", callback_data="ex:c2o:5"),
-    )
-    kb.row(
         InlineKeyboardButton(text=f"💵 {buy_price * 10:,} -> 10 💎", callback_data="ex:c2o:10"),
-        InlineKeyboardButton(text=f"💵 {buy_price * 25:,} -> 25 💎", callback_data="ex:c2o:25"),
     )
-    kb.row(
-        InlineKeyboardButton(text=f"1 💎 -> 💵 {sell_price:,}", callback_data="ex:o2c:1"),
-        InlineKeyboardButton(text=f"5 💎 -> 💵 {sell_price * 5:,}", callback_data="ex:o2c:5"),
-    )
-    kb.row(
-        InlineKeyboardButton(text=f"10 💎 -> 💵 {sell_price * 10:,}", callback_data="ex:o2c:10"),
-        InlineKeyboardButton(text=f"25 💎 -> 💵 {sell_price * 25:,}", callback_data="ex:o2c:25"),
-    )
+    if sell_enabled:
+        kb.row(
+            InlineKeyboardButton(text=f"1 💎 -> 💵 {sell_price:,}", callback_data="ex:o2c:1"),
+            InlineKeyboardButton(text=f"5 💎 -> 💵 {sell_price * 5:,}", callback_data="ex:o2c:5"),
+        )
     kb.row(InlineKeyboardButton(text="⬅️ Asosiy menyu", callback_data="menu:home"))
     return kb.as_markup()
 
@@ -545,7 +547,7 @@ def admin_home_kb(
     )
     kb.row(
         InlineKeyboardButton(text="🎁 Welcome", callback_data="adm:welcome"),
-        InlineKeyboardButton(text="💱 Kurs", callback_data="adm:rates"),
+        InlineKeyboardButton(text="💱 Kurs & Limit", callback_data="adm:rates"),
     )
     kb.row(
         InlineKeyboardButton(text=ev_label, callback_data="adm:event2x"),
@@ -995,20 +997,37 @@ def admin_promos_kb(promos: List[PromoCode]) -> InlineKeyboardMarkup:
     return kb.as_markup()
 
 
-def admin_rates_kb() -> InlineKeyboardMarkup:
+def admin_rates_kb(
+    *,
+    exchange_limit: int = 5,
+    sell_enabled: bool = False,
+) -> InlineKeyboardMarkup:
     kb = InlineKeyboardBuilder()
     kb.row(
-        InlineKeyboardButton(text="📈 Sotib -50", callback_data="adm:rbuy:-50"),
-        InlineKeyboardButton(text="📈 Sotib +50", callback_data="adm:rbuy:50"),
+        InlineKeyboardButton(text="📈 Kurs -50", callback_data="adm:rbuy:-50"),
+        InlineKeyboardButton(text="📈 Kurs +50", callback_data="adm:rbuy:50"),
         InlineKeyboardButton(text="📈 +100", callback_data="adm:rbuy:100"),
     )
     kb.row(
-        InlineKeyboardButton(text="📉 Sotish -50", callback_data="adm:rsell:-50"),
-        InlineKeyboardButton(text="📉 Sotish +50", callback_data="adm:rsell:50"),
-        InlineKeyboardButton(text="📉 +100", callback_data="adm:rsell:100"),
+        InlineKeyboardButton(text="⏳ Limit -1 💎", callback_data="adm:exlim:-1"),
+        InlineKeyboardButton(text="⏳ Limit +1 💎", callback_data="adm:exlim:1"),
+        InlineKeyboardButton(text="⏳ +5 💎", callback_data="adm:exlim:5"),
     )
-    kb.row(InlineKeyboardButton(text="✏️ Aniq kurs kiritish", callback_data="adm:set_rates"))
-    kb.row(InlineKeyboardButton(text="⬅️ Admin panel", callback_data="adm:home"))
+    lim_btn_txt = "♾️ Cheksiz (0)" if exchange_limit > 0 else "🔒 5 💎/kun"
+    lim_cb = "adm:exlim:zero" if exchange_limit > 0 else "adm:exlim:def5"
+    sell_lbl = "🔓 Olmos sotish: ON" if sell_enabled else "🔒 Olmos sotish: OFF"
+    kb.row(
+        InlineKeyboardButton(text=lim_btn_txt, callback_data=lim_cb),
+        InlineKeyboardButton(text=sell_lbl, callback_data="adm:toggle_sell"),
+    )
+    kb.row(
+        InlineKeyboardButton(text="✏️ Aniq kurs", callback_data="adm:set_rates"),
+        InlineKeyboardButton(text="✏️ Aniq limit", callback_data="adm:set_exlim"),
+    )
+    kb.row(
+        InlineKeyboardButton(text="💸 O'tkazma limitlari", callback_data="adm:set_trlim"),
+        InlineKeyboardButton(text="⬅️ Admin panel", callback_data="adm:home"),
+    )
     return kb.as_markup()
 
 
@@ -1083,7 +1102,7 @@ def admin_item_prices_kb(item_prices: Dict[str, Tuple[int, int]]) -> InlineKeybo
 def admin_other_prices_kb(
     normal_case_coin: int,
     olmos_case: int,
-    clan_price_coin: int,
+    clan_price_text: str,
 ) -> InlineKeyboardMarkup:
     kb = InlineKeyboardBuilder()
     kb.row(
@@ -1100,7 +1119,7 @@ def admin_other_prices_kb(
     )
     kb.row(
         InlineKeyboardButton(
-            text=f"🏰 Klan ochish · {clan_price_coin:,} 💵",
+            text=f"🏰 Klan ochish · {clan_price_text}",
             callback_data="adm:pclan",
         )
     )

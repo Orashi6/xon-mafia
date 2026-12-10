@@ -39,16 +39,16 @@ GIFTS: Dict[str, GiftItem] = {
         id="mask",
         name="Sirli Niqob",
         emoji="🎭",
-        price_coin=400,
-        price_olmos=0,
+        price_coin=0,
+        price_olmos=5,
         description="Haqiqiy mafiya ustasiga munosib sovg'a.",
     ),
     "sword": GiftItem(
         id="sword",
         name="Xon Qilichi",
         emoji="⚔️",
-        price_coin=700,
-        price_olmos=0,
+        price_coin=0,
+        price_olmos=8,
         description="Jasorat va g'alaba timsoli.",
     ),
     "ring": GiftItem(
@@ -56,7 +56,7 @@ GIFTS: Dict[str, GiftItem] = {
         name="Zumrad Uzuk",
         emoji="💍",
         price_coin=0,
-        price_olmos=8,
+        price_olmos=12,
         description="Noyob va qimmatbaho ehtirom belgisi.",
     ),
     "crown": GiftItem(
@@ -64,7 +64,7 @@ GIFTS: Dict[str, GiftItem] = {
         name="Buyuk Toj",
         emoji="👑",
         price_coin=0,
-        price_olmos=20,
+        price_olmos=25,
         description="Eng oliy martaba — afsonalar uchun toj!",
     ),
 }

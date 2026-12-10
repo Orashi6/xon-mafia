@@ -310,6 +310,10 @@ def test_admin_configurable_exchange_rates(tmp_path: Path):
             assert mid.xon_coin == before.xon_coin - 1000
             assert mid.olmos == before.olmos + 2
 
+            # By default in Option B, Olmos -> Coin selling is disabled until admin turns it ON
+            ok2_off, _ = await db.exchange_olmos_to_coin(1, 1)
+            assert ok2_off is False
+            await db.set_olmos_sell_enabled(True)
             ok2, _ = await db.exchange_olmos_to_coin(1, 1)  # gains 1 * 350 = 350 coin
             assert ok2 is True
             after = await db.get_user(1)
@@ -650,8 +654,8 @@ def test_journalist_dublyor_role_toggles_play_again_and_clans(tmp_path: Path):
             assert game.players[2].stolen_role_id is None  # Expired after 1 night!
             assert game.players[2].effective_role_id == RoleId.DUBLYOR
 
-            # Clans lifecycle
-            await db.add_balance(1, coin=CLAN_CREATE_PRICE_COIN)
+            # Clans lifecycle (Option B: default clan creation costs Olmos)
+            await db.add_balance(1, coin=CLAN_CREATE_PRICE_COIN, olmos=20)
             ok_c, _ = await db.create_clan(1, "xon", "Buyuk Xonlar")
             assert ok_c is True
             ok_dup, _ = await db.create_clan(2, "XON", "Boshqa")
@@ -903,7 +907,7 @@ def test_optimizations_batch_finish_indexed_pairs_and_lobby_debounce(tmp_path: P
 
             # Referrer(1) invited Player(2), and Player(1) owns a clan
             assert await db.set_referrer(2, 1) is True
-            await db.add_balance(1, coin=CLAN_CREATE_PRICE_COIN + 1000, reason="test_clan_seed")
+            await db.add_balance(1, coin=CLAN_CREATE_PRICE_COIN + 1000, olmos=20, reason="test_clan_seed")
             ok_c, _ = await db.create_clan(1, "XON", "XonClan")
             assert ok_c is True
 
@@ -1112,7 +1116,7 @@ def test_bonus_removed_from_menu_and_private_handlers():
 
         await gm._send_role_briefings(g)
         assert len(dms) == 2
-        assert all("<tg-spoiler>" in txt and "<blockquote>" in txt for _, txt in dms)
+        assert all("<tg-spoiler>" in txt and "<blockquote>" not in txt for _, txt in dms)
 
     _run(check_noir_ui())
 

@@ -190,11 +190,9 @@ def _render_drop_text(drop: ActiveDrop, *, expired: bool = False) -> str:
 
     lines = [
         "🎁 <b>SOVG'A TARQATISH</b>\n",
-        "<blockquote>"
         f"👤 Kimdan: {creator_link}\n"
         f"💰 Jami: <b>{drop.total_amount:,} {emoji} {name}</b>\n"
         f"👥 O'rinlar: <b>{claimed_cnt} / {total_slots}</b>"
-        "</blockquote>",
     ]
     if drop.claimed:
         lines.append("")
@@ -306,7 +304,6 @@ def _settings_text(gs: GroupSettings) -> str:
     timer_note = f"\n⏱️ Maxsus taymer: <b>{' · '.join(timer_parts)}</b>" if timer_parts else ""
     return (
         "⚙️ <b>GURUH SOZLAMALARI</b>\n\n"
-        "<blockquote>"
         f"🎮 Rejim: <b>{mode_desc}</b>\n"
         f"🎒 Buyumlar: <b>{'✅' if gs.allow_items else '❌'}</b>  ·  "
         f"👑 Geroylar: <b>{'✅' if gs.allow_heroes else '❌'}</b>  ·  "
@@ -321,7 +318,7 @@ def _settings_text(gs: GroupSettings) -> str:
         f"👥 Min. o'yinchi: <b>{gs.min_players}</b>"
         f"{timer_note}"
         f"{disabled_note}"
-        "</blockquote>\n\n"
+        "\n\n"
         "<i>Tez boshlash: <code>/game mega</code> · <code>/game zombi</code> · <code>/game para</code> · <code>/game clan</code>\n"
         "Tun/Kun rasmi: rasmga reply qilib <code>/setnight</code> · <code>/setday</code></i>"
     )
@@ -334,12 +331,11 @@ def _group_timers_text(gs: GroupSettings) -> str:
     v_t = f"<b>{gs.vote_time}s</b>" if gs.vote_time > 0 else "<i>Standart (45s)</i>"
     return (
         "⏱️ <b>GURUH TAYMERLARI</b>\n\n"
-        "<blockquote>"
         f"📋 Ro'yxat (Lobbi): {l_t}\n"
         f"🌃 Tun davomiyligi: {n_t}\n"
         f"☀️ Kunduzgi muhokama: {d_t}\n"
         f"🗳️ Ovoz berish: {v_t}"
-        "</blockquote>\n\n"
+        "\n\n"
         "<i>Har bir tugmani bosib vaqtni almashtiring:</i>"
     )
 
@@ -1200,7 +1196,7 @@ async def on_new_chat_members(message: Message, db: Database) -> None:
     )
     sent = await message.answer(
         f"👋 <b>Xush kelibsiz, {mentions}!</b>\n"
-        "<blockquote>🎭 Mafia o'ynash uchun: <code>/game</code></blockquote>",
+        "🎭 Mafia o'ynash uchun: <code>/game</code>",
         parse_mode="HTML",
     )
     _spawn_bg(_delete_message_later(sent, WELCOME_AUTO_DELETE_SECONDS))

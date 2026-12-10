@@ -25,12 +25,11 @@ async def _build_stars_shop_view(db: Database, user_id: int):
         "💎 <b>OLMOS VA VIP DO'KONI</b>  ·  <i>⭐ Telegram Stars</i>\n\n"
         f"💳 Balans: <b>{user.olmos:,} 💎</b>  ·  <b>{user.xon_coin:,} 💵</b>\n"
         f"{vip_line}\n\n"
-        "<blockquote>"
         "▪ 👑 <b>Buyuk Xon</b> — yagona afsonaviy Mifik geroy\n"
         "▪ ⬆️ Buyuk Xonni <b>Lv.6 → Lv.10</b> ga kuchaytirish\n"
         "▪ ⚜️ Super Himoya, 🎭 Aktiv rol va ⚡ 2x Mukofot\n"
         "▪ 👑 <b>VIP</b> — +50% Xon Coin va +5% Geroy kuchayishi"
-        "</blockquote>\n\n"
+        "\n\n"
         "<i>Paketni tanlang va Stars bilan darhol oling:</i>"
     )
     return text, stars_shop_kb(packages, vip_price)
@@ -160,9 +159,7 @@ async def on_successful_payment(message: Message, db: Database) -> None:
     bal = updated.olmos if updated else olmos
     await message.answer(
         "🎉 <b>TO'LOV MUVAFFAQIYATLI!</b>\n\n"
-        "<blockquote>"
         f"💎 Qo'shildi: <b>+{olmos:,} Olmos</b> (⭐ {stars:,} Stars)\n"
-        f"💳 Yangi balans: <b>{bal:,} 💎 Olmos</b>"
-        "</blockquote>",
+        f"💳 Yangi balans: <b>{bal:,} 💎 Olmos</b>",
         parse_mode="HTML",
     )

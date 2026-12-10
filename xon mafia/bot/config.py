@@ -36,9 +36,11 @@ class Config:
     starting_xon_coin: int = 500
     starting_olmos: int = 5
 
-    # Exchange rates
-    olmos_buy_price_coin: int = 400   # 400 Xon Coin -> 1 Olmos
-    olmos_sell_price_coin: int = 250  # 1 Olmos -> 250 Xon Coin
+    # Exchange rates & Option B (Olmos-first) limits
+    olmos_buy_price_coin: int = 500   # 500 Xon Coin -> 1 Olmos
+    olmos_sell_price_coin: int = 250  # Only used if admin enables Olmos -> Coin selling
+    daily_exchange_limit_olmos: int = 5  # Max Olmos a player can convert from Coin per 24h (0 = unlimited)
+    olmos_sell_enabled: bool = False  # Option B: Olmos is primary currency (not sold back to Coin by default)
 
     # Game rewards
     win_coin_reward: int = 100

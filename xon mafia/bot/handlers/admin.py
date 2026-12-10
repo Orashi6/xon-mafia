@@ -183,13 +183,12 @@ async def build_server_monitor_text(db: Database, game_manager: GameManager) -> 
     )
     return (
         "🖥️ <b>SERVER VA BOT MONITORINGI</b>\n\n"
-        "<blockquote>"
         f"⏱️ Uptime: <b>{h}s {m}d {s}son</b>  ·  PID: <code>{os.getpid()}</code>\n"
         f"💾 RAM: <b>{ram_mb:.1f} MB</b>  ·  ⚙️ CPU Load: <b>{cpu_str}</b>\n"
         f"🗄️ DB Ping: <b>{ping_ms:.1f} ms</b>  ·  🐍 Python: <b>{platform.python_version()}</b>\n"
         f"🔄 Asyncio Tasks: <b>{tasks_cnt}</b>\n"
         f"🎮 Faol o'yinlar: <b>{len(game_manager.games)}</b>  ·  👥 O'yinchilar: <b>{active_players}</b>"
-        "</blockquote>\n\n"
+        "\n\n"
         "📋 <b>Oxirgi ogohlantirish / xatolar:</b>\n"
         f"{err_block}"
     )
@@ -227,12 +226,28 @@ async def _build_promos_admin_text(db: Database) -> str:
 
 async def _build_rates_admin_text(db: Database) -> str:
     buy_p, sell_p = await db.get_exchange_rates()
+    ex_lim = await db.get_exchange_daily_limit()
+    sell_on = await db.is_olmos_sell_enabled()
+    c_lim, o_lim = await db.get_transfer_limits()
+    lim_str = f"<b>{ex_lim:,} 💎 / kun</b>" if ex_lim > 0 else "<b>♾️ Cheksiz</b>"
+    sell_str = f"🔓 <b>YONIQ</b> (1 💎 = {sell_p:,} 💵)" if sell_on else "🔒 <b>O'CHIQ</b> (Olmos asosiy valyuta)"
+    tr_c = f"{c_lim:,} 💵" if c_lim > 0 else "♾️"
+    tr_o = f"{o_lim:,} 💎" if o_lim > 0 else "♾️"
     return (
-        "💱 <b>ALMASHTIRISH KURSI</b>\n\n"
-        f"📈 Sotib olish: <b>{buy_p:,} 💵 Xon Coin = 1 💎 Olmos</b>\n"
-        f"📉 Sotish: <b>1 💎 Olmos = {sell_p:,} 💵 Xon Coin</b>\n\n"
-        "Aniq kiritish: <code>/set_rate &lt;sotib&gt; &lt;sotish&gt;</code>"
+        "💱 <b>KURS VA IQTISODIYOT LIMITLARI</b>\n\n"
+        f"📈 Almashish kursi: <b>{buy_p:,} 💵 Xon Coin = 1 💎 Olmos</b>\n"
+        f"⏳ Kunlik almashish limiti: {lim_str}\n"
+        f"🔄 Olmosni Coin'ga sotish: {sell_str}\n"
+        f"💸 Kunlik o'tkazma limiti: <b>{tr_c}</b> · <b>{tr_o}</b>\n\n"
+        "Buyruqlar: <code>/set_rate &lt;sotib&gt; &lt;sotish&gt;</code> · "
+        "<code>/set_exchange_limit &lt;son&gt;</code> · <code>/set_transfer_limit &lt;coin&gt; &lt;olmos&gt;</code>"
     )
+
+
+async def _admin_rates_markup(db: Database):
+    ex_lim = await db.get_exchange_daily_limit()
+    sell_on = await db.is_olmos_sell_enabled()
+    return admin_rates_kb(exchange_limit=ex_lim, sell_enabled=sell_on)
 
 
 async def _build_audit_text(db: Database) -> str:
@@ -1505,15 +1520,49 @@ async def on_admin_pending_input(message: Message, db: Database, config: Config)
 
     if action == "set_rates":
         parts = raw.split()
-        if len(parts) != 2 or not parts[0].isdigit() or not parts[1].isdigit():
-            await message.answer("❌ Format: <code>sotib sotish</code>\nMisol: <code>400 250</code>", parse_mode="HTML")
+        if len(parts) == 1 and parts[0].isdigit():
+            b, sl = await db.set_exchange_rates(buy_price=int(parts[0]))
+        elif len(parts) == 2 and parts[0].isdigit() and parts[1].isdigit():
+            b, sl = await db.set_exchange_rates(buy_price=int(parts[0]), sell_price=int(parts[1]))
+        else:
+            await message.answer("❌ Format: <code>500</code> yoki <code>500 250</code>", parse_mode="HTML")
             return
-        b, sl = await db.set_exchange_rates(buy_price=int(parts[0]), sell_price=int(parts[1]))
         await db.log_admin_action(message.from_user.id, "set_rates", details=f"buy={b}, sell={sl}")
         await message.answer(
             "✅ Kurs yangilandi!\n\n" + await _build_rates_admin_text(db),
             parse_mode="HTML",
-            reply_markup=admin_rates_kb(),
+            reply_markup=await _admin_rates_markup(db),
+        )
+        return
+
+    if action == "set_exlim":
+        clean_num = raw.replace(",", "").replace("_", "")
+        if not clean_num.isdigit():
+            await message.answer("❌ 0 (cheksiz) yoki musbat son kiriting (masalan: <code>5</code>).", parse_mode="HTML")
+            return
+        new_lim = await db.set_exchange_daily_limit(int(clean_num))
+        await db.log_admin_action(message.from_user.id, "set_exchange_limit", details=str(new_lim))
+        await message.answer(
+            "✅ Kunlik almashish limiti yangilandi!\n\n" + await _build_rates_admin_text(db),
+            parse_mode="HTML",
+            reply_markup=await _admin_rates_markup(db),
+        )
+        return
+
+    if action == "set_trlim":
+        parts = raw.split()
+        if len(parts) != 2 or not parts[0].isdigit() or not parts[1].isdigit():
+            await message.answer(
+                "❌ Format: <code>coin_limit olmos_limit</code> (0 = cheksiz)\nMisol: <code>5000 50</code>",
+                parse_mode="HTML",
+            )
+            return
+        c_lim, o_lim = await db.set_transfer_limits(coin_limit=int(parts[0]), olmos_limit=int(parts[1]))
+        await db.log_admin_action(message.from_user.id, "set_transfer_limit", details=f"{c_lim}c/{o_lim}o")
+        await message.answer(
+            "✅ Kunlik o'tkazma limitlari yangilandi!\n\n" + await _build_rates_admin_text(db),
+            parse_mode="HTML",
+            reply_markup=await _admin_rates_markup(db),
         )
         return
 
@@ -1566,30 +1615,39 @@ async def on_admin_pending_input(message: Message, db: Database, config: Config)
         return
 
     if action in ("pcase:normal", "pcase:olmos", "pclan"):
-        clean_num = raw.replace(",", "").replace("_", "")
-        if not clean_num.isdigit() or int(clean_num) <= 0:
-            await message.answer("❌ Musbat son kiriting (masalan: <code>500</code>).", parse_mode="HTML")
-            return
-        val = int(clean_num)
-        if action == "pcase:normal":
-            await db.set_case_prices(normal_coin=val)
-            await db.log_admin_action(message.from_user.id, "set_case_normal", details=f"{val} coin")
-            confirm = f"✅ Oddiy sandiq narxi: <b>{val:,} 💵 Xon Coin</b>"
-        elif action == "pcase:olmos":
-            await db.set_case_prices(olmos_case=val)
-            await db.log_admin_action(message.from_user.id, "set_case_olmos", details=f"{val} olmos")
-            confirm = f"✅ Olmos sandig'i narxi: <b>{val:,} 💎 Olmos</b>"
+        if action == "pclan":
+            cc, co = await db.get_clan_create_price_pair()
+            parsed = parse_price_input(raw, default_is_olmos=(co > 0 and cc == 0))
+            if parsed is None:
+                await message.answer(
+                    "❌ Format: <code>15</code>, <code>15 olmos</code> yoki <code>1000 coin</code>",
+                    parse_mode="HTML",
+                )
+                return
+            await db.set_clan_create_price(coin=parsed[0], olmos=parsed[1])
+            await db.log_admin_action(message.from_user.id, "set_clan_price", details=f"{parsed[0]}c/{parsed[1]}o")
+            confirm = f"✅ Klan ochish narxi: <b>{format_price_pair(parsed[0], parsed[1])}</b>"
         else:
-            await db.set_clan_create_price(val)
-            await db.log_admin_action(message.from_user.id, "set_clan_price", details=f"{val} coin")
-            confirm = f"✅ Klan ochish narxi: <b>{val:,} 💵 Xon Coin</b>"
+            clean_num = raw.replace(",", "").replace("_", "")
+            if not clean_num.isdigit() or int(clean_num) <= 0:
+                await message.answer("❌ Musbat son kiriting (masalan: <code>500</code>).", parse_mode="HTML")
+                return
+            val = int(clean_num)
+            if action == "pcase:normal":
+                await db.set_case_prices(normal_coin=val)
+                await db.log_admin_action(message.from_user.id, "set_case_normal", details=f"{val} coin")
+                confirm = f"✅ Oddiy sandiq narxi: <b>{val:,} 💵 Xon Coin</b>"
+            else:
+                await db.set_case_prices(olmos_case=val)
+                await db.log_admin_action(message.from_user.id, "set_case_olmos", details=f"{val} olmos")
+                confirm = f"✅ Olmos sandig'i narxi: <b>{val:,} 💎 Olmos</b>"
 
         nc, oc = await db.get_case_prices()
-        cp = await db.get_clan_create_price()
+        cc2, co2 = await db.get_clan_create_price_pair()
         await message.answer(
             confirm,
             parse_mode="HTML",
-            reply_markup=admin_other_prices_kb(nc, oc, cp),
+            reply_markup=admin_other_prices_kb(nc, oc, format_price_pair(cc2, co2, short=True)),
         )
         return
 
@@ -2021,50 +2079,105 @@ async def cmd_set_rates(
     db: Database,
     config: Config,
 ) -> None:
-    if not _is_admin(message, config):
+    if message.from_user is None or not await _has_admin_access(message.from_user.id, db, config):
         return
     parts = (command.args or "").split()
-    if len(parts) != 2 or not parts[0].isdigit() or not parts[1].isdigit():
+    if len(parts) == 1 and parts[0].isdigit():
+        b, sl = await db.set_exchange_rates(buy_price=int(parts[0]))
+    elif len(parts) == 2 and parts[0].isdigit() and parts[1].isdigit():
+        b, sl = await db.set_exchange_rates(buy_price=int(parts[0]), sell_price=int(parts[1]))
+    else:
         await message.answer(
-            "Format: <code>/set_rate &lt;sotib_olish&gt; &lt;sotish&gt;</code>\n"
-            "Misol: <code>/set_rate 400 250</code>",
+            "Format: <code>/set_rate &lt;sotib_olish&gt; [sotish]</code>\n"
+            "Misol: <code>/set_rate 500 250</code>",
             parse_mode="HTML",
         )
         return
-    b, sl = await db.set_exchange_rates(buy_price=int(parts[0]), sell_price=int(parts[1]))
     await db.log_admin_action(message.from_user.id, "set_rates", details=f"buy={b}, sell={sl}")
     await message.answer(
         "✅ Kurs yangilandi!\n\n" + await _build_rates_admin_text(db),
         parse_mode="HTML",
-        reply_markup=admin_rates_kb(),
+        reply_markup=await _admin_rates_markup(db),
+    )
+
+
+@router.message(Command("set_exchange_limit"))
+async def cmd_set_exchange_limit(
+    message: Message,
+    command: CommandObject,
+    db: Database,
+    config: Config,
+) -> None:
+    if message.from_user is None or not await _has_admin_access(message.from_user.id, db, config):
+        return
+    raw = (command.args or "").strip()
+    if not raw.isdigit():
+        await message.answer(
+            "Format: <code>/set_exchange_limit &lt;kunlik_olmos&gt;</code> (0 = cheksiz)\n"
+            "Misol: <code>/set_exchange_limit 5</code>",
+            parse_mode="HTML",
+        )
+        return
+    val = await db.set_exchange_daily_limit(int(raw))
+    await db.log_admin_action(message.from_user.id, "set_exchange_limit", details=str(val))
+    await message.answer(
+        "✅ Kunlik almashish limiti saqlandi!\n\n" + await _build_rates_admin_text(db),
+        parse_mode="HTML",
+        reply_markup=await _admin_rates_markup(db),
+    )
+
+
+@router.message(Command("set_transfer_limit"))
+async def cmd_set_transfer_limit(
+    message: Message,
+    command: CommandObject,
+    db: Database,
+    config: Config,
+) -> None:
+    if message.from_user is None or not await _has_admin_access(message.from_user.id, db, config):
+        return
+    parts = (command.args or "").split()
+    if len(parts) != 2 or not parts[0].isdigit() or not parts[1].isdigit():
+        await message.answer(
+            "Format: <code>/set_transfer_limit &lt;coin&gt; &lt;olmos&gt;</code> (0 = cheksiz)\n"
+            "Misol: <code>/set_transfer_limit 5000 50</code>",
+            parse_mode="HTML",
+        )
+        return
+    c_lim, o_lim = await db.set_transfer_limits(coin_limit=int(parts[0]), olmos_limit=int(parts[1]))
+    await db.log_admin_action(message.from_user.id, "set_transfer_limit", details=f"{c_lim}c/{o_lim}o")
+    await message.answer(
+        "✅ Kunlik o'tkazma limitlari saqlandi!\n\n" + await _build_rates_admin_text(db),
+        parse_mode="HTML",
+        reply_markup=await _admin_rates_markup(db),
     )
 
 
 @router.callback_query(F.data == "adm:rates")
 async def cb_admin_rates(cb: CallbackQuery, db: Database, config: Config) -> None:
-    if not _is_admin_id(cb.from_user.id, config):
+    if not await _has_admin_access(cb.from_user.id, db, config):
         await cb.answer("❌ Faqat adminlar uchun!", show_alert=True)
         return
-    await _safe_edit(cb, await _build_rates_admin_text(db), reply_markup=admin_rates_kb())
+    await _safe_edit(cb, await _build_rates_admin_text(db), reply_markup=await _admin_rates_markup(db))
     await cb.answer()
 
 
 @router.callback_query(F.data.startswith("adm:rbuy:"))
 async def cb_admin_rate_buy(cb: CallbackQuery, db: Database, config: Config) -> None:
-    if not _is_admin_id(cb.from_user.id, config):
+    if not await _has_admin_access(cb.from_user.id, db, config):
         await cb.answer("❌ Faqat adminlar uchun!", show_alert=True)
         return
     delta = int((cb.data or "adm:rbuy:0").split(":")[2])
     cur_buy, _ = await db.get_exchange_rates()
     new_buy, new_sell = await db.set_exchange_rates(buy_price=max(10, cur_buy + delta))
     await db.log_admin_action(cb.from_user.id, "set_rates", details=f"buy={new_buy}, sell={new_sell}")
-    await cb.answer(f"📈 Sotib olish kursi: {new_buy:,} 💵")
-    await _safe_edit(cb, await _build_rates_admin_text(db), reply_markup=admin_rates_kb())
+    await cb.answer(f"📈 Kurs: {new_buy:,} 💵 = 1 💎")
+    await _safe_edit(cb, await _build_rates_admin_text(db), reply_markup=await _admin_rates_markup(db))
 
 
 @router.callback_query(F.data.startswith("adm:rsell:"))
 async def cb_admin_rate_sell(cb: CallbackQuery, db: Database, config: Config) -> None:
-    if not _is_admin_id(cb.from_user.id, config):
+    if not await _has_admin_access(cb.from_user.id, db, config):
         await cb.answer("❌ Faqat adminlar uchun!", show_alert=True)
         return
     delta = int((cb.data or "adm:rsell:0").split(":")[2])
@@ -2072,20 +2185,84 @@ async def cb_admin_rate_sell(cb: CallbackQuery, db: Database, config: Config) ->
     new_buy, new_sell = await db.set_exchange_rates(sell_price=max(10, cur_sell + delta))
     await db.log_admin_action(cb.from_user.id, "set_rates", details=f"buy={new_buy}, sell={new_sell}")
     await cb.answer(f"📉 Sotish kursi: {new_sell:,} 💵")
-    await _safe_edit(cb, await _build_rates_admin_text(db), reply_markup=admin_rates_kb())
+    await _safe_edit(cb, await _build_rates_admin_text(db), reply_markup=await _admin_rates_markup(db))
+
+
+@router.callback_query(F.data.startswith("adm:exlim:"))
+async def cb_admin_exchange_limit(cb: CallbackQuery, db: Database, config: Config) -> None:
+    if not await _has_admin_access(cb.from_user.id, db, config):
+        await cb.answer("❌ Faqat adminlar uchun!", show_alert=True)
+        return
+    tok = (cb.data or "adm:exlim:0").split(":")[2]
+    cur_lim = await db.get_exchange_daily_limit()
+    if tok == "zero":
+        new_lim = await db.set_exchange_daily_limit(0)
+    elif tok == "def5":
+        new_lim = await db.set_exchange_daily_limit(5)
+    else:
+        delta = int(tok)
+        new_lim = await db.set_exchange_daily_limit(max(0, cur_lim + delta))
+    await db.log_admin_action(cb.from_user.id, "set_exchange_limit", details=str(new_lim))
+    lbl = f"{new_lim:,} 💎/kun" if new_lim > 0 else "♾️ Cheksiz"
+    await cb.answer(f"⏳ Kunlik limit: {lbl}")
+    await _safe_edit(cb, await _build_rates_admin_text(db), reply_markup=await _admin_rates_markup(db))
+
+
+@router.callback_query(F.data == "adm:toggle_sell")
+async def cb_admin_toggle_sell(cb: CallbackQuery, db: Database, config: Config) -> None:
+    if not await _has_admin_access(cb.from_user.id, db, config):
+        await cb.answer("❌ Faqat adminlar uchun!", show_alert=True)
+        return
+    cur = await db.is_olmos_sell_enabled()
+    new_val = await db.set_olmos_sell_enabled(not cur)
+    await db.log_admin_action(cb.from_user.id, "toggle_olmos_sell", details="ON" if new_val else "OFF")
+    await cb.answer("🔓 Olmos sotish YOQILDI" if new_val else "🔒 Olmos sotish O'CHIRILDI", show_alert=True)
+    await _safe_edit(cb, await _build_rates_admin_text(db), reply_markup=await _admin_rates_markup(db))
 
 
 @router.callback_query(F.data == "adm:set_rates")
-async def cb_admin_set_rates_prompt(cb: CallbackQuery, config: Config) -> None:
-    if not _is_admin_id(cb.from_user.id, config):
+async def cb_admin_set_rates_prompt(cb: CallbackQuery, db: Database, config: Config) -> None:
+    if not await _has_admin_access(cb.from_user.id, db, config):
         await cb.answer("❌ Faqat adminlar uchun!", show_alert=True)
         return
     _pending_admin_action[cb.from_user.id] = "set_rates"
     await _safe_edit(
         cb,
         "💱 <b>ANIQ KURS KIRITISH</b>\n\n"
-        "Format: <code>sotib_olish sotish</code>\n"
-        "Misol: <code>450 300</code> (450 💵 = 1 💎 sotib olish, 1 💎 = 300 💵 sotish)",
+        "Format: <code>sotib_olish</code> yoki <code>sotib_olish sotish</code>\n"
+        "Misol: <code>500</code> (500 💵 = 1 💎)",
+        reply_markup=admin_cancel_input_kb(),
+    )
+    await cb.answer()
+
+
+@router.callback_query(F.data == "adm:set_exlim")
+async def cb_admin_set_exlim_prompt(cb: CallbackQuery, db: Database, config: Config) -> None:
+    if not await _has_admin_access(cb.from_user.id, db, config):
+        await cb.answer("❌ Faqat adminlar uchun!", show_alert=True)
+        return
+    _pending_admin_action[cb.from_user.id] = "set_exlim"
+    await _safe_edit(
+        cb,
+        "⏳ <b>KUNLIK ALMASHISH LIMITI</b>\n\n"
+        "Bir foydalanuvchi 24 soat ichida Xon Coin dan nechta 💎 Olmos ola olishini kiriting "
+        "(<code>0</code> = cheksiz):\nMisol: <code>5</code>",
+        reply_markup=admin_cancel_input_kb(),
+    )
+    await cb.answer()
+
+
+@router.callback_query(F.data == "adm:set_trlim")
+async def cb_admin_set_trlim_prompt(cb: CallbackQuery, db: Database, config: Config) -> None:
+    if not await _has_admin_access(cb.from_user.id, db, config):
+        await cb.answer("❌ Faqat adminlar uchun!", show_alert=True)
+        return
+    _pending_admin_action[cb.from_user.id] = "set_trlim"
+    await _safe_edit(
+        cb,
+        "💸 <b>KUNLIK O'TKAZMA LIMITLARI (/money va /give)</b>\n\n"
+        "Format: <code>coin_limit olmos_limit</code> (<code>0</code> = cheksiz)\n"
+        "Misol: <code>5000 50</code>",
         reply_markup=admin_cancel_input_kb(),
     )
     await cb.answer()
@@ -2135,15 +2312,17 @@ async def cb_admin_prices_hub(cb: CallbackQuery, db: Database, config: Config) -
         await cb.answer("❌ Faqat adminlar uchun!", show_alert=True)
         return
     nc, oc = await db.get_case_prices()
-    cp = await db.get_clan_create_price()
+    cc, co = await db.get_clan_create_price_pair()
     vip = await db.get_vip_price()
-    buy_r, sell_r = await db.get_exchange_rates()
+    buy_r, _ = await db.get_exchange_rates()
+    ex_lim = await db.get_exchange_daily_limit()
+    lim_txt = f"{ex_lim} 💎/kun" if ex_lim > 0 else "♾️"
     text = (
         "💰 <b>BARCHA NARXLAR BOSHQARUVI</b>\n\n"
         f"• 📦 Oddiy sandiq: <b>{nc:,} 💵</b> · 💎 Olmos sandig'i: <b>{oc:,} 💎</b>\n"
-        f"• 🏰 Klan ochish: <b>{cp:,} 💵</b>\n"
+        f"• 🏰 Klan ochish: <b>{format_price_pair(cc, co)}</b>\n"
         f"• 👑 VIP (30 kun): <b>{vip:,} 💎</b>\n"
-        f"• 💱 Kurs: <b>{buy_r:,} 💵</b> sotib / <b>{sell_r:,} 💵</b> sotish\n\n"
+        f"• 💱 Kurs: <b>{buy_r:,} 💵 = 1 💎</b> · ⏳ Limit: <b>{lim_txt}</b>\n\n"
         "👇 Tahrirlash uchun bo'limni tanlang:"
     )
     await _safe_edit(cb, text, reply_markup=admin_prices_hub_kb())
@@ -2184,11 +2363,11 @@ async def cb_admin_prices_other(cb: CallbackQuery, db: Database, config: Config)
         await cb.answer("❌ Faqat adminlar uchun!", show_alert=True)
         return
     nc, oc = await db.get_case_prices()
-    cp = await db.get_clan_create_price()
+    cc, co = await db.get_clan_create_price_pair()
     await _safe_edit(
         cb,
         "📦 <b>SANDIQLAR VA KLAN NARXLARI</b>\n\nO'zgartirish uchun kerakli tugmani bosing:",
-        reply_markup=admin_other_prices_kb(nc, oc, cp),
+        reply_markup=admin_other_prices_kb(nc, oc, format_price_pair(cc, co, short=True)),
     )
     await cb.answer()
 
@@ -2266,7 +2445,11 @@ async def cb_admin_edit_other_price(cb: CallbackQuery, db: Database, config: Con
     elif key == "pcase:olmos":
         prompt = f"💎 <b>Olmos sandig'i</b> (hozir: {oc:,} 💎)\n\nYangi narxni 💎 Olmos da yuboring:"
     else:
-        prompt = f"🏰 <b>Klan ochish</b> (hozir: {cp:,} 💵)\n\nYangi narxni 💵 Xon Coin da yuboring:"
+        cc, co = await db.get_clan_create_price_pair()
+        prompt = (
+            f"🏰 <b>Klan ochish</b> (hozir: {format_price_pair(cc, co)})\n\n"
+            "Yangi narxni yuboring (masalan: <code>15 olmos</code> yoki <code>1000 coin</code>):"
+        )
     await _safe_edit(cb, prompt, reply_markup=admin_cancel_input_kb())
     await cb.answer()
 

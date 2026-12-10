@@ -10,6 +10,7 @@ from aiogram.types import CallbackQuery, InlineKeyboardButton, InlineKeyboardMar
 from aiogram.utils.keyboard import InlineKeyboardBuilder
 
 from bot.database import ClanInfo, ClanWarInfo, Database
+from bot.keyboards.builders import format_price_pair
 
 router = Router(name="clans")
 
@@ -123,11 +124,9 @@ async def _render_clan_wars(db: Database, clan: ClanInfo) -> tuple[str, list[Cla
     lines.extend(
         [
             "",
-            "<blockquote>"
             "⚔️ Urush e'lon qilish (sardor, 24 soat):\n"
             "<code>/clan war RAQIB_TAG 500</code>\n"
             "<code>/clan war RAQIB_TAG 5 olmos</code>"
-            "</blockquote>",
         ]
     )
     return "\n".join(lines), wars
@@ -144,16 +143,16 @@ def _clan_top_kb(*, is_private: bool = True) -> InlineKeyboardMarkup:
 async def _render_my_clan(db: Database, user_id: int) -> tuple[str, bool, bool, bool, int]:
     clan: Optional[ClanInfo] = await db.get_user_clan(user_id)
     if clan is None:
-        clan_price = await db.get_clan_create_price()
+        cc, co = await db.get_clan_create_price_pair()
+        c_price_txt = format_price_pair(cc, co, short=True)
         text = (
             "🏰 <b>KLANLAR (MAFIYA OILALARI)</b>\n\n"
             "<i>Siz hali hech qaysi klanda emassiz.</i>\n\n"
-            "<blockquote>"
-            f"• Yangi klan ochish ({clan_price:,} 💵):\n"
+            f"• Yangi klan ochish ({c_price_txt}):\n"
             "  <code>/clan create XON Xonlar</code>\n"
             "• Klanga qo'shilish:\n"
             "  <code>/clan join XON</code>"
-            "</blockquote>\n\n"
+            "\n\n"
             "<i>Har bir o'yin klan XP va darajasini oshiradi — yuqori darajada ko'proq a'zo sig'adi!</i>"
         )
         return text, False, False, True, 0
@@ -177,12 +176,11 @@ async def _render_my_clan(db: Database, user_id: int) -> tuple[str, bool, bool, 
     )
     text = (
         f"🏰 <b>[{escape(clan.tag)}] {escape(clan.name)}</b>  ·  <b>Lv.{clan.level}</b>\n\n"
-        "<blockquote>"
         f"⭐ Ball: <b>{clan.score:,}</b>  ·  📊 Tajriba: <b>{xp_str}</b>\n"
         f"🏆 G'alaba: <b>{clan.wins}</b>  ·  🎮 O'yin: <b>{clan.games_played}</b>\n"
         f"👥 A'zolar: <b>{clan.member_count}/{clan.max_members}</b>  ·  {status_str}\n"
         f"🏦 Xazina: <b>{clan.treasury_coin:,} 💵</b>  ·  <b>{clan.treasury_olmos:,} 💎</b>"
-        "</blockquote>\n\n"
+        "\n\n"
         + "\n".join(member_lines)
         + f"\n\n📨 Qo'shilish: <code>/clan join {escape(clan.tag)}</code>\n"
         + "🏦 Xazinaga qo'shish: <code>/clan deposit 500</code> yoki <code>/clan deposit 5 olmos</code>"
@@ -260,10 +258,11 @@ async def cmd_clan(message: Message, command: CommandObject, db: Database) -> No
 
     if sub == "create":
         if len(parts) < 3:
-            clan_price = await db.get_clan_create_price()
+            cc, co = await db.get_clan_create_price_pair()
+            c_price_txt = format_price_pair(cc, co, short=True)
             await message.answer(
                 f"ℹ️ Format: <code>/clan create TAG Nomi</code>\n"
-                f"Masalan: <code>/clan create XON Buyuk Xonlar</code> ({clan_price:,} 💵)",
+                f"Masalan: <code>/clan create XON Buyuk Xonlar</code> ({c_price_txt})",
                 parse_mode="HTML",
             )
             return
@@ -369,11 +368,12 @@ async def cmd_clan(message: Message, command: CommandObject, db: Database) -> No
         )
         return
 
-    clan_price = await db.get_clan_create_price()
+    cc, co = await db.get_clan_create_price_pair()
+    c_price_txt = format_price_pair(cc, co, short=True)
     await message.answer(
         "🏰 <b>Klan buyruqlari:</b>\n"
         "• <code>/clan</code> — Mening klanim\n"
-        f"• <code>/clan create TAG Nomi</code> — Klan ochish ({clan_price:,} 💵)\n"
+        f"• <code>/clan create TAG Nomi</code> — Klan ochish ({c_price_txt})\n"
         "• <code>/clan join TAG</code> — Qo'shilish / Ariza yuborish\n"
         "• <code>/clan war TAG 500 [olmos]</code> — 24 soatlik klan urushi\n"
         "• <code>/clan deposit 500 [olmos]</code> — Xazinaga qo'shish\n"

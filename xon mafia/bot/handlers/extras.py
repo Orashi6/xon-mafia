@@ -38,14 +38,11 @@ async def _cases_view(db: Database, user_id: int):
     text = (
         "📦 <b>SANDIQLAR</b>\n\n"
         f"💳 Balans: <b>{user.xon_coin:,} 💵</b>  ·  <b>{user.olmos:,} 💎</b>\n\n"
-        "<blockquote>"
         f"📦 <b>Oddiy sandiq</b> — <b>{normal_price:,} 💵</b>\n"
         "<i>Xon Coin, buyumlar, Olmos yoki noyob 👑 Buyuk Xon</i>"
-        "</blockquote>\n\n"
-        "<blockquote>"
+        "\n\n"
         f"💎 <b>Olmos sandig'i</b> — <b>{olmos_price:,} 💎</b>\n"
         "<i>Super Himoya, 2x Mukofot, 80 💎 Jackpot yoki 👑 Buyuk Xon!</i>"
-        "</blockquote>"
     )
     return text, cases_kb(normal_price, olmos_price)
 
@@ -154,10 +151,9 @@ async def _referral_view(db: Database, user_id: int, bot_username: str | None):
     )
     text = (
         "🤝 <b>DO'ST TAKLIF QILISH</b>\n\n"
-        "<blockquote>"
         "Har bir do'stingiz 1-o'yinini yakunlaganda:\n"
         f"🎁 <b>+{REFERRAL_REWARD_COIN:,} 💵 Xon Coin</b>  ·  <b>+{REFERRAL_REWARD_OLMOS} 💎 Olmos</b>"
-        "</blockquote>\n\n"
+        "\n\n"
         f"👥 Taklif qilinganlar: <b>{total_inv}</b>  ·  ✅ Mukofotlanganlar: <b>{rewarded}</b>\n\n"
         f"🔗 Havolangiz:\n<code>{link}</code>"
     )

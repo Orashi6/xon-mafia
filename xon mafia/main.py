@@ -81,6 +81,8 @@ async def set_bot_commands(bot: Bot, admin_ids: set[int]) -> None:
         BotCommand(command="add_promo", description="Promokod yaratish"),
         BotCommand(command="set_welcome", description="Welcome bonus sozlash"),
         BotCommand(command="set_rate", description="Olmos ayirboshlash kursini sozlash"),
+        BotCommand(command="set_exchange_limit", description="Kunlik almashish limitini sozlash"),
+        BotCommand(command="set_transfer_limit", description="Kunlik o'tkazma limitini sozlash"),
         BotCommand(command="set_stars", description="Stars paketini sozlash"),
         BotCommand(command="set_vip_price", description="VIP narxini sozlash"),
         BotCommand(command="set_night_media", description="Global tun rasmini o'rnatish"),

@@ -44,7 +44,7 @@ async def cb_night_action(cb: CallbackQuery, game_manager: GameManager) -> None:
                 try:
                     await cb.message.edit_text(
                         f"🕵️ <b>{game.day_number}-TUN · TERGOV</b>\n\n"
-                        "<blockquote><i>Shubhalini tekshirasizmi yoki o'q bilan hukm chiqarasizmi?</i></blockquote>",
+                        "<i>Shubhalini tekshirasizmi yoki o'q bilan hukm chiqarasizmi?</i>",
                         parse_mode="HTML",
                         reply_markup=commissar_mode_kb(chat_id),
                     )
@@ -58,13 +58,13 @@ async def cb_night_action(cb: CallbackQuery, game_manager: GameManager) -> None:
             sub_action = "comm_check"
             prompt = (
                 f"🔍 <b>{game.day_number}-TUN · TEKSHIRUV</b>\n\n"
-                "<blockquote><i>Kimning yashirin dosyesini ochasiz?</i></blockquote>"
+                "<i>Kimning yashirin dosyesini ochasiz?</i>"
             )
         else:
             sub_action = "comm_shoot"
             prompt = (
                 f"🔫 <b>{game.day_number}-TUN · OTISH</b>\n\n"
-                "<blockquote><i>Adolat o'qini kimga yo'naltirasiz?</i></blockquote>"
+                "<i>Adolat o'qini kimga yo'naltirasiz?</i>"
             )
 
         if cb.message is not None:
@@ -98,8 +98,8 @@ async def cb_night_action(cb: CallbackQuery, game_manager: GameManager) -> None:
                     await cb.message.edit_text(
                         f"✅ {msg}\n\n"
                         f"👑 <b>{player.hero.label} · Lv.{player.hero_level} (⚔️ {hero_pct}%)</b>\n"
-                        "<blockquote><i>Geroy qo'shimcha zarbasi uchun 2-nishonni tanlang "
-                        "(faqat geroy % zarar beradi):</i></blockquote>",
+                        "<i>Geroy qo'shimcha zarbasi uchun 2-nishonni tanlang "
+                        "(faqat geroy % zarar beradi):</i>",
                         parse_mode="HTML",
                         reply_markup=night_targets_kb(chat_id, "hero", hero_targets, allow_skip=True),
                     )
@@ -119,8 +119,8 @@ async def cb_night_action(cb: CallbackQuery, game_manager: GameManager) -> None:
             try:
                 await cb.message.edit_text(
                     f"📰 <b>{game.day_number}-TUN · SURISHTIRUV</b>\n\n"
-                    f"<blockquote>▪ 1-o'yinchi: <b>{first_name}</b>\n"
-                    "<i>Endi solishtirish uchun <b>2-o'yinchini</b> tanlang.</i></blockquote>",
+                    f"▪ 1-o'yinchi: <b>{first_name}</b>\n"
+                    "<i>Endi solishtirish uchun <b>2-o'yinchini</b> tanlang.</i>",
                     parse_mode="HTML",
                     reply_markup=night_targets_kb(chat_id, "journ2", targets2, allow_skip=True),
                 )

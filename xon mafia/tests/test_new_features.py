@@ -593,3 +593,129 @@ def test_random_night_events_fog_blackout_full_moon_and_airdrop(tmp_path: Path):
 
     _run(scenario())
 
+
+def test_zero_blockquotes_and_dead_player_dm_last_words(tmp_path: Path):
+    # 1. Zero <blockquote> tags anywhere inside bot/
+    bot_dir = Path(__file__).resolve().parent.parent / "bot"
+    for py_file in bot_dir.rglob("*.py"):
+        content = py_file.read_text(encoding="utf-8")
+        assert "<blockquote>" not in content and "</blockquote>" not in content, f"blockquote found in {py_file}"
+
+    # 2. Dead player receives DM asking "Oxirgi so'zlaringizni aytishingiz mumkin" (even on final kill)
+    async def scenario():
+        cfg = Config(bot_token="test", database_path=str(tmp_path / "lw_dm.db"))
+        db = Database(cfg.database_path, cfg)
+        await db.init()
+        try:
+            dms = []
+            group_msgs = []
+            gm = GameManager(bot=None, db=db, config=cfg)
+
+            async def fake_dm(uid, text, reply_markup=None):
+                dms.append((uid, text))
+                return True
+
+            async def fake_group(chat_id, text, reply_markup=None):
+                group_msgs.append((chat_id, text))
+
+            gm._send_dm = fake_dm
+            gm._send_group = fake_group
+
+            game = GameState(chat_id=-10100, creator_id=1, phase=GamePhase.DAY)
+            gm.games[-10100] = game
+            dead_p = PlayerState(user_id=2, full_name="Alisher", role_id=RoleId.DOCTOR, alive=False)
+            game.players = {
+                1: PlayerState(user_id=1, full_name="Don", role_id=RoleId.DON, alive=True),
+                2: dead_p,
+            }
+
+            await gm.open_last_will(game, [dead_p], allow_after_finish=True)
+            assert len(dms) == 1 and dms[0][0] == 2
+            assert "oxirgi so'zlaringizni aytishingiz mumkin" in dms[0][1].lower()
+            assert "<blockquote>" not in dms[0][1]
+
+            handled, reply = await gm.submit_last_will(2, "Don 1-raqam edi!")
+            assert handled is True
+            assert any(cid == -10100 and "Don 1-raqam edi!" in txt for cid, txt in group_msgs)
+        finally:
+            await db.close()
+
+    _run(scenario())
+
+
+def test_option_b_olmos_primary_economy_and_admin_limits(tmp_path: Path):
+    from bot.handlers.admin import _build_rates_admin_text
+    from bot.keyboards.builders import admin_rates_kb, exchange_kb
+    from bot.models.roles import ROLE_SHOP_CATALOG
+
+    # All Role Shop roles are priced in Olmos (primary currency)
+    assert all(coin == 0 and olmos > 0 for coin, olmos in ROLE_SHOP_CATALOG.values())
+
+    async def scenario():
+        cfg = Config(bot_token="test", database_path=str(tmp_path / "opt_b.db"))
+        db = Database(cfg.database_path, cfg)
+        await db.init()
+        try:
+            await db.ensure_user(1, "Player1")
+            await db.ensure_user(2, "Player2")
+            await db.add_balance(1, coin=10000, olmos=100, reason="test")
+
+            # Default Option B: 500 Coin = 1 Olmos, daily limit = 5 Olmos/day, Olmos selling = OFF
+            assert await db.get_exchange_rates() == (500, 250)
+            assert await db.get_exchange_daily_limit() == 5
+            assert await db.is_olmos_sell_enabled() is False
+
+            # Player can exchange up to 5 Olmos in 24h
+            ok1, _ = await db.exchange_coin_to_olmos(1, 3)
+            assert ok1 is True
+            assert await db.get_user_daily_exchanged_olmos(1) == 3
+
+            # Trying +3 more exceeds 5/day limit -> blocked!
+            ok_over, msg_over = await db.exchange_coin_to_olmos(1, 3)
+            assert ok_over is False and "limiti" in msg_over.lower()
+
+            # Remaining 2 Olmos succeeds
+            ok2, _ = await db.exchange_coin_to_olmos(1, 2)
+            assert ok2 is True
+            assert await db.get_user_daily_exchanged_olmos(1) == 5
+
+            # Admin raises daily exchange limit via Admin Panel DB method -> player can exchange again!
+            assert await db.set_exchange_daily_limit(8) == 8
+            ok3, _ = await db.exchange_coin_to_olmos(1, 2)
+            assert ok3 is True
+            assert await db.get_user_daily_exchanged_olmos(1) == 7
+
+            # Admin sets limit to 0 (unlimited)
+            assert await db.set_exchange_daily_limit(0) == 0
+            ok4, _ = await db.exchange_coin_to_olmos(1, 5)
+            assert ok4 is True
+
+            # Admin controls transfer limits too
+            assert await db.set_transfer_limits(coin_limit=1000, olmos_limit=10) == (1000, 10)
+            await db.record_game_result(1, True, 1, 100, 0, 100, 1)
+            ok_tr_over, msg_tr = await db.transfer_currency(1, 2, "olmos", 15, enforce_limits=True)
+            assert ok_tr_over is False and "limiti" in msg_tr.lower()
+            ok_tr_ok, _ = await db.transfer_currency(1, 2, "olmos", 10, enforce_limits=True)
+            assert ok_tr_ok is True
+
+            # Exchange keyboard hides o2c buttons when sell_enabled=False, shows when True
+            kb_off = exchange_kb(500, 250, sell_enabled=False)
+            cbs_off = [b.callback_data for r in kb_off.inline_keyboard for b in r if b.callback_data]
+            assert not any(c.startswith("ex:o2c:") for c in cbs_off)
+            kb_on = exchange_kb(500, 250, sell_enabled=True)
+            cbs_on = [b.callback_data for r in kb_on.inline_keyboard for b in r if b.callback_data]
+            assert any(c.startswith("ex:o2c:") for c in cbs_on)
+
+            # Admin rates text & keyboard render cleanly without blockquotes
+            adm_txt = await _build_rates_admin_text(db)
+            assert "limit" in adm_txt.lower() and "<blockquote>" not in adm_txt
+            adm_kb = admin_rates_kb(exchange_limit=5, sell_enabled=False)
+            adm_cbs = [b.callback_data for r in adm_kb.inline_keyboard for b in r if b.callback_data]
+            assert "adm:exlim:1" in adm_cbs and "adm:toggle_sell" in adm_cbs and "adm:set_trlim" in adm_cbs
+        finally:
+            await db.close()
+
+    _run(scenario())
+
+
+

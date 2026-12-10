@@ -70,11 +70,10 @@ def build_role_detail_text(role_id: RoleId) -> str:
     return (
         f"🎭 <b>{role.label}</b>\n"
         f"<i>{role.faction_label}</i>\n\n"
-        "<blockquote>"
         f"{ammo_line}{role.description}"
-        "</blockquote>\n\n"
+        "\n\n"
         f"🦸 <b>Geroy bilan ishlashi</b>\n"
-        f"<blockquote>{hero_mode}</blockquote>"
+        f"{hero_mode}"
     )
 
 

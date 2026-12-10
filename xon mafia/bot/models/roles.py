@@ -344,6 +344,7 @@ ACTIONABLE_STEAL_ROLES: Set[RoleId] = {
 }
 
 # Buyable roles for next game in Role Shop: role_id -> default (coin_price, olmos_price)
+# Option B Economy: all Role Shop roles are priced in primary currency (Olmos)
 ROLE_SHOP_CATALOG: Dict[RoleId, tuple[int, int]] = {
     RoleId.DON: (0, 20),
     RoleId.COMMISSAR: (0, 18),
@@ -352,14 +353,14 @@ ROLE_SHOP_CATALOG: Dict[RoleId, tuple[int, int]] = {
     RoleId.DUBLYOR: (0, 16),
     RoleId.SNIPER: (0, 15),
     RoleId.JUDGE: (0, 15),
-    RoleId.DOCTOR: (800, 0),
-    RoleId.MAYOR: (850, 0),
-    RoleId.WATCHER: (750, 0),
-    RoleId.SERGEANT: (700, 0),
-    RoleId.BODYGUARD: (700, 0),
-    RoleId.JOURNALIST: (700, 0),
-    RoleId.LOVER: (650, 0),
-    RoleId.LAWYER: (650, 0),
+    RoleId.DOCTOR: (0, 12),
+    RoleId.MAYOR: (0, 12),
+    RoleId.WATCHER: (0, 10),
+    RoleId.SERGEANT: (0, 10),
+    RoleId.BODYGUARD: (0, 10),
+    RoleId.JOURNALIST: (0, 10),
+    RoleId.LOVER: (0, 8),
+    RoleId.LAWYER: (0, 8),
 }
 
 

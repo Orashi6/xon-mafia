@@ -271,7 +271,8 @@ MAX_DAILY_COIN_TRANSFER = 5000
 MAX_DAILY_OLMOS_TRANSFER = 50
 NORMAL_CASE_PRICE_COIN = 400
 OLMOS_CASE_PRICE_OLMOS = 20
-CLAN_CREATE_PRICE_COIN = 1000
+CLAN_CREATE_PRICE_COIN = 0
+CLAN_CREATE_PRICE_OLMOS = 15
 CLAN_MAX_MEMBERS = 15
 
 
@@ -882,6 +883,9 @@ class Database:
         self._cache_star_packages: Optional[List[StarPackage]] = None
         self._cache_vip_price: Optional[int] = None
         self._cache_exchange_rates: Optional[Tuple[int, int]] = None
+        self._cache_exchange_limit: Optional[int] = None
+        self._cache_olmos_sell_enabled: Optional[bool] = None
+        self._cache_transfer_limits: Optional[Tuple[int, int]] = None
         self._cache_custom_prices: Optional[Dict[str, Any]] = None
         self._cache_phase_media: Optional[Dict[str, Tuple[str, str]]] = None
         self._cache_group_phase_media: Dict[int, Dict[str, Tuple[str, str]]] = {}
@@ -1315,8 +1319,9 @@ class Database:
                     since_iso,
                 )
                 sent_24h = int(lim_row["sent_24h"]) if lim_row else 0
-                daily_cap = MAX_DAILY_COIN_TRANSFER if currency == "xon_coin" else MAX_DAILY_OLMOS_TRANSFER
-                if sent_24h + amount > daily_cap:
+                coin_cap, olmos_cap = await self.get_transfer_limits()
+                daily_cap = coin_cap if currency == "xon_coin" else olmos_cap
+                if daily_cap > 0 and sent_24h + amount > daily_cap:
                     label = "💵 Xon Coin" if currency == "xon_coin" else "💎 Olmos"
                     return (
                         False,
@@ -1418,15 +1423,147 @@ class Database:
         self._cache_exchange_rates = (new_buy, new_sell)
         return new_buy, new_sell
 
+    async def get_exchange_daily_limit(self) -> int:
+        """Max Olmos a player can convert from Coin per 24h (0 = unlimited)."""
+        if self._cache_exchange_limit is not None:
+            return self._cache_exchange_limit
+        async with self._session() as s:
+            row = await s.fetchone("SELECT value FROM bot_settings WHERE key = ?", "exchange_daily_limit_olmos")
+        if row and str(row["value"]).isdigit():
+            val = max(0, int(row["value"]))
+        else:
+            val = max(0, int(self.config.daily_exchange_limit_olmos))
+        self._cache_exchange_limit = val
+        return val
+
+    async def set_exchange_daily_limit(self, limit: int) -> int:
+        val = max(0, int(limit))
+        async with self._session(write=True) as s:
+            await s.execute(
+                """
+                INSERT INTO bot_settings (key, value) VALUES (?, ?)
+                ON CONFLICT(key) DO UPDATE SET value = EXCLUDED.value
+                """,
+                "exchange_daily_limit_olmos",
+                str(val),
+            )
+        self._cache_exchange_limit = val
+        return val
+
+    async def get_user_daily_exchanged_olmos(self, user_id: int) -> int:
+        since_iso = (dt.datetime.now(dt.timezone.utc) - dt.timedelta(hours=24)).isoformat()
+        async with self._session() as s:
+            row = await s.fetchone(
+                """
+                SELECT COALESCE(SUM(amount), 0) AS total_ex
+                FROM transactions
+                WHERE user_id = ? AND currency = 'olmos' AND amount > 0
+                  AND reason = 'exchange_from_coin' AND created_at >= ?
+                """,
+                user_id,
+                since_iso,
+            )
+        return int(row["total_ex"]) if row else 0
+
+    async def is_olmos_sell_enabled(self) -> bool:
+        if self._cache_olmos_sell_enabled is not None:
+            return self._cache_olmos_sell_enabled
+        async with self._session() as s:
+            row = await s.fetchone("SELECT value FROM bot_settings WHERE key = ?", "olmos_sell_enabled")
+        if row is not None:
+            val = str(row["value"]) == "1"
+        else:
+            val = bool(self.config.olmos_sell_enabled)
+        self._cache_olmos_sell_enabled = val
+        return val
+
+    async def set_olmos_sell_enabled(self, enabled: bool) -> bool:
+        val = bool(enabled)
+        async with self._session(write=True) as s:
+            await s.execute(
+                """
+                INSERT INTO bot_settings (key, value) VALUES (?, ?)
+                ON CONFLICT(key) DO UPDATE SET value = EXCLUDED.value
+                """,
+                "olmos_sell_enabled",
+                "1" if val else "0",
+            )
+        self._cache_olmos_sell_enabled = val
+        return val
+
+    async def get_transfer_limits(self) -> Tuple[int, int]:
+        """Return (daily_coin_transfer_limit, daily_olmos_transfer_limit). 0 = unlimited."""
+        if self._cache_transfer_limits is not None:
+            return self._cache_transfer_limits
+        async with self._session() as s:
+            rows = await s.fetchall(
+                "SELECT key, value FROM bot_settings WHERE key IN ('transfer_limit_coin', 'transfer_limit_olmos')"
+            )
+        mapping = {str(r["key"]): str(r["value"]) for r in rows}
+        c_lim = int(mapping["transfer_limit_coin"]) if mapping.get("transfer_limit_coin", "").isdigit() else MAX_DAILY_COIN_TRANSFER
+        o_lim = int(mapping["transfer_limit_olmos"]) if mapping.get("transfer_limit_olmos", "").isdigit() else MAX_DAILY_OLMOS_TRANSFER
+        self._cache_transfer_limits = (max(0, c_lim), max(0, o_lim))
+        return self._cache_transfer_limits
+
+    async def set_transfer_limits(
+        self,
+        *,
+        coin_limit: Optional[int] = None,
+        olmos_limit: Optional[int] = None,
+    ) -> Tuple[int, int]:
+        cur_c, cur_o = await self.get_transfer_limits()
+        new_c = max(0, int(coin_limit)) if coin_limit is not None else cur_c
+        new_o = max(0, int(olmos_limit)) if olmos_limit is not None else cur_o
+        async with self._session(write=True) as s:
+            await s.execute(
+                """
+                INSERT INTO bot_settings (key, value) VALUES (?, ?)
+                ON CONFLICT(key) DO UPDATE SET value = EXCLUDED.value
+                """,
+                "transfer_limit_coin",
+                str(new_c),
+            )
+            await s.execute(
+                """
+                INSERT INTO bot_settings (key, value) VALUES (?, ?)
+                ON CONFLICT(key) DO UPDATE SET value = EXCLUDED.value
+                """,
+                "transfer_limit_olmos",
+                str(new_o),
+            )
+        self._cache_transfer_limits = (new_c, new_o)
+        return new_c, new_o
+
     async def exchange_coin_to_olmos(self, user_id: int, olmos_amount: int) -> Tuple[bool, str]:
         if olmos_amount <= 0:
             return False, "Miqdor musbat bo'lishi kerak."
         buy_price, _ = await self.get_exchange_rates()
+        daily_limit = await self.get_exchange_daily_limit()
         cost_coin = olmos_amount * buy_price
+        since_iso = (dt.datetime.now(dt.timezone.utc) - dt.timedelta(hours=24)).isoformat()
         async with self._session(write=True) as s:
             row = await s.fetchone("SELECT xon_coin FROM users WHERE user_id = ?", user_id)
             if row is None:
                 return False, "Profil topilmadi."
+            if daily_limit > 0:
+                ex_row = await s.fetchone(
+                    """
+                    SELECT COALESCE(SUM(amount), 0) AS used_24h
+                    FROM transactions
+                    WHERE user_id = ? AND currency = 'olmos' AND amount > 0
+                      AND reason = 'exchange_from_coin' AND created_at >= ?
+                    """,
+                    user_id,
+                    since_iso,
+                )
+                used_24h = int(ex_row["used_24h"]) if ex_row else 0
+                if used_24h + olmos_amount > daily_limit:
+                    rem = max(0, daily_limit - used_24h)
+                    return (
+                        False,
+                        f"⏳ Kunlik almashish limiti: {daily_limit:,} 💎/kun "
+                        f"(bugun: {used_24h:,} 💎 · qolgan: {rem:,} 💎).",
+                    )
             bal = int(row["xon_coin"])
             if bal < cost_coin:
                 return (
@@ -1449,6 +1586,11 @@ class Database:
     async def exchange_olmos_to_coin(self, user_id: int, olmos_amount: int) -> Tuple[bool, str]:
         if olmos_amount <= 0:
             return False, "Miqdor musbat bo'lishi kerak."
+        if not await self.is_olmos_sell_enabled():
+            return (
+                False,
+                "💎 Olmos — asosiy valyuta! Olmosni Xon Coin'ga sotish o'chirilgan.",
+            )
         _, sell_price = await self.get_exchange_rates()
         gain_coin = olmos_amount * sell_price
         async with self._session(write=True) as s:
@@ -3397,7 +3539,7 @@ class Database:
         if len(clean_name) < 3 or len(clean_name) > 24:
             return False, "❌ Klan nomi 3–24 belgidan iborat bo'lishi kerak."
 
-        clan_price = await self.get_clan_create_price()
+        clan_coin, clan_olmos = await self.get_clan_create_price_pair()
         async with self._session(write=True) as s:
             already = await s.fetchone(
                 "SELECT clan_id FROM clan_members WHERE user_id = ?",
@@ -3406,13 +3548,18 @@ class Database:
             if already is not None:
                 return False, "❌ Siz allaqachon boshqa klandasiz. Avval <code>/clan leave</code> bilan chiqing."
 
-            user = await s.fetchone("SELECT xon_coin FROM users WHERE user_id = ?", leader_id)
+            user = await s.fetchone("SELECT xon_coin, olmos FROM users WHERE user_id = ?", leader_id)
             if user is None:
                 return False, "❌ Profil topilmadi. Avval /start bosing."
-            if int(user["xon_coin"]) < clan_price:
+            if int(user["xon_coin"]) < clan_coin:
                 return (
                     False,
-                    f"❌ Klan ochish narxi: <b>{clan_price:,} 💵 Xon Coin</b>. Hisobingizda yetarli mablag' yo'q.",
+                    f"❌ Klan ochish narxi: <b>{clan_coin:,} 💵 Xon Coin</b>. Hisobingizda yetarli mablag' yo'q.",
+                )
+            if int(user["olmos"]) < clan_olmos:
+                return (
+                    False,
+                    f"❌ Klan ochish narxi: <b>{clan_olmos:,} 💎 Olmos</b>. Hisobingizda yetarli Olmos yo'q.",
                 )
 
             dup = await s.fetchone(
@@ -3425,11 +3572,13 @@ class Database:
 
             now_iso = self._now_iso()
             await s.execute(
-                "UPDATE users SET xon_coin = xon_coin - ? WHERE user_id = ?",
-                clan_price,
+                "UPDATE users SET xon_coin = xon_coin - ?, olmos = olmos - ? WHERE user_id = ?",
+                clan_coin,
+                clan_olmos,
                 leader_id,
             )
-            await self._log_tx(s, leader_id, "xon_coin", -clan_price, f"create_clan:{clean_tag}")
+            await self._log_tx(s, leader_id, "xon_coin", -clan_coin, f"create_clan:{clean_tag}")
+            await self._log_tx(s, leader_id, "olmos", -clan_olmos, f"create_clan:{clean_tag}")
             await s.execute(
                 """
                 INSERT INTO clans (name, tag, leader_id, score, wins, games_played, created_at)
@@ -3984,16 +4133,32 @@ class Database:
         await self._save_custom_prices(data)
         return new_n, new_o
 
-    async def get_clan_create_price(self) -> int:
+    async def get_clan_create_price_pair(self) -> Tuple[int, int]:
+        """Return (coin, olmos) required to create a clan. Option B default: (0, 15 Olmos)."""
         data = await self._load_custom_prices()
-        return max(1, int(data.get("clan_create_coin", CLAN_CREATE_PRICE_COIN)))
+        pair = data.get("clan_create_pair")
+        if isinstance(pair, list) and len(pair) == 2:
+            return max(0, int(pair[0])), max(0, int(pair[1]))
+        if "clan_create_coin" in data:
+            return max(1, int(data["clan_create_coin"])), 0
+        return CLAN_CREATE_PRICE_COIN, CLAN_CREATE_PRICE_OLMOS
 
-    async def set_clan_create_price(self, coin: int) -> int:
-        val = max(1, int(coin))
+    async def get_clan_create_price(self) -> int:
+        c, o = await self.get_clan_create_price_pair()
+        return c if c > 0 else o
+
+    async def set_clan_create_price(self, coin: int = 0, *, olmos: int = 0) -> int:
+        c, o = max(0, int(coin)), max(0, int(olmos))
+        if c == 0 and o == 0:
+            raise ValueError("Narx 0 dan katta bo'lishi kerak.")
         data = dict(await self._load_custom_prices())
-        data["clan_create_coin"] = val
+        data["clan_create_pair"] = [c, o]
+        if c > 0 and o == 0:
+            data["clan_create_coin"] = c
+        else:
+            data.pop("clan_create_coin", None)
         await self._save_custom_prices(data)
-        return val
+        return c if c > 0 else o
 
     async def reset_all_custom_prices(self) -> None:
         await self._save_custom_prices({})
@@ -4493,7 +4658,7 @@ class Database:
             await s.execute("UPDATE users SET last_words = ? WHERE user_id = ?", clean, user_id)
         if not clean:
             return True, "🗑️ Saqlangan so'nggi so'zingiz tozalandi."
-        return True, f"✅ So'nggi so'zingiz saqlandi:\n<blockquote><i>«{clean}»</i></blockquote>"
+        return True, f"✅ So'nggi so'zingiz saqlandi:\n<i>«{clean}»</i>"
 
     # ---------------- TIME-WINDOWED LEADERBOARDS (1/7/30 DAYS) ----------------
 
