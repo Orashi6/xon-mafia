@@ -718,4 +718,29 @@ def test_option_b_olmos_primary_economy_and_admin_limits(tmp_path: Path):
     _run(scenario())
 
 
+def test_day_alive_roles_count_summary():
+    async def scenario():
+        gm = GameManager(bot=None, db=None, config=Config(bot_token="test"))
+        game = GameState(chat_id=-10111, creator_id=1, phase=GamePhase.DAY)
+        game.players = {
+            1: PlayerState(user_id=1, full_name="A", role_id=RoleId.DON, alive=True),
+            2: PlayerState(user_id=2, full_name="B", role_id=RoleId.DOCTOR, alive=True),
+            3: PlayerState(user_id=3, full_name="C", role_id=RoleId.CIVILIAN, alive=True),
+            4: PlayerState(user_id=4, full_name="D", role_id=RoleId.CIVILIAN, alive=True),
+            5: PlayerState(user_id=5, full_name="E", role_id=RoleId.COMMISSAR, alive=False),
+        }
+
+        day_txt = gm.format_alive_list(game, include_roles=True)
+        assert "O'yindagi tirik rollar (4 ta)" in day_txt
+        assert "Tinch aholi ×<b>2</b>" in day_txt
+        assert "Don" in day_txt
+        assert "Doktor" in day_txt
+        # Dead Commissar must NOT be counted among alive roles
+        assert "Komissar" not in day_txt
+        assert "<blockquote>" not in day_txt
+
+    _run(scenario())
+
+
+
 

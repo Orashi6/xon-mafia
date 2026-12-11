@@ -2611,7 +2611,40 @@ class GameManager:
         self._cleanup_chat_resources(game.chat_id)
         await self._persist_active_games()
 
-    def format_alive_list(self, game: GameState) -> str:
+    def format_alive_roles_summary(self, game: GameState) -> str:
+        """Format a public count of currently alive roles (never reveals who holds which role)."""
+        alive = game.alive_players()
+        if not alive:
+            return ""
+
+        counts: Counter = Counter()
+        for p in alive:
+            if game.mode == "zombie" and p.is_zombie:
+                counts["🧟 Zombi"] += 1
+            else:
+                counts[p.role.label] += 1
+
+        # Keep consistent, readable ordering (by role catalog order, Zombies last)
+        role_order = {get_role(rid).label: idx for idx, rid in enumerate(RoleId)}
+        ordered_items = sorted(
+            counts.items(),
+            key=lambda kv: (role_order.get(kv[0], 999), kv[0]),
+        )
+        parts = [
+            f"{label} ×<b>{cnt}</b>" if cnt > 1 else label
+            for label, cnt in ordered_items
+        ]
+        lines = [
+            f"🎭 <b>O'yindagi tirik rollar ({len(alive)} ta):</b>",
+            ", ".join(parts),
+        ]
+        if game.mode == "clan":
+            red_c = sum(1 for p in alive if p.team == "red")
+            blue_c = sum(1 for p in alive if p.team == "blue")
+            lines.append(f"⚔️ 🔴 Qizil: <b>{red_c}</b> · 🔵 Ko'k: <b>{blue_c}</b>")
+        return "\n".join(lines)
+
+    def format_alive_list(self, game: GameState, *, include_roles: bool = False) -> str:
         alive = game.alive_players()
         lines = [f"👥 <b>SHAHAR RO'YXATI</b>  ·  Tirik: <b>{len(alive)}</b>", ""]
         for idx, p in enumerate(game.players.values(), start=1):
@@ -2619,6 +2652,9 @@ class GameManager:
                 lines.append(f"{idx}. ▪ <b>{p.mention_html}</b>")
             else:
                 lines.append(f"{idx}. ▪ <s>{escape(p.full_name)}</s>")
+        if include_roles and alive:
+            lines.append("")
+            lines.append(self.format_alive_roles_summary(game))
         return "\n".join(lines)
 
     async def _run_game_loop(self, game: GameState) -> None:
@@ -2689,7 +2725,7 @@ class GameManager:
 
                 if self.bot is not None:
                     await asyncio.sleep(0.6)
-                await self._send_group(game.chat_id, self.format_alive_list(game))
+                await self._send_group(game.chat_id, self.format_alive_list(game, include_roles=True))
 
                 # -------- DAY DISCUSSION --------
                 game.begin_phase(GamePhase.DAY)

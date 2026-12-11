@@ -438,7 +438,10 @@ async def cmd_players(message: Message, game_manager: GameManager) -> None:
     if game is None:
         await message.answer("❌ Bu guruhda faol o'yin yo'q.")
         return
-    await message.answer(game_manager.format_alive_list(game), parse_mode="HTML")
+    await message.answer(
+        game_manager.format_alive_list(game, include_roles=(game.phase != GamePhase.LOBBY)),
+        parse_mode="HTML",
+    )
 
 
 @router.message(Command("stopgame"))
