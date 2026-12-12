@@ -742,5 +742,88 @@ def test_day_alive_roles_count_summary():
     _run(scenario())
 
 
+def test_night_go_to_bot_and_back_to_group_buttons():
+    from bot.handlers.game_actions import cb_night_action
+    from bot.keyboards.builders import back_to_group_kb, go_to_bot_kb
+
+    # 1. go_to_bot_kb builds direct bot link
+    bot_kb = go_to_bot_kb("xon_mafia_bot")
+    assert bot_kb is not None
+    assert bot_kb.inline_keyboard[0][0].text == "🤖 Botga o'tish"
+    assert bot_kb.inline_keyboard[0][0].url == "https://t.me/xon_mafia_bot"
+
+    async def scenario():
+        gm = GameManager(bot=None, db=None, config=Config(bot_token="test"))
+        gm.bot_username = "xon_mafia_bot"
+        sent_dms = []
+
+        async def fake_dm(uid, text, reply_markup=None):
+            sent_dms.append((uid, text, reply_markup))
+            return True
+
+        gm._send_dm = fake_dm
+
+        # Public group URL & private supergroup /c/ URL
+        pub_game = GameState(chat_id=-100999888, creator_id=1, chat_username="xon_group", last_group_message_id=77)
+        assert pub_game.group_url() == "https://t.me/xon_group/77"
+
+        priv_game = GameState(
+            chat_id=-1001234567890,
+            creator_id=1,
+            phase=GamePhase.NIGHT,
+            day_number=1,
+            last_group_message_id=55,
+        )
+        assert priv_game.group_url() == "https://t.me/c/1234567890/55"
+        gm.games[priv_game.chat_id] = priv_game
+        priv_game.players = {
+            1: PlayerState(user_id=1, full_name="Don", role_id=RoleId.DON),
+            2: PlayerState(user_id=2, full_name="Doc", role_id=RoleId.DOCTOR),
+            3: PlayerState(user_id=3, full_name="Civ", role_id=RoleId.CIVILIAN),
+        }
+
+        await gm._send_night_prompts(priv_game)
+        dm_by_uid = {uid: (txt, kb) for uid, txt, kb in sent_dms}
+
+        # Civilian without hero gets ONLY the "👥 Guruhga qaytish" button
+        assert 3 in dm_by_uid
+        civ_kb = dm_by_uid[3][1]
+        assert civ_kb is not None
+        assert len(civ_kb.inline_keyboard) == 1
+        assert len(civ_kb.inline_keyboard[0]) == 1
+        assert civ_kb.inline_keyboard[0][0].text == "👥 Guruhga qaytish"
+        assert civ_kb.inline_keyboard[0][0].url == "https://t.me/c/1234567890/55"
+
+        # Active role (Doctor) finishes night action -> DM edits with "👥 Guruhga qaytish" button!
+        edited = []
+
+        class _FakeUser:
+            id = 2
+
+        class _FakeMsg:
+            reply_markup = None
+
+            async def edit_text(self, text, parse_mode=None, reply_markup=None):
+                edited.append((text, reply_markup))
+
+        class _FakeCB:
+            data = f"night:doctor:{priv_game.chat_id}:3"
+            from_user = _FakeUser()
+            message = _FakeMsg()
+
+            async def answer(self, text=None, show_alert=False):
+                pass
+
+        await cb_night_action(_FakeCB(), gm)
+        assert len(edited) == 1
+        _, edit_kb = edited[0]
+        assert edit_kb is not None
+        assert edit_kb.inline_keyboard[0][0].text == "👥 Guruhga qaytish"
+        assert edit_kb.inline_keyboard[0][0].url == "https://t.me/c/1234567890/55"
+
+    _run(scenario())
+
+
+
 
 

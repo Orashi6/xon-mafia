@@ -23,7 +23,9 @@ from bot.game.combat import (
 )
 from bot.game.state import GamePhase, GameState, PlayerState
 from bot.keyboards.builders import (
+    back_to_group_kb,
     commissar_mode_kb,
+    go_to_bot_kb,
     judge_veto_kb,
     lobby_kb,
     lynch_kb,
@@ -414,6 +416,7 @@ class GameManager:
         creator_username: Optional[str] = None,
         *,
         mode_override: Optional[str] = None,
+        chat_username: Optional[str] = None,
     ) -> Tuple[bool, str]:
         async with self._chat_lock(chat_id):
             if await self.db.is_maintenance():
@@ -437,6 +440,7 @@ class GameManager:
             game = GameState(
                 chat_id=chat_id,
                 creator_id=creator_id,
+                chat_username=chat_username,
                 phase=GamePhase.LOBBY,
                 mode=chosen_mode,
                 night_silence=gs.night_silence,
@@ -463,6 +467,7 @@ class GameManager:
             )
             if msg is not None:
                 game.lobby_message_id = msg.message_id
+                game.last_group_message_id = msg.message_id
                 await self._pin_message(chat_id, msg.message_id)
 
             game.task = asyncio.create_task(self._run_game_loop(game))
@@ -1617,6 +1622,15 @@ class GameManager:
                             reply_markup=night_shield_only_kb(game.chat_id, shield_pct),
                         )
                     )
+                else:
+                    tasks.append(
+                        self._send_dm(
+                            p.user_id,
+                            f"🌑 <b>{game.day_number}-TUN</b>\n\n"
+                            "<i>Bu kecha sizda tungi harakat yo'q. Shaharda tong otishini kuting.</i>",
+                            reply_markup=back_to_group_kb(game.group_url()),
+                        )
+                    )
             elif eff_role == RoleId.JOURNALIST:
                 targets = [t for t in alive if t.user_id != p.user_id]
                 tasks.append(
@@ -1641,6 +1655,15 @@ class GameManager:
                         f"🌑 <b>{game.day_number}-TUN · QALQON</b>\n\n"
                         f"<i>{p.hero.label} (Lv.{p.hero_level}) hushyor. Tungi himoyani yoqasizmi?</i>",
                         reply_markup=night_shield_only_kb(game.chat_id, shield_pct),
+                    )
+                )
+            else:
+                tasks.append(
+                    self._send_dm(
+                        p.user_id,
+                        f"🌑 <b>{game.day_number}-TUN</b>\n\n"
+                        "<i>Bu kecha sizda tungi harakat yo'q. Shaharda tong otishini kuting.</i>",
+                        reply_markup=back_to_group_kb(game.group_url()),
                     )
                 )
         if tasks:
@@ -2692,7 +2715,14 @@ class GameManager:
                 if game.day_number == 1:
                     night_text += "\n\n" + self.format_alive_list(game)
 
-                await self._send_group_phase_media(game.chat_id, "night", night_text)
+                sent_night = await self._send_group_phase_media(
+                    game.chat_id,
+                    "night",
+                    night_text,
+                    reply_markup=go_to_bot_kb(self.bot_username),
+                )
+                if sent_night is not None:
+                    game.last_group_message_id = sent_night.message_id
                 if event_banner:
                     await self._send_group(game.chat_id, event_banner)
                 await self._send_night_prompts(game)

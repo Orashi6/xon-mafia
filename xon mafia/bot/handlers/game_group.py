@@ -401,6 +401,7 @@ async def cmd_game(
         creator_name=message.from_user.full_name,
         creator_username=message.from_user.username,
         mode_override=mode_override,
+        chat_username=message.chat.username,
     )
     if not ok:
         await message.answer(msg)
@@ -791,6 +792,7 @@ async def cb_game_again(
         creator_id=cb.from_user.id,
         creator_name=cb.from_user.full_name,
         creator_username=cb.from_user.username,
+        chat_username=(cb.message.chat.username if cb.message else None),
     )
     if ok and cb.message is not None:
         try:

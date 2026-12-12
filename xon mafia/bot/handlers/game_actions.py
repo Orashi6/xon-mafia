@@ -7,7 +7,7 @@ from aiogram.types import CallbackQuery, Message
 from bot.game.combat import calculate_hero_strike_damage
 from bot.game.engine import GameManager
 from bot.game.state import GamePhase
-from bot.keyboards.builders import commissar_mode_kb, lynch_kb, night_targets_kb
+from bot.keyboards.builders import back_to_group_kb, commissar_mode_kb, lynch_kb, night_targets_kb
 from bot.models.roles import RoleId
 
 router = Router(name="game_actions")
@@ -129,17 +129,18 @@ async def cb_night_action(cb: CallbackQuery, game_manager: GameManager) -> None:
         return
 
     if ok and cb.message is not None:
+        game = game_manager.get_game(chat_id)
+        back_kb = back_to_group_kb(game.group_url()) if game is not None else None
         if action != "shield":
             try:
-                await cb.message.edit_text(f"✅ {msg}", parse_mode="HTML")
+                await cb.message.edit_text(f"✅ {msg}", parse_mode="HTML", reply_markup=back_kb)
             except TelegramAPIError:
                 pass
         else:
-            game = game_manager.get_game(chat_id)
             player = game.players.get(cb.from_user.id) if game else None
             if player and player.role_id in (RoleId.CIVILIAN, RoleId.SERGEANT, RoleId.JUDGE, RoleId.MAYOR):
                 try:
-                    await cb.message.edit_text(f"✅ {msg}", parse_mode="HTML")
+                    await cb.message.edit_text(f"✅ {msg}", parse_mode="HTML", reply_markup=back_kb)
                 except TelegramAPIError:
                     pass
             elif cb.message.reply_markup and player and player.hero:

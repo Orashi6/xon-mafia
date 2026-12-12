@@ -180,13 +180,26 @@ class GameState:
     double_event: bool = False
 
     # Lobby & async coordination
+    chat_username: Optional[str] = None
     lobby_message_id: Optional[int] = None
+    last_group_message_id: Optional[int] = None
     lobby_extra_seconds: int = 0
     started_at: Optional[float] = None
     phase_seq: int = 0
     start_now_event: asyncio.Event = field(default_factory=asyncio.Event)
     phase_done_event: asyncio.Event = field(default_factory=asyncio.Event)
     task: Optional[asyncio.Task] = None
+
+    def group_url(self) -> Optional[str]:
+        """Build a deep link back to the group chat (public @username or private supergroup /c/ link)."""
+        msg_id = self.last_group_message_id or self.lobby_message_id
+        if self.chat_username:
+            clean = self.chat_username.lstrip("@")
+            return f"https://t.me/{clean}/{msg_id}" if msg_id else f"https://t.me/{clean}"
+        cid_str = str(self.chat_id)
+        if cid_str.startswith("-100") and len(cid_str) > 4 and msg_id:
+            return f"https://t.me/c/{cid_str[4:]}/{msg_id}"
+        return None
 
     def begin_phase(self, phase: GamePhase) -> asyncio.Event:
         """Atomically switch phase and create a brand-new Event for it."""

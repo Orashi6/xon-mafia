@@ -392,6 +392,32 @@ def play_again_kb(chat_id: int) -> InlineKeyboardMarkup:
     return kb.as_markup()
 
 
+def go_to_bot_kb(bot_username: Optional[str]) -> Optional[InlineKeyboardMarkup]:
+    if not bot_username:
+        return None
+    kb = InlineKeyboardBuilder()
+    kb.row(
+        InlineKeyboardButton(
+            text="🤖 Botga o'tish",
+            url=f"https://t.me/{bot_username.lstrip('@')}",
+        )
+    )
+    return kb.as_markup()
+
+
+def back_to_group_kb(group_url: Optional[str]) -> Optional[InlineKeyboardMarkup]:
+    if not group_url:
+        return None
+    kb = InlineKeyboardBuilder()
+    kb.row(
+        InlineKeyboardButton(
+            text="👥 Guruhga qaytish",
+            url=group_url,
+        )
+    )
+    return kb.as_markup()
+
+
 def commissar_mode_kb(chat_id: int) -> InlineKeyboardMarkup:
     kb = InlineKeyboardBuilder()
     kb.row(
