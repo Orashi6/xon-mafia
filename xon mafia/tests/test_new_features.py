@@ -824,6 +824,247 @@ def test_night_go_to_bot_and_back_to_group_buttons():
     _run(scenario())
 
 
+def test_chat_keeper_composable_combos_and_group_mgmt(tmp_path: Path):
+    """Composable Chat Keeper combos (/del warn mute, .mute 15m del warn, etc.) + pin/unpin/tag/admin/unadmin/moder."""
+    from types import SimpleNamespace
+    from aiogram.exceptions import TelegramBadRequest
+    from bot.handlers.chat_keeper import (
+        DOT_CMD_RE,
+        _is_keeper_message,
+        _strip_clicked_button,
+        on_chat_keeper_command,
+        parse_keeper_combo,
+    )
+
+    # 1. Regex accepts both '/' and '.' prefixes + optional @botname
+    for sample in (
+        "/del warn mute 10m spam",
+        ".mute 15m del warn @ali spam",
+        "/dwm@xon_mafia_bot 1h reklama",
+        "/pin",
+        ".pin loud",
+        "/unpin all",
+        "/admin Nazoratchi",
+        ".unadmin @ali",
+        "/tag Taskmaster",
+        "/moder @ali",
+        "/unmoder 123456",
+        "/kick del spam",
+    ):
+        assert DOT_CMD_RE.match(sample) is not None, f"Failed to match: {sample}"
+
+    # 2. Combo parser supports ANY order and combination
+    c1 = parse_keeper_combo("del", "warn mute 10m spam qildi")
+    assert c1 is not None and c1.actions == {"del", "warn", "mute"}
+    assert c1.duration == (600, "10 daqiqa") and c1.reason == "spam qildi"
+
+    c2 = parse_keeper_combo("mute", "15m del warn @ali reklama")
+    assert c2 is not None and c2.actions == {"del", "warn", "mute"}
+    assert c2.duration == (900, "15 daqiqa") and c2.target_tokens == ["@ali"] and c2.reason == "reklama"
+
+    c3 = parse_keeper_combo("warn", "@user1 @user2 del ban qoidabuzar")
+    assert c3 is not None and c3.actions == {"del", "warn", "ban"}
+    assert c3.target_tokens == ["@user1", "@user2"] and c3.reason == "qoidabuzar"
+
+    c4 = parse_keeper_combo("dwm", "1h")
+    assert c4 is not None and c4.actions == {"del", "warn", "mute"} and c4.duration == (3600, "1 soat")
+
+    c5 = parse_keeper_combo("del", "/warn /mute 30m flood")
+    assert c5 is not None and c5.actions == {"del", "warn", "mute"}
+    assert c5.duration == (1800, "30 daqiqa") and c5.reason == "flood"
+
+    c6 = parse_keeper_combo("del", "warn+mute 20m spam")
+    assert c6 is not None and c6.actions == {"del", "warn", "mute"}
+    assert c6.duration == (1200, "20 daqiqa") and c6.reason == "spam"
+
+    # Duration is NOT stolen when 'mute' is not part of the combo
+    c7 = parse_keeper_combo("del", "15 daqiqa oldin")
+    assert c7 is not None and c7.actions == {"del"} and c7.duration is None and c7.reason == "15 daqiqa oldin"
+
+    # 3. _is_keeper_message preserves '/tag <text>' for game_group's group call
+    assert _is_keeper_message(SimpleNamespace(text="/tag O'yinga kiring!", reply_to_message=None)) is False
+    assert _is_keeper_message(SimpleNamespace(text="/tag", reply_to_message=None)) is False
+    assert _is_keeper_message(SimpleNamespace(text=".tag Boss", reply_to_message=None)) is True
+    assert _is_keeper_message(SimpleNamespace(text="/tag Boss", reply_to_message=SimpleNamespace(message_id=5))) is True
+    assert _is_keeper_message(SimpleNamespace(text="/tag @ali Boss", reply_to_message=None)) is True
+
+    # 4. End-to-end handler execution with FakeBot & real SQLite DB
+    async def scenario():
+        cfg = Config(bot_token="test", database_path=str(tmp_path / "keeper.db"), admin_ids={100})
+        db = Database(cfg.database_path, cfg)
+        await db.init()
+
+        api_calls = []
+
+        class _FakeBot:
+            async def get_me(self):
+                return SimpleNamespace(id=999)
+
+            async def get_chat_administrators(self, chat_id):
+                return [SimpleNamespace(user=SimpleNamespace(id=100))]
+
+            async def restrict_chat_member(self, chat_id, user_id, permissions, until_date=None):
+                api_calls.append(("restrict", chat_id, user_id, until_date is not None))
+
+            async def ban_chat_member(self, chat_id, user_id):
+                api_calls.append(("ban", chat_id, user_id))
+
+            async def unban_chat_member(self, chat_id, user_id, only_if_banned=False):
+                api_calls.append(("unban", chat_id, user_id, only_if_banned))
+
+            async def pin_chat_message(self, chat_id, message_id, disable_notification=True):
+                api_calls.append(("pin", chat_id, message_id, disable_notification))
+
+            async def unpin_chat_message(self, chat_id, message_id=None):
+                api_calls.append(("unpin", chat_id, message_id))
+
+            async def unpin_all_chat_messages(self, chat_id):
+                api_calls.append(("unpin_all", chat_id))
+
+            async def promote_chat_member(self, chat_id, user_id, **kwargs):
+                api_calls.append(("promote", chat_id, user_id, bool(kwargs.get("can_manage_chat", False))))
+
+            async def set_chat_administrator_custom_title(self, chat_id, user_id, custom_title):
+                if getattr(self, "fail_first_title", False):
+                    self.fail_first_title = False
+                    raise TelegramBadRequest(method=None, message="user is not an administrator")
+                api_calls.append(("title", chat_id, user_id, custom_title))
+
+            async def send_message(self, chat_id, text, parse_mode=None, reply_markup=None):
+                api_calls.append(("send", chat_id, text, reply_markup))
+
+        fake_bot = _FakeBot()
+
+        def _make_msg(text, *, from_id=100, from_name="Admin", reply_uid=200, reply_name="Spammer", reply_username="spammer", reply_mid=55):
+            deleted_flags = []
+
+            async def _del_reply():
+                deleted_flags.append(("del_reply", reply_mid))
+
+            async def _del_cmd():
+                deleted_flags.append(("del_cmd", 56))
+
+            reply_msg = None
+            if reply_uid is not None:
+                reply_msg = SimpleNamespace(
+                    message_id=reply_mid,
+                    from_user=SimpleNamespace(id=reply_uid, full_name=reply_name, username=reply_username, is_bot=False),
+                    delete=_del_reply,
+                )
+
+            answers = []
+
+            async def _answer(txt, parse_mode=None, reply_markup=None):
+                answers.append((txt, reply_markup))
+
+            msg = SimpleNamespace(
+                chat=SimpleNamespace(id=-100555, type="supergroup"),
+                from_user=SimpleNamespace(id=from_id, full_name=from_name, username=from_name.lower(), is_bot=False),
+                sender_chat=None,
+                text=text,
+                entities=None,
+                reply_to_message=reply_msg,
+                bot=fake_bot,
+                delete=_del_cmd,
+                answer=_answer,
+            )
+            return msg, answers, deleted_flags
+
+        try:
+            # A) /del warn mute 10m spam -> deletes msg, adds 1 warn, restricts user, posts BOTH undo buttons
+            m1, _, del1 = _make_msg("/del warn mute 10m spam")
+            await on_chat_keeper_command(m1, cfg, db)
+            assert ("del_reply", 55) in del1 and ("del_cmd", 56) in del1
+            assert await db.get_warns(-100555, 200) == 1
+            assert any(c[0] == "restrict" and c[2] == 200 for c in api_calls)
+            send_events = [c for c in api_calls if c[0] == "send"]
+            assert len(send_events) == 1
+            combo_txt, combo_kb = send_events[0][2], send_events[0][3]
+            assert "1/3" in combo_txt and "Mute" in combo_txt and "spam" in combo_txt
+            assert combo_kb is not None and len(combo_kb.inline_keyboard[0]) == 2
+            cb_datas = [b.callback_data for b in combo_kb.inline_keyboard[0]]
+            assert "ck:unwarn:-100555:200" in cb_datas and "ck:unmute:-100555:200" in cb_datas
+            # Stripping one undo button leaves the other intact
+            remaining_kb = _strip_clicked_button(combo_kb, "ck:unwarn:-100555:200")
+            assert remaining_kb is not None and len(remaining_kb.inline_keyboard[0]) == 1
+            assert remaining_kb.inline_keyboard[0][0].callback_data == "ck:unmute:-100555:200"
+            assert _strip_clicked_button(remaining_kb, "ck:unmute:-100555:200") is None
+
+            # B) /del kick reklama -> deletes + ban + unban
+            api_calls.clear()
+            m2, _, del2 = _make_msg("/del kick reklama")
+            await on_chat_keeper_command(m2, cfg, db)
+            assert ("del_reply", 55) in del2
+            assert ("ban", -100555, 200) in api_calls
+            assert ("unban", -100555, 200, False) in api_calls
+
+            # C) /pin, /pin loud, /unpin, /unpin all
+            api_calls.clear()
+            m_pin, ans_pin, _ = _make_msg("/pin")
+            await on_chat_keeper_command(m_pin, cfg, db)
+            assert ("pin", -100555, 55, True) in api_calls and "mahkamlandi" in ans_pin[0][0]
+
+            m_pin_loud, _, _ = _make_msg(".pin loud")
+            await on_chat_keeper_command(m_pin_loud, cfg, db)
+            assert ("pin", -100555, 55, False) in api_calls
+
+            m_unpin, _, _ = _make_msg("/unpin")
+            await on_chat_keeper_command(m_unpin, cfg, db)
+            assert ("unpin", -100555, 55) in api_calls
+
+            m_unpin_all, _, _ = _make_msg("/unpin all", reply_uid=None)
+            await on_chat_keeper_command(m_unpin_all, cfg, db)
+            assert ("unpin_all", -100555) in api_calls
+
+            # D) /admin Nazoratchi & /unadmin
+            api_calls.clear()
+            m_adm, ans_adm, _ = _make_msg("/admin Nazoratchi")
+            await on_chat_keeper_command(m_adm, cfg, db)
+            assert ("promote", -100555, 200, True) in api_calls
+            assert ("title", -100555, 200, "Nazoratchi") in api_calls
+            assert "Nazoratchi" in ans_adm[0][0]
+
+            m_unadm, ans_unadm, _ = _make_msg("/unadmin")
+            await on_chat_keeper_command(m_unadm, cfg, db)
+            assert ("promote", -100555, 200, False) in api_calls
+            assert "adminlikdan olindi" in ans_unadm[0][0]
+
+            # E) /tag Taskmaster (auto-promotes minimally when user isn't admin yet!)
+            api_calls.clear()
+            fake_bot.fail_first_title = True
+            m_tag, ans_tag, _ = _make_msg("/tag Taskmaster")
+            await on_chat_keeper_command(m_tag, cfg, db)
+            assert ("promote", -100555, 200, True) in api_calls
+            assert ("title", -100555, 200, "Taskmaster") in api_calls
+            assert "Taskmaster" in ans_tag[0][0]
+
+            # F) /moder + moderator permissions (allowed: /pin, /del warn mute; blocked: /del ban, /admin)
+            api_calls.clear()
+            m_mod, _, _ = _make_msg("/moder", reply_uid=300, reply_name="ModerUser", reply_username="moderuser")
+            await on_chat_keeper_command(m_mod, cfg, db)
+            assert await db.is_group_moder(-100555, 300) is True
+
+            # Moder runs /pin -> allowed
+            m_mod_pin, ans_mp, _ = _make_msg("/pin", from_id=300, from_name="ModerUser", reply_uid=200)
+            await on_chat_keeper_command(m_mod_pin, cfg, db)
+            assert ("pin", -100555, 55, True) in api_calls and "mahkamlandi" in ans_mp[0][0]
+
+            # Moder runs /del ban -> denied
+            m_mod_ban, ans_mb, _ = _make_msg("/del ban", from_id=300, from_name="ModerUser", reply_uid=200)
+            await on_chat_keeper_command(m_mod_ban, cfg, db)
+            assert "adminlari" in ans_mb[0][0]
+
+            # /unmoder removes moderator
+            m_unmod, _, _ = _make_msg("/unmoder", reply_uid=300, reply_name="ModerUser", reply_username="moderuser")
+            await on_chat_keeper_command(m_unmod, cfg, db)
+            assert await db.is_group_moder(-100555, 300) is False
+        finally:
+            await db.close()
+
+    _run(scenario())
+
+
+
 
 
 

@@ -453,7 +453,7 @@ async def _build_admin_user_text(db: Database, user_id: int) -> Optional[str]:
 
 # ---------------- ADMIN COMMANDS ----------------
 
-@router.message(Command("admin"))
+@router.message(Command("admin"), F.chat.type == "private")
 async def cmd_admin(
     message: Message,
     db: Database,
@@ -705,7 +705,7 @@ async def cmd_give_hero(
     await message.answer(msg, parse_mode="HTML")
 
 
-@router.message(Command("ban", "unban"))
+@router.message(Command("ban", "unban"), F.chat.type == "private")
 async def cmd_ban_unban(
     message: Message,
     command: CommandObject,
