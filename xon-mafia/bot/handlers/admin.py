@@ -1835,11 +1835,6 @@ async def cb_admin_broadcast_confirm(cb: CallbackQuery, db: Database, config: Co
         scope=scope,
     )
     await db.log_admin_action(cb.from_user.id, "broadcast", scope, f"sent={sent}, failed={failed}")
-    await _notify_log_chat(
-        cb.bot,
-        db,
-        f"📢 <b>Broadcast ({scope})</b> · Admin: <code>{cb.from_user.id}</code> · Yuborildi: {sent:,}, Xato: {failed:,}",
-    )
     kb = await _admin_home_markup(db, cb.from_user.id, config)
     await _safe_edit(
         cb,

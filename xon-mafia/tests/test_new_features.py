@@ -1397,6 +1397,157 @@ def test_safe_edit_fallback_on_uneditable_message():
     _run(scenario())
 
 
+def test_dual_log_system_admin_and_group(tmp_path):
+    """Verify bot global admin log forwarding + per-group /setlog /dellog join/leave/moderation/undo logs."""
+    from types import SimpleNamespace
+    from bot.config import Config
+    from bot.database import Database
+    from bot.handlers.chat_keeper import (
+        _invalidate_admin_cache,
+        cb_chat_keeper_undo,
+        on_chat_keeper_command,
+    )
+    from bot.handlers.game_group import on_left_chat_member, on_new_chat_members
+
+    async def scenario():
+        cfg = Config(bot_token="test", database_path=str(tmp_path / "dual_log.db"), admin_ids={1})
+        db = Database(cfg.database_path, cfg)
+        await db.init()
+
+        chat_id = -100555666
+        group_log_id = -100888999
+        admin_log_id = -100999111
+        _invalidate_admin_cache(chat_id)
+
+        sent_msgs = []
+
+        class _FakeBot:
+            async def get_me(self):
+                return SimpleNamespace(id=999)
+
+            async def get_chat_administrators(self, cid):
+                return [
+                    SimpleNamespace(
+                        status="creator",
+                        user=SimpleNamespace(id=101, full_name="Owner", username="grp_owner"),
+                        custom_title="Boshliq",
+                    )
+                ]
+
+            async def get_chat_member(self, cid, uid):
+                return SimpleNamespace(
+                    status="member",
+                    user=SimpleNamespace(id=uid, full_name=f"User{uid}", username=None),
+                )
+
+            async def restrict_chat_member(self, **kwargs):
+                return True
+
+            async def send_message(self, chat_id, text, parse_mode=None, reply_markup=None):
+                sent_msgs.append((chat_id, text, reply_markup))
+
+        fake_bot = _FakeBot()
+        db.set_log_bot(fake_bot)
+
+        async def _noop(*args, **kwargs):
+            return None
+
+        async def _answer_noop(text, parse_mode=None, reply_markup=None):
+            return SimpleNamespace(edit_text=_noop)
+
+        def _mk_cmd(text, *, from_id=101, reply_uid=502):
+            reply_msg = (
+                SimpleNamespace(
+                    message_id=77,
+                    from_user=SimpleNamespace(id=reply_uid, full_name="Vali", username="vali", is_bot=False),
+                    sender_chat=None,
+                    delete=_noop,
+                )
+                if reply_uid is not None
+                else None
+            )
+            return SimpleNamespace(
+                chat=SimpleNamespace(id=chat_id, type="supergroup", title="Test Mafia", username=None),
+                from_user=SimpleNamespace(id=from_id, full_name="Owner", username="grp_owner", is_bot=False),
+                sender_chat=None,
+                text=text,
+                entities=None,
+                reply_to_message=reply_msg,
+                bot=fake_bot,
+                delete=_noop,
+                answer=_answer_noop,
+            )
+
+        try:
+            # 1. Global Admin Log forwarding
+            await db.set_admin_log_chat(admin_log_id)
+            await db.log_admin_action(1, "add_olmos", target="502", details="+100 olmos")
+            admin_logs = [t for cid, t, _ in sent_msgs if cid == admin_log_id]
+            assert admin_logs and "add_olmos" in admin_logs[0] and "+100 olmos" in admin_logs[0]
+
+            # 2. Group /setlog attaches log chat
+            sent_msgs.clear()
+            await on_chat_keeper_command(_mk_cmd(f"/setlog {group_log_id}", reply_uid=None), cfg, db)
+            gs = await db.get_group_settings(chat_id)
+            assert gs.log_chat_id == group_log_id
+            assert any(cid == group_log_id and "ulandi" in t for cid, t, _ in sent_msgs)
+
+            # 3. Moderation combo + Undo button callback both log to group_log_id
+            sent_msgs.clear()
+            await on_chat_keeper_command(_mk_cmd("/del warn mute 10m spam", reply_uid=502), cfg, db)
+            grp_logs = [t for cid, t, _ in sent_msgs if cid == group_log_id]
+            assert grp_logs and "Kombo" in grp_logs[0] and "502" in grp_logs[0]
+
+            sent_msgs.clear()
+            cb_undo = SimpleNamespace(
+                data=f"ck:unwarn:{chat_id}:502",
+                from_user=SimpleNamespace(id=101, full_name="Owner", username="grp_owner"),
+                bot=fake_bot,
+                message=SimpleNamespace(
+                    chat=SimpleNamespace(id=chat_id, title="Test Mafia"),
+                    html_text="Warned",
+                    reply_markup=None,
+                    edit_text=_noop,
+                ),
+                answer=_noop,
+            )
+            await cb_chat_keeper_undo(cb_undo, cfg, db)
+            assert any(cid == group_log_id and "Warn bekor qilindi" in t for cid, t, _ in sent_msgs)
+
+            # 4. Member join & leave log to group_log_id
+            sent_msgs.clear()
+            join_msg = SimpleNamespace(
+                chat=SimpleNamespace(id=chat_id, type="supergroup", title="Test Mafia"),
+                from_user=SimpleNamespace(id=503, full_name="Hasan", username="hasan_u", is_bot=False),
+                new_chat_members=[SimpleNamespace(id=503, full_name="Hasan", username="hasan_u", is_bot=False)],
+                bot=fake_bot,
+                answer=_answer_noop,
+            )
+            await on_new_chat_members(join_msg, db)
+            assert any(cid == group_log_id and "Guruhga kirdi" in t and "503" in t for cid, t, _ in sent_msgs)
+
+            sent_msgs.clear()
+            leave_msg = SimpleNamespace(
+                chat=SimpleNamespace(id=chat_id, type="supergroup", title="Test Mafia"),
+                from_user=SimpleNamespace(id=503, full_name="Hasan", username="hasan_u", is_bot=False),
+                left_chat_member=SimpleNamespace(id=503, full_name="Hasan", username="hasan_u", is_bot=False),
+                bot=fake_bot,
+            )
+            await on_left_chat_member(leave_msg, db)
+            assert any(cid == group_log_id and "Guruhdan chiqdi" in t and "503" in t for cid, t, _ in sent_msgs)
+
+            # 5. /dellog disconnects group log
+            await on_chat_keeper_command(_mk_cmd("/dellog", reply_uid=None), cfg, db)
+            assert (await db.get_group_settings(chat_id)).log_chat_id == 0
+            sent_msgs.clear()
+            await on_left_chat_member(leave_msg, db)
+            assert not any(cid == group_log_id for cid, _, _ in sent_msgs)
+        finally:
+            await db.close()
+
+    _run(scenario())
+
+
 
 
 

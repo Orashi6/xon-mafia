@@ -10,6 +10,7 @@ import ssl
 import time
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
+from html import escape
 from typing import Any, AsyncIterator, Dict, List, Mapping, Optional, Set, Tuple, Union
 from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 
@@ -200,6 +201,7 @@ class GroupSettings:
     allow_items: bool = True
     allow_heroes: bool = True
     random_events: bool = True
+    log_chat_id: int = 0
 
 
 @dataclass(frozen=True)
@@ -593,6 +595,7 @@ POSTGRES_SCHEMA_STATEMENTS = [
     "ALTER TABLE group_settings ADD COLUMN IF NOT EXISTS vote_time INTEGER NOT NULL DEFAULT 0",
     "ALTER TABLE group_settings ADD COLUMN IF NOT EXISTS allow_items INTEGER NOT NULL DEFAULT 1",
     "ALTER TABLE group_settings ADD COLUMN IF NOT EXISTS allow_heroes INTEGER NOT NULL DEFAULT 1",
+    "ALTER TABLE group_settings ADD COLUMN IF NOT EXISTS log_chat_id BIGINT NOT NULL DEFAULT 0",
     "ALTER TABLE clans ADD COLUMN IF NOT EXISTS level INTEGER NOT NULL DEFAULT 1",
     "ALTER TABLE clans ADD COLUMN IF NOT EXISTS xp INTEGER NOT NULL DEFAULT 0",
     "ALTER TABLE clans ADD COLUMN IF NOT EXISTS treasury_coin BIGINT NOT NULL DEFAULT 0",
@@ -1005,6 +1008,10 @@ class Database:
         self._sqlite_write_lock: Optional[asyncio.Lock] = None
         self._pending_activity: Dict[Tuple[int, int], Tuple[str, str, int]] = {}
         self._activity_last_flush: float = 0.0
+        self._log_bot: Any = None
+
+    def set_log_bot(self, bot: Any) -> None:
+        self._log_bot = bot
 
     @property
     def backend_label(self) -> str:
@@ -1106,6 +1113,7 @@ class Database:
                 ("allow_items", "INTEGER NOT NULL DEFAULT 1"),
                 ("allow_heroes", "INTEGER NOT NULL DEFAULT 1"),
                 ("random_events", "INTEGER NOT NULL DEFAULT 1"),
+                ("log_chat_id", "INTEGER NOT NULL DEFAULT 0"),
             ):
                 if col_name not in gs_cols:
                     await self._sqlite_conn.execute(
@@ -2813,6 +2821,9 @@ class Database:
         target: str = "",
         details: str = "",
     ) -> None:
+        clean_action = action.strip()[:64]
+        clean_target = str(target).strip()[:80]
+        clean_details = details.strip()[:200]
         async with self._session(write=True) as s:
             await s.execute(
                 """
@@ -2820,11 +2831,29 @@ class Database:
                 VALUES (?, ?, ?, ?, ?)
                 """,
                 admin_id,
-                action.strip()[:64],
-                str(target).strip()[:80],
-                details.strip()[:200],
+                clean_action,
+                clean_target,
+                clean_details,
                 self._now_iso(),
             )
+        if self._log_bot is not None:
+            log_cid = await self.get_admin_log_chat()
+            if log_cid is not None:
+                tgt_line = f"\n🎯 Nishon: <code>{escape(clean_target)}</code>" if clean_target else ""
+                det_line = f"\n📝 Tafsilot: <i>{escape(clean_details)}</i>" if clean_details else ""
+                try:
+                    await self._log_bot.send_message(
+                        log_cid,
+                        (
+                            "🛠️ <b>ADMIN LOG</b>\n"
+                            f"👮 Admin: <code>{admin_id}</code>\n"
+                            f"⚡ Amal: <b>{escape(clean_action)}</b>"
+                            f"{tgt_line}{det_line}"
+                        ),
+                        parse_mode="HTML",
+                    )
+                except Exception:
+                    pass
 
     async def get_audit_logs(self, limit: int = 12) -> List[AuditEntry]:
         async with self._session() as s:
@@ -3001,7 +3030,8 @@ class Database:
                 """
                 SELECT chat_id, mode, night_silence, dead_silence, spectator_silence,
                        welcome_enabled, anti_link, anti_flood, admin_only_start, min_players, disabled_roles,
-                       lobby_time, night_time, day_time, vote_time, allow_items, allow_heroes, random_events
+                       lobby_time, night_time, day_time, vote_time, allow_items, allow_heroes, random_events,
+                       log_chat_id
                 FROM group_settings WHERE chat_id = ?
                 """,
                 chat_id,
@@ -3035,6 +3065,7 @@ class Database:
                 allow_items=bool(int(row.get("allow_items", 1))),
                 allow_heroes=bool(int(row.get("allow_heroes", 1))),
                 random_events=bool(int(row.get("random_events", 1))),
+                log_chat_id=int(row.get("log_chat_id", 0) or 0),
             )
         if len(self._cache_group_settings) > 500:
             self._cache_group_settings.clear()
@@ -3062,6 +3093,7 @@ class Database:
         allow_items: Optional[bool] = None,
         allow_heroes: Optional[bool] = None,
         random_events: Optional[bool] = None,
+        log_chat_id: Optional[int] = None,
     ) -> GroupSettings:
         cur = await self.get_group_settings(chat_id)
         new_mode = mode if mode in VALID_GAME_MODES else cur.mode
@@ -3085,6 +3117,7 @@ class Database:
         new_allow_items = cur.allow_items if allow_items is None else bool(allow_items)
         new_allow_heroes = cur.allow_heroes if allow_heroes is None else bool(allow_heroes)
         new_rand_ev = cur.random_events if random_events is None else bool(random_events)
+        new_log_cid = cur.log_chat_id if log_chat_id is None else int(log_chat_id)
 
         async with self._session(write=True) as s:
             await s.execute(
@@ -3092,9 +3125,10 @@ class Database:
                 INSERT INTO group_settings (
                     chat_id, mode, night_silence, dead_silence, spectator_silence,
                     welcome_enabled, anti_link, anti_flood, admin_only_start, min_players, disabled_roles,
-                    lobby_time, night_time, day_time, vote_time, allow_items, allow_heroes, random_events
+                    lobby_time, night_time, day_time, vote_time, allow_items, allow_heroes, random_events,
+                    log_chat_id
                 )
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT(chat_id) DO UPDATE SET
                     mode = EXCLUDED.mode,
                     night_silence = EXCLUDED.night_silence,
@@ -3112,7 +3146,8 @@ class Database:
                     vote_time = EXCLUDED.vote_time,
                     allow_items = EXCLUDED.allow_items,
                     allow_heroes = EXCLUDED.allow_heroes,
-                    random_events = EXCLUDED.random_events
+                    random_events = EXCLUDED.random_events,
+                    log_chat_id = EXCLUDED.log_chat_id
                 """,
                 chat_id,
                 new_mode,
@@ -3132,6 +3167,7 @@ class Database:
                 1 if new_allow_items else 0,
                 1 if new_allow_heroes else 0,
                 1 if new_rand_ev else 0,
+                new_log_cid,
             )
         gs = GroupSettings(
             chat_id=chat_id,
@@ -3152,9 +3188,13 @@ class Database:
             allow_items=new_allow_items,
             allow_heroes=new_allow_heroes,
             random_events=new_rand_ev,
+            log_chat_id=new_log_cid,
         )
         self._cache_group_settings[chat_id] = gs
         return gs
+
+    async def set_group_log_chat(self, chat_id: int, log_chat_id: int) -> GroupSettings:
+        return await self.update_group_settings(chat_id, log_chat_id=int(log_chat_id))
 
     async def toggle_group_role(self, chat_id: int, role_value: str) -> GroupSettings:
         cur = await self.get_group_settings(chat_id)

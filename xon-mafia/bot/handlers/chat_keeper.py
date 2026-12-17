@@ -126,7 +126,7 @@ ACTION_TOKEN_MAP: Dict[str, Tuple[str, ...]] = {
 }
 
 DOT_CMD_RE = re.compile(
-    r"^[./](mute|unmute|ban|multiban|mban|unban|kick|del|delete|delwarn|dwarn|dw|dm|delmute|dmute|db|delban|dban|dk|delkick|dkick|wm|warnmute|dwm|delwarnmute|dwb|delwarnban|warn|unwarn|warns|lock|unlock|moder|unmoder|moders|pin|unpin|tag|untag|admin|promote|unadmin|demote|info|id|admins|ping|grules|qoida|rules|setrules|setqoida|delrules|report|stats|keeper|khelp)(?:@[a-zA-Z0-9_]+)?(?:\s+(.*))?$",
+    r"^[./](mute|unmute|ban|multiban|mban|unban|kick|del|delete|delwarn|dwarn|dw|dm|delmute|dmute|db|delban|dban|dk|delkick|dkick|wm|warnmute|dwm|delwarnmute|dwb|delwarnban|warn|unwarn|warns|lock|unlock|moder|unmoder|moders|pin|unpin|tag|untag|admin|promote|unadmin|demote|info|id|admins|ping|grules|qoida|rules|setrules|setqoida|delrules|setlog|dellog|logchat|report|stats|keeper|khelp)(?:@[a-zA-Z0-9_]+)?(?:\s+(.*))?$",
     re.IGNORECASE | re.DOTALL,
 )
 USERNAME_TOKEN_RE = re.compile(r"^@[a-zA-Z0-9_]{3,32}$")
@@ -342,6 +342,48 @@ def _fmt_lang(lang_code: Optional[str]) -> str:
 def _reason_line(reason: str) -> str:
     clean = (reason or "").strip()
     return f"\n📝 Sabab: <i>{escape(clean)}</i>" if clean else ""
+
+
+def _actor_tag(user) -> str:
+    if user is None:
+        return "Admin"
+    return _user_tag_id(user.id, getattr(user, "full_name", str(user.id)), getattr(user, "username", None))
+
+
+async def send_group_log(
+    bot,
+    db: Database,
+    chat,
+    title: str,
+    body: str,
+    *,
+    reply_markup: Optional[InlineKeyboardMarkup] = None,
+) -> None:
+    """Send a formatted moderation/membership log to the group's linked log chat/channel."""
+    if bot is None or chat is None:
+        return
+    try:
+        gs = await db.get_group_settings(chat.id)
+    except Exception:
+        return
+    log_chat_id = int(getattr(gs, "log_chat_id", 0) or 0)
+    if not log_chat_id or log_chat_id == chat.id:
+        return
+    chat_title = escape(getattr(chat, "title", None) or str(chat.id))
+    now_str = _fmt_uz_dt(dt.datetime.now(dt.timezone.utc))
+    text = (
+        f"📋 <b>{title}</b>\n"
+        f"💬 Guruh: <b>{chat_title}</b> [<code>{chat.id}</code>]\n"
+        f"{body}\n"
+        f"🕒 <i>{now_str}</i>"
+    )
+    kwargs = {"chat_id": log_chat_id, "text": text, "parse_mode": "HTML"}
+    if reply_markup is not None:
+        kwargs["reply_markup"] = reply_markup
+    try:
+        await bot.send_message(**kwargs)
+    except TelegramAPIError:
+        pass
 
 
 def format_del_notice(target_id: Optional[int], target_name: str, reason: str = "") -> Optional[str]:
@@ -1029,8 +1071,8 @@ def _check_keeper_permission(
             return True, ""
         return False, "❌ Sizda guruhda <b>teg o'rnatish</b> huquqi yo'q."
 
-    # 7. Group Rules editing (admin with can_change_info or owner)
-    if cmd in ("setrules", "setqoida", "delrules"):
+    # 7. Group Rules & Log Chat settings (admin with can_change_info or owner)
+    if cmd in ("setrules", "setqoida", "delrules", "setlog", "dellog", "logchat"):
         if rights is None:
             return False, "❌ Faqat <b>guruh adminlari</b> uchun."
         if rights.can_change_info or rights.is_owner:
@@ -1128,6 +1170,14 @@ async def _handle_report(message: Message, db: Database, reason: str) -> None:
         f"🎯 Shikoyat qilingan: {accused}"
         f"{_reason_line(reason)}",
         parse_mode="HTML",
+        reply_markup=jump_kb,
+    )
+    await send_group_log(
+        message.bot,
+        db,
+        message.chat,
+        "🚨 Shikoyat (@admin)",
+        f"👤 Shikoyatchi: {_actor_tag(message.from_user)}\n🎯 Shikoyat qilingan: {accused}{_reason_line(reason)}",
         reply_markup=jump_kb,
     )
 
@@ -1320,7 +1370,8 @@ async def on_chat_keeper_command(message: Message, config: Config, db: Database)
             "• <code>/pin</code> [loud] · <code>/unpin</code> [all]\n"
             "• <code>/tag Unvon</code> · <code>/untag</code> (admin qilmasdan teg!)\n"
             "• <code>/admin</code> · <code>/unadmin</code> · <code>/moder</code> · <code>/unmoder</code>\n"
-            "• <code>/lock</code> · <code>/unlock</code> · <code>/setrules</code> · <code>/delrules</code>",
+            "• <code>/lock</code> · <code>/unlock</code> · <code>/setrules</code> · <code>/delrules</code>\n"
+            "• <code>/setlog &lt;id/@kanal&gt;</code> · <code>/dellog</code> — guruh log tizimi",
             parse_mode="HTML",
         )
         return
@@ -1371,6 +1422,71 @@ async def on_chat_keeper_command(message: Message, config: Config, db: Database)
             await message.answer(deny_reason, parse_mode="HTML")
         return
 
+    # -------- .setlog / /setlog / .dellog / .logchat (admin with can_change_info) --------
+    if cmd in ("setlog", "dellog", "logchat"):
+        if cmd == "dellog" or args.lower() in ("off", "0", "del", "clear", "none", "ochir"):
+            await db.set_group_log_chat(message.chat.id, 0)
+            await message.answer("🗑️ Guruh log kanali/guruhi uzildi.")
+            return
+        if not args:
+            gs = await db.get_group_settings(message.chat.id)
+            cur = f"\n📌 Hozirgi log ID: <code>{gs.log_chat_id}</code>" if gs.log_chat_id else "\n📌 Hozirgi log: <i>ulanmagan</i>"
+            await message.answer(
+                "📋 <b>Guruh Log Tizimi</b>"
+                f"{cur}\n\n"
+                "Ulash uchun:\n"
+                "1. Botni alohida log guruh/kanalga qo'shing va admin qiling.\n"
+                "2. Log chat ID (<code>/id</code>) yoki @username bilan yuboring:\n"
+                "<code>/setlog -1001234567890</code> yoki <code>/setlog @log_kanal</code>\n"
+                "Uzish: <code>/dellog</code>",
+                parse_mode="HTML",
+            )
+            return
+        target_tok = args.split()[0].strip()
+        target_log_id: Optional[int] = None
+        if target_tok.lstrip("-").isdigit():
+            target_log_id = int(target_tok)
+        elif target_tok.startswith("@"):
+            try:
+                ch_info = await message.bot.get_chat(target_tok)
+                target_log_id = ch_info.id
+            except TelegramAPIError:
+                target_log_id = None
+        if target_log_id is None:
+            await message.answer(
+                "❌ Noto'g'ri chat ID yoki @username.\n"
+                "Misol: <code>/setlog -1001234567890</code> yoki <code>/setlog @log_kanal</code>",
+                parse_mode="HTML",
+            )
+            return
+        if target_log_id == message.chat.id:
+            await message.answer("❌ Log guruh shu guruhning o'zi bo'lishi mumkin emas.")
+            return
+        try:
+            await message.bot.send_message(
+                chat_id=target_log_id,
+                text=(
+                    "📋 <b>Guruh log tizimi ulandi!</b>\n"
+                    f"💬 Guruh: <b>{escape(getattr(message.chat, 'title', None) or str(message.chat.id))}</b> [<code>{message.chat.id}</code>]\n"
+                    f"👮 Uladi: {_actor_tag(message.from_user)}\n"
+                    "<i>Endi kirish/chiqish va barcha admin/moderator harakatlari shu yerga yuboriladi.</i>"
+                ),
+                parse_mode="HTML",
+            )
+        except TelegramAPIError:
+            await message.answer(
+                "❌ Log guruh/kanalga xabar yuborib bo'lmadi.\n"
+                "<i>Botni o'sha guruh yoki kanalga admin qiling va qayta urinib ko'ring.</i>",
+                parse_mode="HTML",
+            )
+            return
+        await db.set_group_log_chat(message.chat.id, target_log_id)
+        await message.answer(
+            f"✅ Guruh log tizimi ulandi!\n📋 Log chat ID: <code>{target_log_id}</code>",
+            parse_mode="HTML",
+        )
+        return
+
     # -------- .setrules / /setrules / .setqoida / .delrules (admin with can_change_info) --------
     if cmd in ("setrules", "setqoida"):
         if not args:
@@ -1381,11 +1497,25 @@ async def on_chat_keeper_command(message: Message, config: Config, db: Database)
             return
         await db.set_group_rules(message.chat.id, args)
         await message.answer("📜 Guruh qoidalari saqlandi! Ko'rish uchun: <code>/qoida</code>", parse_mode="HTML")
+        await send_group_log(
+            message.bot,
+            db,
+            message.chat,
+            "📜 Qoidalar yangilandi",
+            f"👮 Admin: {_actor_tag(message.from_user)}",
+        )
         return
 
     if cmd == "delrules":
         await db.set_group_rules(message.chat.id, "")
         await message.answer("🗑️ Guruh qoidalari o'chirildi.")
+        await send_group_log(
+            message.bot,
+            db,
+            message.chat,
+            "🗑️ Qoidalar o'chirildi",
+            f"👮 Admin: {_actor_tag(message.from_user)}",
+        )
         return
 
     # -------- .pin / /pin [loud|ovozli] (admin & moder) --------
@@ -1408,6 +1538,13 @@ async def on_chat_keeper_command(message: Message, config: Config, db: Database)
             return
         mode_lbl = "🔔 ovozli" if loud else "🔕 ovozsiz"
         await message.answer(f"📌 Xabar mahkamlandi ({mode_lbl}).", parse_mode="HTML")
+        await send_group_log(
+            message.bot,
+            db,
+            message.chat,
+            "📌 Xabar pin qilindi",
+            f"👮 Admin: {_actor_tag(message.from_user)}\n⚙️ Rejim: {mode_lbl}",
+        )
         return
 
     # -------- .unpin / /unpin [all|hamma] (admin & moder) --------
@@ -1416,6 +1553,13 @@ async def on_chat_keeper_command(message: Message, config: Config, db: Database)
             if args.lower() in ("all", "hamma", "barchasi"):
                 await message.bot.unpin_all_chat_messages(chat_id=message.chat.id)
                 await message.answer("📌 Barcha mahkamlangan xabarlar olib tashlandi.")
+                await send_group_log(
+                    message.bot,
+                    db,
+                    message.chat,
+                    "📌 Barcha pinlar olindi",
+                    f"👮 Admin: {_actor_tag(message.from_user)}",
+                )
                 return
             if message.reply_to_message is not None:
                 await message.bot.unpin_chat_message(
@@ -1428,6 +1572,13 @@ async def on_chat_keeper_command(message: Message, config: Config, db: Database)
             await message.answer("❌ Xabarni unpin qilib bo'lmadi (huquq yetarli emas yoki pin yo'q).")
             return
         await message.answer("📌 Xabar mahkamlashdan olindi.")
+        await send_group_log(
+            message.bot,
+            db,
+            message.chat,
+            "📌 Pin olib tashlandi",
+            f"👮 Admin: {_actor_tag(message.from_user)}",
+        )
         return
 
     # -------- .admin / /admin / .promote [target] [unvon] (admin only) --------
@@ -1475,6 +1626,13 @@ async def on_chat_keeper_command(message: Message, config: Config, db: Database)
             f"👮 {', '.join(promoted_tags)} guruh admini etib tayinlandi!{title_note}{nf_note}",
             parse_mode="HTML",
         )
+        await send_group_log(
+            message.bot,
+            db,
+            message.chat,
+            "👮 Admin tayinlandi",
+            f"👮 Kim: {_actor_tag(message.from_user)}\n🎯 Nishon: {', '.join(promoted_tags)}{title_note}",
+        )
         return
 
     # -------- .unadmin / /unadmin / .demote [target] (admin only) --------
@@ -1516,6 +1674,13 @@ async def on_chat_keeper_command(message: Message, config: Config, db: Database)
         await message.answer(
             f"⬇️ {', '.join(demoted_tags)} adminlikdan olindi.{nf_note}",
             parse_mode="HTML",
+        )
+        await send_group_log(
+            message.bot,
+            db,
+            message.chat,
+            "⬇️ Adminlikdan olindi",
+            f"👮 Kim: {_actor_tag(message.from_user)}\n🎯 Nishon: {', '.join(demoted_tags)}",
         )
         return
 
@@ -1567,6 +1732,13 @@ async def on_chat_keeper_command(message: Message, config: Config, db: Database)
                 f"🏷 {', '.join(tagged_list)} tegi olib tashlandi.{nf_note}",
                 parse_mode="HTML",
             )
+            await send_group_log(
+                message.bot,
+                db,
+                message.chat,
+                "🏷 Teg olib tashlandi",
+                f"👮 Admin: {_actor_tag(message.from_user)}\n🎯 Nishon: {', '.join(tagged_list)}",
+            )
         else:
             extra_hint = (
                 "\n<i>Telegram chat yonida ko'rinishi uchun botga «Teglarni boshqarish» huquqini bering.</i>"
@@ -1576,6 +1748,13 @@ async def on_chat_keeper_command(message: Message, config: Config, db: Database)
             await message.answer(
                 f"🏷 {', '.join(tagged_list)} tegi o'rnatildi: <b>{escape(final_tag)}</b>{extra_hint}{nf_note}",
                 parse_mode="HTML",
+            )
+            await send_group_log(
+                message.bot,
+                db,
+                message.chat,
+                "🏷 Teg o'rnatildi",
+                f"👮 Admin: {_actor_tag(message.from_user)}\n🎯 Nishon: {', '.join(tagged_list)}\n🏷 Teg: <b>{escape(final_tag)}</b>",
             )
         return
 
@@ -1614,6 +1793,13 @@ async def on_chat_keeper_command(message: Message, config: Config, db: Database)
             f"🏷 {', '.join(cleared_list)} tegi olib tashlandi.{nf_note}",
             parse_mode="HTML",
         )
+        await send_group_log(
+            message.bot,
+            db,
+            message.chat,
+            "🏷 Teg olib tashlandi",
+            f"👮 Admin: {_actor_tag(message.from_user)}\n🎯 Nishon: {', '.join(cleared_list)}",
+        )
         return
 
     # -------- .moder / /moder (admin only: reply / @username / id / multi) --------
@@ -1635,6 +1821,13 @@ async def on_chat_keeper_command(message: Message, config: Config, db: Database)
             f"<i>/del · /warn · /mute · /pin va kombinatsiyalar</i>{nf_note}",
             parse_mode="HTML",
         )
+        await send_group_log(
+            message.bot,
+            db,
+            message.chat,
+            "🛡️ Moderator tayinlandi",
+            f"👮 Admin: {_actor_tag(message.from_user)}\n🎯 Nishon: {', '.join(added_links)}",
+        )
         return
 
     # -------- .unmoder / /unmoder (admin only: reply / @username / id / multi) --------
@@ -1655,6 +1848,13 @@ async def on_chat_keeper_command(message: Message, config: Config, db: Database)
                 f"✅ {', '.join(removed_links)} moderatorlikdan olindi.",
                 parse_mode="HTML",
             )
+            await send_group_log(
+                message.bot,
+                db,
+                message.chat,
+                "🛡️ Moderatorlikdan olindi",
+                f"👮 Admin: {_actor_tag(message.from_user)}\n🎯 Nishon: {', '.join(removed_links)}",
+            )
         else:
             await message.answer("ℹ️ Moderator emas.")
         return
@@ -1674,6 +1874,13 @@ async def on_chat_keeper_command(message: Message, config: Config, db: Database)
             f"🔒 <b>Chat qulflandi</b>{_reason_line(args)}\n👮 {admin_link}",
             parse_mode="HTML",
         )
+        await send_group_log(
+            message.bot,
+            db,
+            message.chat,
+            "🔒 Chat qulflandi",
+            f"👮 Admin: {_actor_tag(message.from_user)}{_reason_line(args)}",
+        )
         return
 
     # -------- .unlock / /unlock --------
@@ -1690,6 +1897,13 @@ async def on_chat_keeper_command(message: Message, config: Config, db: Database)
         await message.answer(
             f"🔓 <b>Chat ochildi</b> · 👮 {admin_link}",
             parse_mode="HTML",
+        )
+        await send_group_log(
+            message.bot,
+            db,
+            message.chat,
+            "🔓 Chat ochildi",
+            f"👮 Admin: {_actor_tag(message.from_user)}",
         )
         return
 
@@ -1709,6 +1923,13 @@ async def on_chat_keeper_command(message: Message, config: Config, db: Database)
             await message.answer(
                 f"📢 <b>{ch_title}</b> [<code>{reply_ch.id}</code>] bandan chiqarildi 🔓",
                 parse_mode="HTML",
+            )
+            await send_group_log(
+                message.bot,
+                db,
+                message.chat,
+                "🔓 Kanal bandan chiqarildi",
+                f"👮 Admin: {_actor_tag(message.from_user)}\n📢 Kanal: <b>{ch_title}</b> [<code>{reply_ch.id}</code>]",
             )
             return
         targets_ub, not_found_ub, _ = await _resolve_targets(message, db, args)
@@ -1744,6 +1965,13 @@ async def on_chat_keeper_command(message: Message, config: Config, db: Database)
             f"{', '.join(done_links)} bandan chiqarildi 🔓{nf_note}",
             parse_mode="HTML",
         )
+        await send_group_log(
+            message.bot,
+            db,
+            message.chat,
+            "🔓 Bandan chiqarildi",
+            f"👮 Admin: {_actor_tag(message.from_user)}\n🎯 Nishon: {', '.join(done_links)}",
+        )
         return
 
     # -------- .unmute / /unmute --------
@@ -1774,6 +2002,13 @@ async def on_chat_keeper_command(message: Message, config: Config, db: Database)
             f"{', '.join(done_links)} mute holatidan chiqarildi 🔊{nf_note}",
             parse_mode="HTML",
         )
+        await send_group_log(
+            message.bot,
+            db,
+            message.chat,
+            "🔊 Mutedan chiqarildi",
+            f"👮 Admin: {_actor_tag(message.from_user)}\n🎯 Nishon: {', '.join(done_links)}",
+        )
         return
 
     # -------- .unwarn / /unwarn --------
@@ -1788,9 +2023,17 @@ async def on_chat_keeper_command(message: Message, config: Config, db: Database)
         if len(targets_uw) == 1:
             uid, uname, uhandle = targets_uw[0]
             new_count = await db.remove_warn(message.chat.id, uid)
+            u_tag = _user_tag_id(uid, uname, uhandle)
             await message.answer(
-                f"{_user_tag_id(uid, uname, uhandle)} ogohlantirishi olindi ({new_count}/{MAX_WARNS}) ↩️",
+                f"{u_tag} ogohlantirishi olindi ({new_count}/{MAX_WARNS}) ↩️",
                 parse_mode="HTML",
+            )
+            await send_group_log(
+                message.bot,
+                db,
+                message.chat,
+                "↩️ Warn olindi",
+                f"👮 Admin: {_actor_tag(message.from_user)}\n🎯 Nishon: {u_tag} ({new_count}/{MAX_WARNS})",
             )
             return
         parts_out: List[str] = []
@@ -1801,6 +2044,13 @@ async def on_chat_keeper_command(message: Message, config: Config, db: Database)
         await message.answer(
             "↩️ <b>Ogohlantirish olindi</b>\n" + "\n".join(parts_out) + nf_note,
             parse_mode="HTML",
+        )
+        await send_group_log(
+            message.bot,
+            db,
+            message.chat,
+            "↩️ Warnlar olindi",
+            f"👮 Admin: {_actor_tag(message.from_user)}\n" + "\n".join(parts_out),
         )
         return
 
@@ -1840,6 +2090,18 @@ async def on_chat_keeper_command(message: Message, config: Config, db: Database)
                 text=notice,
                 parse_mode="HTML",
             )
+        target_str = (
+            _user_tag_id(replied_user.id, replied_user.full_name, replied_user.username)
+            if replied_user
+            else "Xabar"
+        )
+        await send_group_log(
+            message.bot,
+            db,
+            message.chat,
+            "🗑️ Xabar o'chirildi",
+            f"👮 Admin: {_actor_tag(message.from_user)}\n🎯 Nishon: {target_str}{_reason_line(reason)}",
+        )
         return
 
     # -------- Channel Sender Ban: when replying to a channel post (bans ALL channels of that user!) --------
@@ -1877,6 +2139,13 @@ async def on_chat_keeper_command(message: Message, config: Config, db: Database)
                 ),
                 parse_mode="HTML",
                 reply_markup=_cancel_action_kb("unbanch", message.chat.id, reply_ch.id),
+            )
+            await send_group_log(
+                message.bot,
+                db,
+                message.chat,
+                "🚫 Kanal ban qilindi",
+                f"👮 Admin: {_actor_tag(message.from_user)}\n📢 Kanal: <b>{ch_title}</b> [<code>{reply_ch.id}</code>]{_reason_line(reason)}",
             )
             return
         if "warn" in actions:
@@ -2111,6 +2380,13 @@ async def on_chat_keeper_command(message: Message, config: Config, db: Database)
                             ),
                             parse_mode="HTML",
                         )
+                    await send_group_log(
+                        message.bot,
+                        db,
+                        message.chat,
+                        "⚠️ 3/3 Ogohlantirish" + (" + Auto-mute 🔇" if was_auto_muted else ""),
+                        f"👮 Admin: {_actor_tag(message.from_user)}\n🎯 Nishon: {user_tag}{_reason_line(reason)}",
+                    )
                     return
                 await message.bot.send_message(
                     chat_id=message.chat.id,
@@ -2120,6 +2396,13 @@ async def on_chat_keeper_command(message: Message, config: Config, db: Database)
                     ),
                     parse_mode="HTML",
                     reply_markup=_cancel_action_kb("unwarn", message.chat.id, uid),
+                )
+                await send_group_log(
+                    message.bot,
+                    db,
+                    message.chat,
+                    "⚠️ Ogohlantirish (Warn)",
+                    f"👮 Admin: {_actor_tag(message.from_user)}\n🎯 Nishon: {user_tag} ({w_cnt}/{MAX_WARNS}){_reason_line(reason)}",
                 )
                 return
 
@@ -2137,6 +2420,13 @@ async def on_chat_keeper_command(message: Message, config: Config, db: Database)
                 ),
                 parse_mode="HTML",
                 reply_markup=markup,
+            )
+            await send_group_log(
+                message.bot,
+                db,
+                message.chat,
+                "⚠️ Ommaviy ogohlantirish",
+                f"👮 Admin: {_actor_tag(message.from_user)}\n" + "\n".join(warned_lines) + _reason_line(reason),
             )
             return
 
@@ -2157,6 +2447,13 @@ async def on_chat_keeper_command(message: Message, config: Config, db: Database)
                 parse_mode="HTML",
                 reply_markup=_bulk_cancel_kb("unmute", message.chat.id, muted_ids),
             )
+            await send_group_log(
+                message.bot,
+                db,
+                message.chat,
+                "🔇 Mute qilindi",
+                f"👮 Admin: {_actor_tag(message.from_user)}\n🎯 Nishon: {', '.join(muted_tags)}{until_line}{_reason_line(reason)}",
+            )
             return
 
         if only == "ban":
@@ -2175,6 +2472,13 @@ async def on_chat_keeper_command(message: Message, config: Config, db: Database)
                 parse_mode="HTML",
                 reply_markup=_bulk_cancel_kb("unban", message.chat.id, banned_ids),
             )
+            await send_group_log(
+                message.bot,
+                db,
+                message.chat,
+                "🚫 Ban qilindi",
+                f"👮 Admin: {_actor_tag(message.from_user)}\n🎯 Nishon: {', '.join(banned_tags)}{_reason_line(reason)}",
+            )
             return
 
         if only == "kick":
@@ -2191,6 +2495,13 @@ async def on_chat_keeper_command(message: Message, config: Config, db: Database)
                 chat_id=message.chat.id,
                 text=body,
                 parse_mode="HTML",
+            )
+            await send_group_log(
+                message.bot,
+                db,
+                message.chat,
+                "👢 Guruhdan chiqarildi (Kick)",
+                f"👮 Admin: {_actor_tag(message.from_user)}\n🎯 Nishon: {', '.join(kicked_tags)}{_reason_line(reason)}",
             )
             return
 
@@ -2265,6 +2576,13 @@ async def on_chat_keeper_command(message: Message, config: Config, db: Database)
         parse_mode="HTML",
         reply_markup=markup,
     )
+    await send_group_log(
+        message.bot,
+        db,
+        message.chat,
+        "⚡ Jazo qo'llandi (Kombo)",
+        f"👮 Admin: {_actor_tag(message.from_user)}\n{body}",
+    )
 
 
 @router.callback_query(F.data.startswith("ck:"))
@@ -2326,6 +2644,13 @@ async def cb_chat_keeper_undo(cb: CallbackQuery, config: Config, db: Database) -
                 )
             except TelegramAPIError:
                 pass
+            await send_group_log(
+                cb.bot,
+                db,
+                cb.message.chat,
+                "🔊 Mute bekor qilindi (Tugma)",
+                f"👮 Admin: {_actor_tag(cb.from_user)}\n🆔 Nishon ID: <code>{target_id}</code>",
+            )
         await cb.answer("✅ Mute bekor qilindi")
         return
 
@@ -2342,6 +2667,13 @@ async def cb_chat_keeper_undo(cb: CallbackQuery, config: Config, db: Database) -
                 )
             except TelegramAPIError:
                 pass
+            await send_group_log(
+                cb.bot,
+                db,
+                cb.message.chat,
+                "↩️ Warn bekor qilindi (Tugma)",
+                f"👮 Admin: {_actor_tag(cb.from_user)}\n🆔 Nishon ID: <code>{target_id}</code> ({new_count}/{MAX_WARNS})",
+            )
         await cb.answer(f"✅ Warn bekor qilindi ({new_count}/{MAX_WARNS})")
         return
 
@@ -2367,6 +2699,13 @@ async def cb_chat_keeper_undo(cb: CallbackQuery, config: Config, db: Database) -
                 )
             except TelegramAPIError:
                 pass
+            await send_group_log(
+                cb.bot,
+                db,
+                cb.message.chat,
+                "🔓 Ban bekor qilindi (Tugma)",
+                f"👮 Admin: {_actor_tag(cb.from_user)}\n🆔 Nishon ID: <code>{target_id}</code>",
+            )
         await cb.answer("✅ Ban bekor qilindi")
         return
 
@@ -2391,6 +2730,13 @@ async def cb_chat_keeper_undo(cb: CallbackQuery, config: Config, db: Database) -
                 )
             except TelegramAPIError:
                 pass
+            await send_group_log(
+                cb.bot,
+                db,
+                cb.message.chat,
+                "🔓 Kanal bani bekor qilindi (Tugma)",
+                f"👮 Admin: {_actor_tag(cb.from_user)}\n📢 Kanal ID: <code>{target_id}</code>",
+            )
         await cb.answer("✅ Kanal bani bekor qilindi")
         return
 
@@ -2469,4 +2815,11 @@ async def cb_chat_keeper_bulk_undo(cb: CallbackQuery, config: Config, db: Databa
             )
         except TelegramAPIError:
             pass
+        await send_group_log(
+            cb.bot,
+            db,
+            cb.message.chat,
+            f"↩️ {done_lbl} bekor qilindi (Tugma)",
+            f"👮 Admin: {_actor_tag(cb.from_user)}\n🎯 IDlar: {', '.join(f'<code>{x}</code>' for x in target_ids)}",
+        )
     await cb.answer("✅ Bekor qilindi")

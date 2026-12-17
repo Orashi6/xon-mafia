@@ -78,6 +78,7 @@ async def set_bot_commands(bot: Bot, admin_ids: set[int]) -> None:
         BotCommand(command="unpara", description="Paradan ajralish"),
         BotCommand(command="info", description="Foydalanuvchi ma'lumotlari"),
         BotCommand(command="keeper", description="Chat Keeper buyruqlari"),
+        BotCommand(command="setlog", description="Guruh log kanalini ulash"),
         BotCommand(command="setnight", description="Guruh tun rasmini o'rnatish"),
         BotCommand(command="setday", description="Guruh kun rasmini o'rnatish"),
         BotCommand(command="rules", description="O'yin qoidalari"),
@@ -157,6 +158,7 @@ async def run() -> None:
         token=config.bot_token,
         default=DefaultBotProperties(parse_mode=ParseMode.HTML),
     )
+    db.set_log_bot(bot)
     game_manager = GameManager(bot=bot, db=db, config=config)
     await game_manager.init_bot_info()
 
