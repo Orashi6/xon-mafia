@@ -12,14 +12,12 @@ from aiogram.client.default import DefaultBotProperties
 from aiogram.dispatcher.event.bases import UNHANDLED
 from aiogram.enums import ParseMode
 from aiogram.exceptions import TelegramAPIError
-from aiogram.types import BotCommand, BotCommandScopeChat, CallbackQuery, ErrorEvent, InlineQuery
+from aiogram.types import BotCommand, BotCommandScopeChat, CallbackQuery, ErrorEvent
 
 ALLOWED_UPDATES = [
     "message",
     "edited_message",
     "callback_query",
-    "inline_query",
-    "chosen_inline_result",
     "pre_checkout_query",
     "my_chat_member",
     "chat_member",
@@ -33,7 +31,6 @@ from bot.handlers import (
     characters_router,
     chat_keeper_router,
     clans_router,
-    community_router,
     extras_router,
     game_actions_router,
     game_group_router,
@@ -80,13 +77,6 @@ async def set_bot_commands(bot: Bot, admin_ids: set[int]) -> None:
         BotCommand(command="mypara", description="Mening param"),
         BotCommand(command="unpara", description="Paradan ajralish"),
         BotCommand(command="info", description="Foydalanuvchi ma'lumotlari"),
-        BotCommand(command="tools", description="Hamma uchun qulayliklar (Whisper, AFK, Faollik)"),
-        BotCommand(command="activ", description="Guruhning eng faol a'zolari"),
-        BotCommand(command="reptop", description="Eng obro'li a'zolar (Karma)"),
-        BotCommand(command="afk", description="Band holatga o'tish (AFK)"),
-        BotCommand(command="eslat", description="Vaqtli eslatma (/eslat 15m matn)"),
-        BotCommand(command="tanla", description="Variantlardan adolatli tanlash"),
-        BotCommand(command="notes", description="Guruh qaydlari (#nom)"),
         BotCommand(command="keeper", description="Chat Keeper buyruqlari"),
         BotCommand(command="setnight", description="Guruh tun rasmini o'rnatish"),
         BotCommand(command="setday", description="Guruh kun rasmini o'rnatish"),
@@ -196,13 +186,7 @@ async def run() -> None:
             return res
         return await handler(event, data)
 
-    async def _trace_inline_outer(handler, event, data):
-        if isinstance(event, InlineQuery):
-            logging.info("INLINE in: user=%s query=%r", event.from_user.id, event.query)
-        return await handler(event, data)
-
     dp.callback_query.outer_middleware(_trace_cb_outer)
-    dp.inline_query.outer_middleware(_trace_inline_outer)
 
     @dp.error()
     async def on_dispatcher_error(event: ErrorEvent) -> None:
@@ -223,7 +207,6 @@ async def run() -> None:
     dp.include_router(private_router)
     dp.include_router(shop_router)
     dp.include_router(chat_keeper_router)
-    dp.include_router(community_router)
     dp.include_router(game_actions_router)
     dp.include_router(game_group_router)
 

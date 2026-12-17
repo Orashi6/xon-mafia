@@ -624,7 +624,6 @@ def build_user_info_text(
     games_played: int = 0,
     wins: int = 0,
     kills: int = 0,
-    karma: int = 0,
 ) -> str:
     lines = [
         f"🆔 ID: <code>{user_id}</code> #id{user_id}",
@@ -637,8 +636,6 @@ def build_user_info_text(
     if tag_val:
         lines.append(f"🏷 Teg: <b>{escape(tag_val)}</b>")
     lines.append(f"❕ Ogohlantirish: <b>{warns_count}/{MAX_WARNS}</b>")
-    if karma > 0:
-        lines.append(f"⭐ Obro': <b>{karma}</b>")
     joined_fmt = _fmt_uz_dt(joined_at)
     if joined_fmt:
         lines.append(f"⤵️ Qo'shilish: <b>{joined_fmt}</b>")
@@ -733,7 +730,6 @@ async def _handle_info(message: Message, db: Database, args: str) -> None:
         pair,
         target_is_moder,
         saved_tag,
-        user_karma,
     ) = await asyncio.gather(
         db.get_user(target_uid),
         db.get_group_member_record(message.chat.id, target_uid),
@@ -743,7 +739,6 @@ async def _handle_info(message: Message, db: Database, args: str) -> None:
         db.get_user_pair(target_uid),
         db.is_group_moder(message.chat.id, target_uid),
         db.get_group_member_tag(message.chat.id, target_uid),
-        db.get_group_karma(message.chat.id, target_uid),
     )
 
     chat_status: Optional[str] = None
@@ -809,7 +804,6 @@ async def _handle_info(message: Message, db: Database, args: str) -> None:
         games_played=games,
         wins=wins,
         kills=kills,
-        karma=user_karma,
     )
     await message.answer(text, parse_mode="HTML")
 
