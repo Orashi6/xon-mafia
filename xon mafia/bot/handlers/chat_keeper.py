@@ -7,11 +7,12 @@ import re
 import secrets
 import time
 from html import escape
-from typing import Dict, List, Optional, Set, Tuple
+from typing import Dict, List, Optional, Set, Tuple, Union
 
 from aiogram import F, Router
 from aiogram.exceptions import TelegramAPIError
 from aiogram.filters import Command, CommandObject
+from aiogram.methods import TelegramMethod
 from aiogram.types import (
     CallbackQuery,
     ChatPermissions,
@@ -22,8 +23,64 @@ from aiogram.types import (
 
 from bot.config import Config
 from bot.database import Database
+from bot.models.extras import get_league_for_rating
 
 router = Router(name="chat_keeper")
+
+
+class SetChatMemberTag(TelegramMethod[bool]):
+    """Telegram Bot API 9.5+ setChatMemberTag: sets a member tag WITHOUT promoting to admin."""
+
+    __returning__ = bool
+    __api_method__ = "setChatMemberTag"
+
+    chat_id: Union[int, str]
+    user_id: int
+    tag: str = ""
+
+
+async def _apply_member_tag(bot, chat_id: int, user_id: int, tag: str) -> bool:
+    """Try setting a native non-admin member tag via Telegram Bot API setChatMemberTag."""
+    if bot is None:
+        return False
+    clean_tag = (tag or "").strip()[:16]
+    try:
+        if hasattr(bot, "set_chat_member_tag"):
+            await bot.set_chat_member_tag(chat_id=chat_id, user_id=user_id, tag=clean_tag)
+            return True
+        if callable(bot):
+            await bot(SetChatMemberTag(chat_id=chat_id, user_id=user_id, tag=clean_tag))
+            return True
+    except (TelegramAPIError, TypeError):
+        return False
+    return False
+
+
+@dataclass(frozen=True)
+class AdminRights:
+    """Mirrors a user's actual Telegram administrator permissions in a group."""
+
+    is_owner: bool = False
+    can_delete_messages: bool = False
+    can_restrict_members: bool = False
+    can_pin_messages: bool = False
+    can_promote_members: bool = False
+    can_change_info: bool = False
+    can_manage_tags: bool = False
+    custom_title: Optional[str] = None
+    full_name: str = ""
+    username: Optional[str] = None
+
+
+_FULL_ADMIN_RIGHTS = AdminRights(
+    is_owner=True,
+    can_delete_messages=True,
+    can_restrict_members=True,
+    can_pin_messages=True,
+    can_promote_members=True,
+    can_change_info=True,
+    can_manage_tags=True,
+)
 
 MAX_WARNS = 3
 MAX_BULK_TARGETS = 25
@@ -69,12 +126,15 @@ ACTION_TOKEN_MAP: Dict[str, Tuple[str, ...]] = {
 }
 
 DOT_CMD_RE = re.compile(
-    r"^[./](mute|unmute|ban|multiban|mban|unban|kick|del|delete|delwarn|dwarn|dw|dm|delmute|dmute|db|delban|dban|dk|delkick|dkick|wm|warnmute|dwm|delwarnmute|dwb|delwarnban|warn|unwarn|warns|lock|unlock|moder|unmoder|moders|pin|unpin|tag|admin|promote|unadmin|demote|info)(?:@[a-zA-Z0-9_]+)?(?:\s+(.*))?$",
+    r"^[./](mute|unmute|ban|multiban|mban|unban|kick|del|delete|delwarn|dwarn|dw|dm|delmute|dmute|db|delban|dban|dk|delkick|dkick|wm|warnmute|dwm|delwarnmute|dwb|delwarnban|warn|unwarn|warns|lock|unlock|moder|unmoder|moders|pin|unpin|tag|untag|admin|promote|unadmin|demote|info|id|admins|ping|grules|qoida|rules|setrules|setqoida|delrules|report|stats|keeper|khelp)(?:@[a-zA-Z0-9_]+)?(?:\s+(.*))?$",
     re.IGNORECASE | re.DOTALL,
 )
 USERNAME_TOKEN_RE = re.compile(r"^@[a-zA-Z0-9_]{3,32}$")
 # Bounded store for bulk undo buttons: token -> (action, chat_id, [user_ids])
 _bulk_undo_store: Dict[str, Tuple[str, int, List[int]]] = {}
+# Anti-spam cooldown for .report / @admin: chat_id -> monotonic timestamp
+_report_cooldown: Dict[int, float] = {}
+REPORT_COOLDOWN_SECONDS = 60.0
 DURATION_RE = re.compile(
     r"^(\d+)\s*(s|sek|soniya|m|min|daq|daqiqa|h|soat|d|k|kun|w|hafta)$",
     re.IGNORECASE,
@@ -89,8 +149,16 @@ class KeeperCombo:
     reason: str = ""
 
 
+def _is_channel_id_token(tok: str) -> bool:
+    return tok.startswith("-100") and tok[1:].isdigit() and len(tok) >= 10
+
+
 def _is_target_token(tok: str) -> bool:
-    return bool(USERNAME_TOKEN_RE.match(tok)) or (tok.isdigit() and len(tok) >= 5)
+    return (
+        bool(USERNAME_TOKEN_RE.match(tok))
+        or (tok.isdigit() and len(tok) >= 5)
+        or _is_channel_id_token(tok)
+    )
 
 
 def parse_keeper_combo(cmd: str, args: str) -> Optional[KeeperCombo]:
@@ -184,6 +252,9 @@ def _is_keeper_message(message: Message) -> bool:
         first_tok = args.split()[0] if args else ""
         if first_tok and _is_target_token(first_tok):
             return True
+        return False
+    # Keep '/rules' free for private.py's Mafia game rules; '.rules', '.grules', '/grules', '.qoida', '/qoida' are Chat Keeper!
+    if cmd == "rules" and raw.startswith("/"):
         return False
     return True
 
@@ -289,6 +360,7 @@ def _cancel_action_kb(action: str, chat_id: int, target_id: int) -> InlineKeyboa
         "unmute": "🔊 Bekor qilish",
         "unwarn": "↩️ Bekor qilish",
         "unban": "🔓 Bekor qilish",
+        "unbanch": "🔓 Bekor qilish",
     }
     return InlineKeyboardMarkup(
         inline_keyboard=[
@@ -375,8 +447,28 @@ def _strip_clicked_button(
     return InlineKeyboardMarkup(inline_keyboard=new_rows) if new_rows else None
 
 
+def _get_reply_channel(message: Message):
+    """Return sender_chat if the replied message was posted on behalf of a channel (not this group)."""
+    rm = message.reply_to_message
+    if rm is None:
+        return None
+    sc = getattr(rm, "sender_chat", None)
+    if sc is not None and getattr(sc, "id", None) != message.chat.id:
+        return sc
+    return None
+
+
+def _msg_jump_url(chat_id: int, message_id: int, chat_username: Optional[str] = None) -> str:
+    if chat_username:
+        return f"https://t.me/{chat_username}/{message_id}"
+    raw_id = str(chat_id)
+    if raw_id.startswith("-100"):
+        return f"https://t.me/c/{raw_id[4:]}/{message_id}"
+    return ""
+
+
 def extract_target_tokens(args_str: str) -> Tuple[List[str], str]:
-    """Split leading @username and numeric Telegram user_id (>=5 digits) tokens from remaining args.
+    """Split leading @username, numeric user_id (>=5 digits), or channel_id (-100...) tokens from remaining args.
 
     Supports space or comma separators (e.g. '@ali, @vali 123456789 15m spam').
     Returns (target_tokens, remaining_args_string).
@@ -395,14 +487,7 @@ def extract_target_tokens(args_str: str) -> Tuple[List[str], str]:
         if not sub_tokens:
             idx += 1
             continue
-        all_match = True
-        for st in sub_tokens:
-            is_user = bool(USERNAME_TOKEN_RE.match(st))
-            is_uid = st.isdigit() and len(st) >= 5
-            if not (is_user or is_uid):
-                all_match = False
-                break
-        if all_match:
+        if all(_is_target_token(st) for st in sub_tokens):
             for st in sub_tokens:
                 if len(targets) < MAX_BULK_TARGETS:
                     targets.append(st)
@@ -440,10 +525,13 @@ async def _resolve_targets(
             if ent.type == "text_mention" and ent.user is not None and not ent.user.is_bot:
                 _add(ent.user.id, ent.user.full_name, ent.user.username)
 
-    # 2. Extract leading @username / numeric user_id tokens from args
+    # 2. Extract leading @username / numeric user_id / channel_id tokens from args
     tokens, rest = extract_target_tokens(args)
+    admins_map: Optional[Dict[int, AdminRights]] = None
     for tok in tokens:
-        if tok.isdigit():
+        if _is_channel_id_token(tok):
+            _add(int(tok), tok, None)
+        elif tok.isdigit():
             uid = int(tok)
             prof = await db.get_user(uid)
             if prof is not None:
@@ -463,10 +551,28 @@ async def _resolve_targets(
                 if gm_hit is not None:
                     _add(gm_hit[0], gm_hit[1], tok.lstrip("@"))
                 else:
-                    unresolved.append(tok)
+                    # Fallback: check cached group administrators by username
+                    if admins_map is None and message.chat.type in ("group", "supergroup"):
+                        admins_map = await _get_chat_admins_map(message.bot, message.chat.id)
+                    want_u = tok.lstrip("@").lower()
+                    matched_adm = None
+                    if admins_map:
+                        for a_uid, a_rights in admins_map.items():
+                            if a_rights.username and a_rights.username.lstrip("@").lower() == want_u:
+                                matched_adm = (a_uid, a_rights.full_name or tok, a_rights.username)
+                                break
+                    if matched_adm is not None:
+                        _add(*matched_adm)
+                    else:
+                        unresolved.append(tok)
 
     # 3. Include replied user if reply exists and either no tokens were provided or reply should be included
-    if allow_reply and message.reply_to_message and message.reply_to_message.from_user:
+    if (
+        allow_reply
+        and message.reply_to_message
+        and message.reply_to_message.from_user
+        and _get_reply_channel(message) is None
+    ):
         tu = message.reply_to_message.from_user
         if not tokens and not resolved:
             _add(tu.id, tu.full_name, tu.username)
@@ -518,6 +624,7 @@ def build_user_info_text(
     games_played: int = 0,
     wins: int = 0,
     kills: int = 0,
+    karma: int = 0,
 ) -> str:
     lines = [
         f"🆔 ID: <code>{user_id}</code> #id{user_id}",
@@ -530,6 +637,8 @@ def build_user_info_text(
     if tag_val:
         lines.append(f"🏷 Teg: <b>{escape(tag_val)}</b>")
     lines.append(f"❕ Ogohlantirish: <b>{warns_count}/{MAX_WARNS}</b>")
+    if karma > 0:
+        lines.append(f"⭐ Obro': <b>{karma}</b>")
     joined_fmt = _fmt_uz_dt(joined_at)
     if joined_fmt:
         lines.append(f"⤵️ Qo'shilish: <b>{joined_fmt}</b>")
@@ -545,6 +654,30 @@ def build_user_info_text(
 
 async def _handle_info(message: Message, db: Database, args: str) -> None:
     if message.from_user is None or message.bot is None:
+        return
+
+    is_group = message.chat.type in ("group", "supergroup")
+    if is_group and not message.from_user.is_bot and message.sender_chat is None:
+        await db.record_group_member(
+            message.chat.id,
+            message.from_user.id,
+            message.from_user.full_name,
+            message.from_user.username,
+        )
+
+    # If replying to a channel message (and no explicit args), show channel info cleanly!
+    reply_ch = _get_reply_channel(message) if not args else None
+    if reply_ch is not None:
+        ch_title = getattr(reply_ch, "title", None) or "Kanal"
+        ch_user = getattr(reply_ch, "username", None)
+        ch_lines = [
+            f"🆔 Kanal ID: <code>{reply_ch.id}</code>",
+            f"📢 Nomi: <b>{escape(ch_title)}</b>",
+        ]
+        if ch_user:
+            ch_lines.append(f"🌐 Username: @{escape(ch_user.lstrip('@'))}")
+        ch_lines.append("👀 Holat: <b>Kanal nomidan yozilgan</b>")
+        await message.answer("\n".join(ch_lines), parse_mode="HTML")
         return
 
     target_uid: Optional[int] = None
@@ -570,14 +703,14 @@ async def _handle_info(message: Message, db: Database, args: str) -> None:
             if found is not None:
                 target_uid, target_name, target_username = found.user_id, found.full_name, found.username
             else:
-                gm_hit = await db.find_group_member(message.chat.id, ref)
+                gm_hit = await db.find_group_member(message.chat.id, ref) if is_group else None
                 if gm_hit is not None:
                     target_uid, target_name, target_username = gm_hit[0], gm_hit[1], ref.lstrip("@")
                 elif ref.isdigit():
                     target_uid, target_name = int(ref), ref
                 else:
                     await message.answer(
-                        "❌ Foydalanuvchi topilmadi. Xabariga reply qilib <code>.info</code> yozing.",
+                        "❌ Foydalanuvchi topilmadi. Xabariga reply qilib <code>.info</code> yozing yoki <code>.info ID</code> kiriting.",
                         parse_mode="HTML",
                     )
                     return
@@ -599,6 +732,8 @@ async def _handle_info(message: Message, db: Database, args: str) -> None:
         clan,
         pair,
         target_is_moder,
+        saved_tag,
+        user_karma,
     ) = await asyncio.gather(
         db.get_user(target_uid),
         db.get_group_member_record(message.chat.id, target_uid),
@@ -607,28 +742,31 @@ async def _handle_info(message: Message, db: Database, args: str) -> None:
         db.get_user_clan(target_uid),
         db.get_user_pair(target_uid),
         db.is_group_moder(message.chat.id, target_uid),
+        db.get_group_member_tag(message.chat.id, target_uid),
+        db.get_group_karma(message.chat.id, target_uid),
     )
 
     chat_status: Optional[str] = None
     custom_title: Optional[str] = None
     is_muted = False
     mute_until: Optional[object] = None
-    try:
-        cm = await message.bot.get_chat_member(message.chat.id, target_uid)
-        chat_status = cm.status
-        custom_title = getattr(cm, "custom_title", None)
-        if cm.status == "restricted":
-            is_muted = not bool(getattr(cm, "can_send_messages", True))
-            mute_until = getattr(cm, "until_date", None)
-        if cm.user:
-            if cm.user.full_name:
-                target_name = cm.user.full_name
-            if cm.user.username:
-                target_username = cm.user.username
-            if cm.user.language_code and not target_lang:
-                target_lang = cm.user.language_code
-    except TelegramAPIError:
-        pass
+    if is_group:
+        try:
+            cm = await message.bot.get_chat_member(message.chat.id, target_uid)
+            chat_status = cm.status
+            custom_title = getattr(cm, "custom_title", None) or getattr(cm, "tag", None)
+            if cm.status == "restricted":
+                is_muted = not bool(getattr(cm, "can_send_messages", True))
+                mute_until = getattr(cm, "until_date", None)
+            if cm.user:
+                if cm.user.full_name:
+                    target_name = cm.user.full_name
+                if cm.user.username:
+                    target_username = cm.user.username
+                if cm.user.language_code and not target_lang:
+                    target_lang = cm.user.language_code
+        except TelegramAPIError:
+            pass
 
     if user_prof:
         if not target_name or target_name.isdigit():
@@ -650,7 +788,7 @@ async def _handle_info(message: Message, db: Database, args: str) -> None:
         is_moder=target_is_moder,
         is_muted=is_muted,
         until_date=mute_until,
-    )
+    ) if is_group else "Foydalanuvchi"
     clan_lbl = f"[{clan.tag}] {clan.name}" if clan else None
     games = g_stats["games_played"] if (g_stats and g_stats["games_played"] > 0) else (user_prof.games_played if user_prof else 0)
     wins = g_stats["wins"] if (g_stats and g_stats["games_played"] > 0) else (user_prof.wins if user_prof else 0)
@@ -661,7 +799,7 @@ async def _handle_info(message: Message, db: Database, args: str) -> None:
         full_name=target_name or str(target_uid),
         username=target_username,
         status_label=status_lbl,
-        custom_title=custom_title,
+        custom_title=custom_title or saved_tag,
         warns_count=warns_cnt,
         joined_at=joined_iso,
         lang_code=target_lang,
@@ -671,16 +809,28 @@ async def _handle_info(message: Message, db: Database, args: str) -> None:
         games_played=games,
         wins=wins,
         kills=kills,
+        karma=user_karma,
     )
     await message.answer(text, parse_mode="HTML")
 
 
 @router.message(
-    F.chat.type.in_({"group", "supergroup"}),
+    F.chat.type.in_({"group", "supergroup", "private"}),
     Command("info"),
 )
 async def cmd_slash_info(message: Message, command: CommandObject, db: Database) -> None:
     await _handle_info(message, db, (command.args or "").strip())
+
+
+@router.message(
+    F.chat.type == "private",
+    F.text.regexp(r"^[./]info(?:\s+(.*))?$", flags=re.IGNORECASE | re.DOTALL),
+)
+async def cmd_private_dot_info(message: Message, db: Database) -> None:
+    raw = (message.text or "").strip()
+    parts = raw.split(maxsplit=1)
+    args = parts[1].strip() if len(parts) > 1 else ""
+    await _handle_info(message, db, args)
 
 
 def parse_mute_duration(token: str) -> Optional[Tuple[Optional[int], str]]:
@@ -744,40 +894,167 @@ def parse_mute_args(args_str: str) -> Tuple[Optional[int], str, str]:
     return 3600, "1 soat", text
 
 
-_group_admins_cache: Dict[int, Tuple[Set[int], float]] = {}
+_group_admins_cache: Dict[int, Tuple[Dict[int, AdminRights], float]] = {}
 _ADMIN_CACHE_TTL = 60.0
 _cached_bot_id: Optional[int] = None
 
 
-async def _get_chat_admin_ids(bot, chat_id: int) -> Set[int]:
+def _member_to_admin_rights(member) -> AdminRights:
+    user = getattr(member, "user", None)
+    fname = getattr(user, "full_name", "") or ""
+    uname = getattr(user, "username", None)
+    status = getattr(member, "status", None)
+    title = getattr(member, "custom_title", None)
+    if status == "creator" or status is None:
+        return AdminRights(
+            is_owner=(status == "creator"),
+            can_delete_messages=True,
+            can_restrict_members=True,
+            can_pin_messages=True,
+            can_promote_members=True,
+            can_change_info=True,
+            can_manage_tags=True,
+            custom_title=title,
+            full_name=fname,
+            username=uname,
+        )
+    can_promote = bool(getattr(member, "can_promote_members", False))
+    return AdminRights(
+        is_owner=False,
+        can_delete_messages=bool(getattr(member, "can_delete_messages", False)),
+        can_restrict_members=bool(getattr(member, "can_restrict_members", False)),
+        can_pin_messages=bool(getattr(member, "can_pin_messages", False)),
+        can_promote_members=can_promote,
+        can_change_info=bool(getattr(member, "can_change_info", False)),
+        can_manage_tags=bool(getattr(member, "can_manage_tags", False)) or can_promote,
+        custom_title=title,
+        full_name=fname,
+        username=uname,
+    )
+
+
+async def _get_chat_admins_map(bot, chat_id: int) -> Dict[int, AdminRights]:
     if bot is None:
-        return set()
+        return {}
     now = time.monotonic()
     cached = _group_admins_cache.get(chat_id)
     if cached is not None and cached[1] > now:
         return cached[0]
     try:
         admins = await bot.get_chat_administrators(chat_id)
-        admin_ids = {m.user.id for m in admins}
+        rights_map: Dict[int, AdminRights] = {
+            m.user.id: _member_to_admin_rights(m)
+            for m in admins
+            if getattr(m, "user", None) is not None
+        }
         if len(_group_admins_cache) > 500:
             _group_admins_cache.clear()
-        _group_admins_cache[chat_id] = (admin_ids, now + _ADMIN_CACHE_TTL)
-        return admin_ids
+        _group_admins_cache[chat_id] = (rights_map, now + _ADMIN_CACHE_TTL)
+        return rights_map
     except TelegramAPIError:
-        return set()
+        return {}
+
+
+async def _get_chat_admin_ids(bot, chat_id: int) -> Set[int]:
+    return set((await _get_chat_admins_map(bot, chat_id)).keys())
 
 
 async def _get_group_admin_ids(message: Message) -> Set[int]:
     return await _get_chat_admin_ids(message.bot, message.chat.id)
 
 
-async def _is_group_admin(message: Message, user_id: int, config: Config) -> bool:
-    if message.sender_chat is not None and message.sender_chat.id == message.chat.id:
-        return True
+async def _get_actor_rights(
+    bot,
+    chat_id: int,
+    user_id: int,
+    config: Config,
+    *,
+    sender_chat_id: Optional[int] = None,
+) -> Optional[AdminRights]:
+    if sender_chat_id is not None and sender_chat_id == chat_id:
+        return _FULL_ADMIN_RIGHTS
     if user_id in config.admin_ids:
-        return True
-    admin_ids = await _get_group_admin_ids(message)
-    return user_id in admin_ids
+        return _FULL_ADMIN_RIGHTS
+    admins_map = await _get_chat_admins_map(bot, chat_id)
+    return admins_map.get(user_id)
+
+
+def _check_keeper_permission(
+    rights: Optional[AdminRights],
+    is_moder: bool,
+    *,
+    cmd: str,
+    combo: Optional[KeeperCombo],
+) -> Tuple[bool, str]:
+    """Verify exact Telegram administrator rights (or bot moderator rights) for a command/combo."""
+    if rights is None and not is_moder:
+        return False, ""
+
+    # 1. Composable moderation actions (del / warn / mute / ban / kick)
+    if combo is not None:
+        if rights is None:
+            # Moderator: allowed up to del/warn/mute only
+            if combo.actions.issubset(MODER_ALLOWED_ACTIONS):
+                return True, ""
+            return False, "❌ Faqat <b>guruh adminlari</b> uchun."
+        if "del" in combo.actions and not rights.can_delete_messages:
+            return False, "❌ Sizda guruhda <b>xabarlarni o'chirish</b> huquqi yo'q."
+        if combo.actions & {"warn", "mute", "ban", "kick"} and not rights.can_restrict_members:
+            return False, "❌ Sizda guruhda <b>foydalanuvchilarni cheklash (mute/warn/ban)</b> huquqi yo'q."
+        return True, ""
+
+    # 2. Pin / Unpin
+    if cmd in ("pin", "unpin"):
+        if rights is not None:
+            return (True, "") if rights.can_pin_messages else (False, "❌ Sizda guruhda <b>xabarlarni mahkamlash (pin)</b> huquqi yo'q.")
+        return (True, "") if is_moder else (False, "❌ Faqat <b>guruh adminlari</b> uchun.")
+
+    # 3. Unwarn / Unmute (admin with can_restrict_members OR moder)
+    if cmd in ("unwarn", "unmute"):
+        if rights is not None:
+            return (True, "") if rights.can_restrict_members else (False, "❌ Sizda guruhda <b>foydalanuvchilarni cheklash</b> huquqi yo'q.")
+        return (True, "") if is_moder else (False, "❌ Faqat <b>guruh adminlari</b> uchun.")
+
+    # 4. Unban / Lock / Unlock (admin with can_restrict_members)
+    if cmd in ("unban", "lock", "unlock"):
+        if rights is None:
+            return False, "❌ Faqat <b>guruh adminlari</b> uchun."
+        return (True, "") if rights.can_restrict_members else (False, "❌ Sizda guruhda <b>foydalanuvchilarni cheklash / ban</b> huquqi yo'q.")
+
+    # 5. Admin / Unadmin / Moder / Unmoder (admin with can_promote_members)
+    if cmd in ("admin", "promote", "unadmin", "demote", "moder", "unmoder"):
+        if rights is None:
+            return False, "❌ Faqat <b>guruh adminlari</b> uchun."
+        return (True, "") if rights.can_promote_members else (False, "❌ Sizda guruhda <b>admin qo'shish</b> huquqi yo'q.")
+
+    # 6. Tag / Untag (admin with can_manage_tags or can_promote_members)
+    if cmd in ("tag", "untag"):
+        if rights is None:
+            return False, "❌ Faqat <b>guruh adminlari</b> uchun."
+        if rights.can_manage_tags or rights.can_promote_members:
+            return True, ""
+        return False, "❌ Sizda guruhda <b>teg o'rnatish</b> huquqi yo'q."
+
+    # 7. Group Rules editing (admin with can_change_info or owner)
+    if cmd in ("setrules", "setqoida", "delrules"):
+        if rights is None:
+            return False, "❌ Faqat <b>guruh adminlari</b> uchun."
+        if rights.can_change_info or rights.is_owner:
+            return True, ""
+        return False, "❌ Sizda guruh <b>ma'lumotlarini o'zgartirish</b> huquqi yo'q."
+
+    return False, "❌ Ruxsat yo'q."
+
+
+async def _is_group_admin(message: Message, user_id: int, config: Config) -> bool:
+    rights = await _get_actor_rights(
+        message.bot,
+        message.chat.id,
+        user_id,
+        config,
+        sender_chat_id=message.sender_chat.id if message.sender_chat else None,
+    )
+    return rights is not None
 
 
 async def _is_target_protected(message: Message, target_id: int) -> bool:
@@ -795,6 +1072,84 @@ async def _is_target_protected(message: Message, target_id: int) -> bool:
     return target_id in admin_ids
 
 
+async def _handle_report(message: Message, db: Database, reason: str) -> None:
+    if message.from_user is None or message.bot is None:
+        return
+    if message.reply_to_message is None:
+        await message.answer(
+            "ℹ️ Shikoyat qilinayotgan xabarga reply qilib <code>/report [sabab]</code> yoki <code>@admin</code> yozing.",
+            parse_mode="HTML",
+        )
+        return
+    now = time.monotonic()
+    last = _report_cooldown.get(message.chat.id)
+    if last is not None and (now - last) < REPORT_COOLDOWN_SECONDS:
+        wait = int(REPORT_COOLDOWN_SECONDS - (now - last)) + 1
+        await message.answer(f"⏳ Biroz kuting ({wait}s) — shikoyat yaqinda yuborildi.")
+        return
+    if len(_report_cooldown) > 500:
+        _report_cooldown.clear()
+    _report_cooldown[message.chat.id] = now
+
+    admins_map = await _get_chat_admins_map(message.bot, message.chat.id)
+    moders = await db.list_group_moders(message.chat.id)
+    staff_mentions: List[str] = []
+    seen_staff: Set[int] = set()
+    for uid, r in admins_map.items():
+        if uid not in seen_staff and uid != message.from_user.id:
+            seen_staff.add(uid)
+            # Invisible zero-width ping so admins get notified without visual clutter
+            staff_mentions.append(f'<a href="tg://user?id={uid}">\u2060</a>')
+    for uid, _ in moders:
+        if uid not in seen_staff and uid != message.from_user.id:
+            seen_staff.add(uid)
+            staff_mentions.append(f'<a href="tg://user?id={uid}">\u2060</a>')
+
+    reporter_link = _profile_link(message.from_user.id, message.from_user.full_name)
+    reply_ch = _get_reply_channel(message)
+    if reply_ch is not None:
+        accused = f"📢 <b>{escape(getattr(reply_ch, 'title', None) or 'Kanal')}</b>"
+    elif message.reply_to_message.from_user is not None:
+        ru = message.reply_to_message.from_user
+        accused = _profile_link(ru.id, ru.full_name)
+    else:
+        accused = "Noma'lum"
+
+    jump = _msg_jump_url(
+        message.chat.id,
+        message.reply_to_message.message_id,
+        getattr(message.chat, "username", None),
+    )
+    jump_kb = (
+        InlineKeyboardMarkup(
+            inline_keyboard=[[InlineKeyboardButton(text="🔗 Xabarga o'tish", url=jump)]]
+        )
+        if jump
+        else None
+    )
+    pings = "".join(staff_mentions[:15])
+    await message.answer(
+        f"🚨 <b>Adminlarga shikoyat yuborildi</b>{pings}\n"
+        f"👤 Shikoyatchi: {reporter_link}\n"
+        f"🎯 Shikoyat qilingan: {accused}"
+        f"{_reason_line(reason)}",
+        parse_mode="HTML",
+        reply_markup=jump_kb,
+    )
+
+
+@router.message(
+    F.chat.type.in_({"group", "supergroup"}),
+    F.text.regexp(r"^@admins?(?:\s+(.*))?$", flags=re.IGNORECASE | re.DOTALL),
+)
+async def on_at_admin_report(message: Message, db: Database) -> None:
+    if not message.text:
+        return
+    parts = message.text.strip().split(maxsplit=1)
+    reason = parts[1].strip() if len(parts) > 1 else ""
+    await _handle_report(message, db, reason)
+
+
 @router.message(
     F.chat.type.in_({"group", "supergroup"}),
     _is_keeper_message,
@@ -810,9 +1165,170 @@ async def on_chat_keeper_command(message: Message, config: Config, db: Database)
     cmd = match.group(1).lower()
     args = (match.group(2) or "").strip()
 
-    # -------- .info / /info (available to any group member: reply / @username / user_id / self) --------
+    # -------- .info / /info (available to any group member: reply / @username / user_id / self / channel) --------
     if cmd == "info":
         await _handle_info(message, db, args)
+        return
+
+    # -------- .id / /id (available to any group member) --------
+    if cmd == "id":
+        reply_ch = _get_reply_channel(message) if not args else None
+        if reply_ch is not None:
+            ch_title = getattr(reply_ch, "title", None) or "Kanal"
+            await message.answer(
+                f"📢 <b>{escape(ch_title)}</b>\n"
+                f"🆔 Kanal ID: <code>{reply_ch.id}</code>\n"
+                f"💬 Guruh ID: <code>{message.chat.id}</code>",
+                parse_mode="HTML",
+            )
+            return
+        if args:
+            resolved_id, _, _ = await _resolve_targets(message, db, args, allow_reply=False)
+            if resolved_id:
+                t_uid, t_name, t_un = resolved_id[0]
+            else:
+                await message.answer("❌ Foydalanuvchi topilmadi.")
+                return
+        elif message.reply_to_message and message.reply_to_message.from_user:
+            ru = message.reply_to_message.from_user
+            t_uid, t_name, t_un = ru.id, ru.full_name, ru.username
+        else:
+            fu = message.from_user
+            t_uid, t_name, t_un = fu.id, fu.full_name, fu.username
+        lines = [
+            f"👤 {_user_tag_id(t_uid, t_name, t_un)}",
+            f"💬 Guruh ID: <code>{message.chat.id}</code>",
+        ]
+        if message.reply_to_message is not None:
+            lines.append(f"✉️ Xabar ID: <code>{message.reply_to_message.message_id}</code>")
+        await message.answer("\n".join(lines), parse_mode="HTML")
+        return
+
+    # -------- .ping / /ping (available to any group member) --------
+    if cmd == "ping":
+        t0 = time.perf_counter()
+        sent = await message.answer("🏓 <b>Pong!</b>", parse_mode="HTML")
+        ms = int((time.perf_counter() - t0) * 1000)
+        if sent is not None and hasattr(sent, "edit_text"):
+            try:
+                await sent.edit_text(f"🏓 <b>Pong!</b> · <code>{ms} ms</code>", parse_mode="HTML")
+            except TelegramAPIError:
+                pass
+        return
+
+    # -------- .admins / /admins (available to any group member, no ping spam) --------
+    if cmd == "admins":
+        admins_map = await _get_chat_admins_map(message.bot, message.chat.id)
+        moders = await db.list_group_moders(message.chat.id)
+        lines = ["👮 <b>Guruh ma'muriyati</b>"]
+        owners = [(uid, r) for uid, r in admins_map.items() if r.is_owner]
+        regular_admins = [(uid, r) for uid, r in admins_map.items() if not r.is_owner]
+        for uid, r in owners:
+            name = escape(r.full_name or str(uid))
+            title = f" — <i>{escape(r.custom_title)}</i>" if r.custom_title else ""
+            lines.append(f"👑 <b>{name}</b>{title}")
+        for uid, r in regular_admins:
+            name = escape(r.full_name or str(uid))
+            title = f" — <i>{escape(r.custom_title)}</i>" if r.custom_title else ""
+            lines.append(f"👮 {name}{title}")
+        if moders:
+            lines.append("")
+            lines.append("🛡️ <b>Bot moderatorlari:</b>")
+            for uid, uname in moders:
+                lines.append(f"• {escape(uname)}")
+        if len(lines) == 1:
+            lines.append("<i>Ro'yxatni olish imkoni bo'lmadi.</i>")
+        await message.answer("\n".join(lines), parse_mode="HTML")
+        return
+
+    # -------- .grules / /grules / .qoida / /qoida / .rules (available to any group member) --------
+    if cmd in ("grules", "qoida", "rules"):
+        rules_text = await db.get_group_rules(message.chat.id)
+        if not rules_text:
+            await message.answer(
+                "📜 Guruh qoidalari hali o'rnatilmagan.\n"
+                "<i>Adminlar: <code>/setrules matn</code> · Mafia qoidalari: <code>/rules</code></i>",
+                parse_mode="HTML",
+            )
+            return
+        await message.answer(
+            f"📜 <b>Guruh qoidalari</b>\n\n{escape(rules_text)}",
+            parse_mode="HTML",
+        )
+        return
+
+    # -------- .report / /report [sabab] (available to any group member) --------
+    if cmd == "report":
+        await _handle_report(message, db, args)
+        return
+
+    # -------- .stats / /stats (available to any group member) --------
+    if cmd == "stats":
+        if args:
+            res_s, _, _ = await _resolve_targets(message, db, args, allow_reply=False)
+            if not res_s:
+                await message.answer("❌ Foydalanuvchi topilmadi.")
+                return
+            s_uid, s_name, _ = res_s[0]
+        elif message.reply_to_message and message.reply_to_message.from_user and _get_reply_channel(message) is None:
+            ru = message.reply_to_message.from_user
+            s_uid, s_name = ru.id, ru.full_name
+        else:
+            s_uid, s_name = message.from_user.id, message.from_user.full_name
+
+        prof, g_stats, clan, pair = await asyncio.gather(
+            db.get_user(s_uid),
+            db.get_group_user_stats(message.chat.id, s_uid),
+            db.get_user_clan(s_uid),
+            db.get_user_pair(s_uid),
+        )
+        g_games = g_stats["games_played"] if g_stats else 0
+        g_wins = g_stats["wins"] if g_stats else 0
+        g_kills = g_stats["kills"] if g_stats else 0
+        t_games = prof.games_played if prof else g_games
+        t_wins = prof.wins if prof else g_wins
+        t_kills = prof.kills if prof else g_kills
+        wr = int(round((t_wins / t_games) * 100)) if t_games > 0 else 0
+        rating = prof.rating if prof else 1000
+        league = get_league_for_rating(rating)
+        lines = [
+            f"📊 <b>Statistika</b> · {_profile_link(s_uid, prof.full_name if prof else s_name)}",
+            f"🏅 Liga: <b>{league.label}</b> ({rating} ELO)",
+            f"🎭 Umumiy: <b>{t_games}</b> o'yin · 🏆 <b>{t_wins}</b> ({wr}%) · 🔪 <b>{t_kills}</b>",
+        ]
+        if g_games > 0:
+            lines.append(f"💬 Shu guruhda: <b>{g_games}</b> o'yin · 🏆 <b>{g_wins}</b> · 🔪 <b>{g_kills}</b>")
+        if clan:
+            lines.append(f"🏰 Klan: <b>[{escape(clan.tag)}] {escape(clan.name)}</b>")
+        if pair:
+            lines.append(f"❤️ Para: {_profile_link(pair[0], pair[1])}")
+        await message.answer("\n".join(lines), parse_mode="HTML")
+        return
+
+    # -------- .keeper / /keeper / .khelp (available to any group member) --------
+    if cmd in ("keeper", "khelp"):
+        await message.answer(
+            "🛡️ <b>Chat Keeper buyruqlari</b> (<code>/</code> yoki <code>.</code>)\n\n"
+            "<b>👥 Hamma a'zolar uchun:</b>\n"
+            "• <code>/info</code> [@user/id/reply] — foydalanuvchi ma'lumotlari\n"
+            "• <code>/id</code> [@user/reply] — Telegram ID va guruh ID\n"
+            "• <code>/stats</code> [@user/reply] — Mafia statistikasi va liga\n"
+            "• <code>/admins</code> · <code>/moders</code> — adminlar va moderatorlar\n"
+            "• <code>/warns</code> — ogohlantirishlar soni\n"
+            "• <code>/qoida</code> (<code>/grules</code>) — guruh qoidalari\n"
+            "• <code>/report</code> (yoki <code>@admin</code> reply) — adminlarga shikoyat\n"
+            "• <code>/ping</code> — bot tezligi\n\n"
+            "<b>👮 Admin va moderatorlar (huquqiga qarab):</b>\n"
+            "• <code>/del</code> · <code>/warn</code> · <code>/mute</code> · <code>/kick</code> · <code>/ban</code>\n"
+            "• Kombinatsiya: <code>/del warn mute 15m spam</code> (istalgan tartib)\n"
+            "• Kanaldan yozganga reply + <code>/ban</code> — barcha kanallari bloklanadi\n"
+            "• <code>/unwarn</code> · <code>/unmute</code> · <code>/unban</code>\n"
+            "• <code>/pin</code> [loud] · <code>/unpin</code> [all]\n"
+            "• <code>/tag Unvon</code> · <code>/untag</code> (admin qilmasdan teg!)\n"
+            "• <code>/admin</code> · <code>/unadmin</code> · <code>/moder</code> · <code>/unmoder</code>\n"
+            "• <code>/lock</code> · <code>/unlock</code> · <code>/setrules</code> · <code>/delrules</code>",
+            parse_mode="HTML",
+        )
         return
 
     # -------- .warns / /warns (available to any group member) --------
@@ -841,25 +1357,41 @@ async def on_chat_keeper_command(message: Message, config: Config, db: Database)
         await message.answer("\n".join(lines), parse_mode="HTML")
         return
 
-    is_admin = await _is_group_admin(message, message.from_user.id, config)
+    rights = await _get_actor_rights(
+        message.bot,
+        message.chat.id,
+        message.from_user.id,
+        config,
+        sender_chat_id=message.sender_chat.id if message.sender_chat else None,
+    )
+    is_admin = rights is not None
     is_moder = False if is_admin else await db.is_group_moder(message.chat.id, message.from_user.id)
 
     if not is_admin and not is_moder:
         return
 
     combo = parse_keeper_combo(cmd, args)
-    if combo is not None:
-        if not is_admin and not combo.actions.issubset(MODER_ALLOWED_ACTIONS):
+    allowed, deny_reason = _check_keeper_permission(rights, is_moder, cmd=cmd, combo=combo)
+    if not allowed:
+        if deny_reason:
+            await message.answer(deny_reason, parse_mode="HTML")
+        return
+
+    # -------- .setrules / /setrules / .setqoida / .delrules (admin with can_change_info) --------
+    if cmd in ("setrules", "setqoida"):
+        if not args:
             await message.answer(
-                "❌ Faqat <b>guruh adminlari</b> uchun.",
+                "ℹ️ Misol: <code>/setrules 1. Hurmat saqlang\n2. Reklama taqiqlangan</code>",
                 parse_mode="HTML",
             )
             return
-    elif not is_admin and cmd not in (MODER_ALLOWED_CMDS | MODER_EXTRA_CMDS):
-        await message.answer(
-            "❌ Faqat <b>guruh adminlari</b> uchun.",
-            parse_mode="HTML",
-        )
+        await db.set_group_rules(message.chat.id, args)
+        await message.answer("📜 Guruh qoidalari saqlandi! Ko'rish uchun: <code>/qoida</code>", parse_mode="HTML")
+        return
+
+    if cmd == "delrules":
+        await db.set_group_rules(message.chat.id, "")
+        await message.answer("🗑️ Guruh qoidalari o'chirildi.")
         return
 
     # -------- .pin / /pin [loud|ovozli] (admin & moder) --------
@@ -993,52 +1525,99 @@ async def on_chat_keeper_command(message: Message, config: Config, db: Database)
         )
         return
 
-    # -------- .tag / /tag [target] <unvon> (admin only) --------
+    # -------- .tag / /tag [target] <unvon> (ONLY sets tag — NEVER promotes to admin!) --------
     if cmd == "tag":
         targets_t, not_found_t, title_raw = await _resolve_targets(message, db, args)
         custom_title = title_raw.strip()[:16]
         if not targets_t or not custom_title:
             await message.answer(
-                "ℹ️ Reply qilib <code>/tag Unvon</code> yoki <code>/tag @user Unvon</code> yozing (maks. 16 belgi).",
+                "ℹ️ Reply qilib <code>/tag Unvon</code> yoki <code>/tag @user Unvon</code> yozing (maks. 16 belgi).\n"
+                "<i>Olib tashlash: <code>/untag</code></i>",
                 parse_mode="HTML",
             )
             return
+        clearing = custom_title.lower() in ("-", "clear", "off", "ochir", "olib")
+        final_tag = "" if clearing else custom_title
         tagged_list: List[str] = []
+        bot_only_note = False
         for uid, uname, uhandle in targets_t:
-            ok = False
+            cm_status = None
             try:
-                await message.bot.set_chat_administrator_custom_title(
-                    chat_id=message.chat.id,
-                    user_id=uid,
-                    custom_title=custom_title,
-                )
-                ok = True
+                cm = await message.bot.get_chat_member(message.chat.id, uid)
+                cm_status = getattr(cm, "status", None)
             except TelegramAPIError:
-                # User may not be an administrator yet — grant minimal title-eligible status and retry
+                pass
+
+            if cm_status == "administrator":
                 try:
-                    await message.bot.promote_chat_member(
-                        chat_id=message.chat.id,
-                        user_id=uid,
-                        can_manage_chat=True,
-                        can_invite_users=True,
-                    )
                     await message.bot.set_chat_administrator_custom_title(
                         chat_id=message.chat.id,
                         user_id=uid,
-                        custom_title=custom_title,
+                        custom_title=final_tag,
                     )
-                    _invalidate_admin_cache(message.chat.id)
-                    ok = True
+                except TelegramAPIError:
+                    bot_only_note = True
+                await db.set_group_member_tag(message.chat.id, uid, final_tag)
+                tagged_list.append(_user_tag_id(uid, uname, uhandle))
+            else:
+                # Non-admin member: use Telegram native setChatMemberTag — NEVER promote_chat_member!
+                native_ok = await _apply_member_tag(message.bot, message.chat.id, uid, final_tag)
+                if not native_ok:
+                    bot_only_note = True
+                await db.set_group_member_tag(message.chat.id, uid, final_tag)
+                tagged_list.append(_user_tag_id(uid, uname, uhandle))
+
+        nf_note = f"\n<i>Topilmadi: {', '.join(escape(x) for x in not_found_t)}</i>" if not_found_t else ""
+        if clearing:
+            await message.answer(
+                f"🏷 {', '.join(tagged_list)} tegi olib tashlandi.{nf_note}",
+                parse_mode="HTML",
+            )
+        else:
+            extra_hint = (
+                "\n<i>Telegram chat yonida ko'rinishi uchun botga «Teglarni boshqarish» huquqini bering.</i>"
+                if bot_only_note
+                else ""
+            )
+            await message.answer(
+                f"🏷 {', '.join(tagged_list)} tegi o'rnatildi: <b>{escape(final_tag)}</b>{extra_hint}{nf_note}",
+                parse_mode="HTML",
+            )
+        return
+
+    # -------- .untag / /untag [target] --------
+    if cmd == "untag":
+        targets_ut, not_found_ut, _ = await _resolve_targets(message, db, args)
+        if not targets_ut:
+            await message.answer(
+                "ℹ️ Reply qilib <code>/untag</code> yoki <code>/untag @user / id</code> yozing.",
+                parse_mode="HTML",
+            )
+            return
+        cleared_list: List[str] = []
+        for uid, uname, uhandle in targets_ut:
+            cm_status = None
+            try:
+                cm = await message.bot.get_chat_member(message.chat.id, uid)
+                cm_status = getattr(cm, "status", None)
+            except TelegramAPIError:
+                pass
+            if cm_status == "administrator":
+                try:
+                    await message.bot.set_chat_administrator_custom_title(
+                        chat_id=message.chat.id,
+                        user_id=uid,
+                        custom_title="",
+                    )
                 except TelegramAPIError:
                     pass
-            if ok:
-                tagged_list.append(_user_tag_id(uid, uname, uhandle))
-        if not tagged_list:
-            await message.answer("❌ Teg o'rnatib bo'lmadi (botga «Admin qo'shish» huquqi kerak; egaga teg qo'yib bo'lmaydi).")
-            return
-        nf_note = f"\n<i>Topilmadi: {', '.join(escape(x) for x in not_found_t)}</i>" if not_found_t else ""
+            else:
+                await _apply_member_tag(message.bot, message.chat.id, uid, "")
+            await db.set_group_member_tag(message.chat.id, uid, "")
+            cleared_list.append(_user_tag_id(uid, uname, uhandle))
+        nf_note = f"\n<i>Topilmadi: {', '.join(escape(x) for x in not_found_ut)}</i>" if not_found_ut else ""
         await message.answer(
-            f"🏷 {', '.join(tagged_list)} tegi o'rnatildi: <b>{escape(custom_title)}</b>{nf_note}",
+            f"🏷 {', '.join(cleared_list)} tegi olib tashlandi.{nf_note}",
             parse_mode="HTML",
         )
         return
@@ -1120,8 +1699,24 @@ async def on_chat_keeper_command(message: Message, config: Config, db: Database)
         )
         return
 
-    # -------- .unban / /unban --------
+    # -------- .unban / /unban (supports users AND channels via reply or -100... ID) --------
     if cmd == "unban":
+        reply_ch = _get_reply_channel(message)
+        if reply_ch is not None and not args:
+            try:
+                await message.bot.unban_chat_sender_chat(
+                    chat_id=message.chat.id,
+                    sender_chat_id=reply_ch.id,
+                )
+            except TelegramAPIError:
+                await message.answer("❌ Kanalni bandan chiqarib bo'lmadi.")
+                return
+            ch_title = escape(getattr(reply_ch, "title", None) or "Kanal")
+            await message.answer(
+                f"📢 <b>{ch_title}</b> [<code>{reply_ch.id}</code>] bandan chiqarildi 🔓",
+                parse_mode="HTML",
+            )
+            return
         targets_ub, not_found_ub, _ = await _resolve_targets(message, db, args)
         if not targets_ub:
             await message.answer(
@@ -1132,12 +1727,19 @@ async def on_chat_keeper_command(message: Message, config: Config, db: Database)
         done_links: List[str] = []
         for uid, uname, uhandle in targets_ub:
             try:
-                await message.bot.unban_chat_member(
-                    chat_id=message.chat.id,
-                    user_id=uid,
-                    only_if_banned=True,
-                )
-                done_links.append(_user_tag_id(uid, uname, uhandle))
+                if uid < 0:
+                    await message.bot.unban_chat_sender_chat(
+                        chat_id=message.chat.id,
+                        sender_chat_id=uid,
+                    )
+                    done_links.append(f"📢 [<code>{uid}</code>]")
+                else:
+                    await message.bot.unban_chat_member(
+                        chat_id=message.chat.id,
+                        user_id=uid,
+                        only_if_banned=True,
+                    )
+                    done_links.append(_user_tag_id(uid, uname, uhandle))
             except TelegramAPIError:
                 pass
         if not done_links:
@@ -1246,6 +1848,51 @@ async def on_chat_keeper_command(message: Message, config: Config, db: Database)
             )
         return
 
+    # -------- Channel Sender Ban: when replying to a channel post (bans ALL channels of that user!) --------
+    reply_ch = _get_reply_channel(message)
+    if reply_ch is not None and not combo.target_tokens:
+        if "del" in actions and message.reply_to_message is not None:
+            try:
+                await message.reply_to_message.delete()
+            except TelegramAPIError:
+                pass
+            try:
+                await message.delete()
+            except TelegramAPIError:
+                pass
+        if actions & {"ban", "mute", "kick"}:
+            try:
+                await message.bot.ban_chat_sender_chat(
+                    chat_id=message.chat.id,
+                    sender_chat_id=reply_ch.id,
+                )
+            except TelegramAPIError:
+                await message.bot.send_message(
+                    message.chat.id,
+                    "❌ Kanalni ban qilish uchun botga «Foydalanuvchilarni ban qilish» huquqi kerak.",
+                )
+                return
+            ch_title = escape(getattr(reply_ch, "title", None) or "Kanal")
+            del_p = "🗑️ " if "del" in actions else ""
+            await message.bot.send_message(
+                chat_id=message.chat.id,
+                text=(
+                    f"{del_p}📢 <b>{ch_title}</b> [<code>{reply_ch.id}</code>] ban qilindi 🚫\n"
+                    "<i>Endi bu foydalanuvchi guruhda boshqa kanal nomidan ham yoza olmaydi.</i>"
+                    f"{_reason_line(reason)}"
+                ),
+                parse_mode="HTML",
+                reply_markup=_cancel_action_kb("unbanch", message.chat.id, reply_ch.id),
+            )
+            return
+        if "warn" in actions:
+            await message.bot.send_message(
+                message.chat.id,
+                "ℹ️ Kanal nomidan yozilgan xabarga warn emas, <code>/ban</code> yoki <code>/del ban</code> bering — barcha kanallari bloklanadi.",
+                parse_mode="HTML",
+            )
+            return
+
     # Resolve targets from combo.target_tokens + text_mention + reply_to_message
     targets, not_found, _ = await _resolve_targets(
         message,
@@ -1261,10 +1908,43 @@ async def on_chat_keeper_command(message: Message, config: Config, db: Database)
         )
         return
 
+    # Separate negative channel IDs (-100...) from human users when banning by ID
+    channel_targets = [(uid, uname) for uid, uname, _ in targets if uid < 0]
+    user_targets = [(uid, uname, uhandle) for uid, uname, uhandle in targets if uid > 0]
+    if channel_targets and not user_targets and ("ban" in actions or "kick" in actions or "mute" in actions):
+        if "del" in actions and message.reply_to_message is not None:
+            try:
+                await message.reply_to_message.delete()
+            except TelegramAPIError:
+                pass
+        banned_chs: List[Tuple[int, str]] = []
+        for ch_id, ch_lbl in channel_targets:
+            try:
+                await message.bot.ban_chat_sender_chat(chat_id=message.chat.id, sender_chat_id=ch_id)
+                banned_chs.append((ch_id, ch_lbl))
+            except TelegramAPIError:
+                pass
+        if not banned_chs:
+            await message.answer("❌ Kanalni ban qilib bo'lmadi.")
+            return
+        ch_list = ", ".join(f"📢 [<code>{cid}</code>]" for cid, _ in banned_chs)
+        kb = _cancel_action_kb("unbanch", message.chat.id, banned_chs[0][0]) if len(banned_chs) == 1 else None
+        await message.bot.send_message(
+            chat_id=message.chat.id,
+            text=(
+                f"{ch_list} ban qilindi 🚫\n"
+                "<i>Endi bu foydalanuvchi guruhda boshqa kanal nomidan ham yoza olmaydi.</i>"
+                f"{_reason_line(reason)}"
+            ),
+            parse_mode="HTML",
+            reply_markup=kb,
+        )
+        return
+
     # Filter out protected targets (admins, bot, and moders when actor is moder)
     actionable: List[Tuple[int, str, Optional[str]]] = []
     skipped_protected: List[str] = []
-    for uid, uname, uhandle in targets:
+    for uid, uname, uhandle in user_targets:
         if await _is_target_protected(message, uid):
             skipped_protected.append(uname)
             continue
@@ -1608,19 +2288,25 @@ async def cb_chat_keeper_undo(cb: CallbackQuery, config: Config, db: Database) -
         await cb.answer()
         return
 
-    is_admin = (
-        cb.from_user.id in config.admin_ids
-        or cb.from_user.id in await _get_chat_admin_ids(cb.bot, chat_id)
-    )
+    rights = await _get_actor_rights(cb.bot, chat_id, cb.from_user.id, config)
+    is_admin = rights is not None
     is_moder = False if is_admin else await db.is_group_moder(chat_id, cb.from_user.id)
 
-    if action == "unban":
+    if action in ("unban", "unbanch"):
         if not is_admin:
             await cb.answer("❌ Banni faqat guruh adminlari bekor qila oladi!", show_alert=True)
             return
-    elif not is_admin and not is_moder:
-        await cb.answer("❌ Faqat admin yoki moderator bekor qila oladi!", show_alert=True)
-        return
+        if not rights.can_restrict_members:
+            await cb.answer("❌ Sizda guruhda ban/cheklash huquqi yo'q!", show_alert=True)
+            return
+    else:
+        if is_admin:
+            if not rights.can_restrict_members:
+                await cb.answer("❌ Sizda guruhda cheklash huquqi yo'q!", show_alert=True)
+                return
+        elif not is_moder:
+            await cb.answer("❌ Faqat admin yoki moderator bekor qila oladi!", show_alert=True)
+            return
 
     admin_link = _profile_link(cb.from_user.id, cb.from_user.full_name)
 
@@ -1690,6 +2376,30 @@ async def cb_chat_keeper_undo(cb: CallbackQuery, config: Config, db: Database) -
         await cb.answer("✅ Ban bekor qilindi")
         return
 
+    if action == "unbanch":
+        try:
+            await cb.bot.unban_chat_sender_chat(
+                chat_id=chat_id,
+                sender_chat_id=target_id,
+            )
+        except TelegramAPIError:
+            await cb.answer("❌ Kanalni bandan chiqarib bo'lmadi.", show_alert=True)
+            return
+
+        if cb.message is not None:
+            base_text = cb.message.html_text or ""
+            next_kb = _strip_clicked_button(cb.message.reply_markup, cb.data or "")
+            try:
+                await cb.message.edit_text(
+                    f"{base_text}\n✅ <i>Kanal bani bekor qilindi · {admin_link}</i>",
+                    parse_mode="HTML",
+                    reply_markup=next_kb,
+                )
+            except TelegramAPIError:
+                pass
+        await cb.answer("✅ Kanal bani bekor qilindi")
+        return
+
     await cb.answer()
 
 
@@ -1707,19 +2417,25 @@ async def cb_chat_keeper_bulk_undo(cb: CallbackQuery, config: Config, db: Databa
         return
 
     action, chat_id, target_ids = entry
-    is_admin = (
-        cb.from_user.id in config.admin_ids
-        or cb.from_user.id in await _get_chat_admin_ids(cb.bot, chat_id)
-    )
+    rights = await _get_actor_rights(cb.bot, chat_id, cb.from_user.id, config)
+    is_admin = rights is not None
     is_moder = False if is_admin else await db.is_group_moder(chat_id, cb.from_user.id)
 
     if action == "unban":
         if not is_admin:
             await cb.answer("❌ Banni faqat guruh adminlari bekor qila oladi!", show_alert=True)
             return
-    elif not is_admin and not is_moder:
-        await cb.answer("❌ Faqat admin yoki moderator bekor qila oladi!", show_alert=True)
-        return
+        if not rights.can_restrict_members:
+            await cb.answer("❌ Sizda guruhda ban/cheklash huquqi yo'q!", show_alert=True)
+            return
+    else:
+        if is_admin:
+            if not rights.can_restrict_members:
+                await cb.answer("❌ Sizda guruhda cheklash huquqi yo'q!", show_alert=True)
+                return
+        elif not is_moder:
+            await cb.answer("❌ Faqat admin yoki moderator bekor qila oladi!", show_alert=True)
+            return
 
     _bulk_undo_store.pop(token, None)
     admin_link = _profile_link(cb.from_user.id, cb.from_user.full_name)

@@ -4,6 +4,7 @@ import datetime as dt
 import json
 import logging
 import random
+import re
 import ssl
 import time
 from contextlib import asynccontextmanager
@@ -476,6 +477,53 @@ POSTGRES_SCHEMA_STATEMENTS = [
     )
     """,
     """
+    CREATE TABLE IF NOT EXISTS group_member_tags (
+        chat_id BIGINT NOT NULL,
+        user_id BIGINT NOT NULL,
+        tag TEXT NOT NULL,
+        updated_at TEXT NOT NULL,
+        PRIMARY KEY (chat_id, user_id)
+    )
+    """,
+    """
+    CREATE TABLE IF NOT EXISTS group_rules (
+        chat_id BIGINT PRIMARY KEY,
+        rules_text TEXT NOT NULL,
+        updated_at TEXT NOT NULL
+    )
+    """,
+    """
+    CREATE TABLE IF NOT EXISTS group_activity (
+        chat_id BIGINT NOT NULL,
+        user_id BIGINT NOT NULL,
+        full_name TEXT NOT NULL,
+        total_messages INTEGER NOT NULL DEFAULT 0,
+        day_key TEXT NOT NULL DEFAULT '',
+        day_messages INTEGER NOT NULL DEFAULT 0,
+        karma INTEGER NOT NULL DEFAULT 0,
+        last_msg_at TEXT NOT NULL,
+        PRIMARY KEY (chat_id, user_id)
+    )
+    """,
+    """
+    CREATE TABLE IF NOT EXISTS user_afk (
+        user_id BIGINT PRIMARY KEY,
+        full_name TEXT NOT NULL,
+        reason TEXT NOT NULL DEFAULT '',
+        since_ts BIGINT NOT NULL
+    )
+    """,
+    """
+    CREATE TABLE IF NOT EXISTS group_notes (
+        chat_id BIGINT NOT NULL,
+        note_key TEXT NOT NULL,
+        content TEXT NOT NULL,
+        updated_by BIGINT NOT NULL DEFAULT 0,
+        updated_at TEXT NOT NULL,
+        PRIMARY KEY (chat_id, note_key)
+    )
+    """,
+    """
     CREATE TABLE IF NOT EXISTS clans (
         id BIGSERIAL PRIMARY KEY,
         name TEXT NOT NULL UNIQUE,
@@ -751,6 +799,48 @@ CREATE TABLE IF NOT EXISTS group_moderators (
     added_by INTEGER NOT NULL DEFAULT 0,
     created_at TEXT NOT NULL,
     PRIMARY KEY (chat_id, user_id)
+);
+
+CREATE TABLE IF NOT EXISTS group_member_tags (
+    chat_id INTEGER NOT NULL,
+    user_id INTEGER NOT NULL,
+    tag TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    PRIMARY KEY (chat_id, user_id)
+);
+
+CREATE TABLE IF NOT EXISTS group_rules (
+    chat_id INTEGER PRIMARY KEY,
+    rules_text TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS group_activity (
+    chat_id INTEGER NOT NULL,
+    user_id INTEGER NOT NULL,
+    full_name TEXT NOT NULL,
+    total_messages INTEGER NOT NULL DEFAULT 0,
+    day_key TEXT NOT NULL DEFAULT '',
+    day_messages INTEGER NOT NULL DEFAULT 0,
+    karma INTEGER NOT NULL DEFAULT 0,
+    last_msg_at TEXT NOT NULL,
+    PRIMARY KEY (chat_id, user_id)
+);
+
+CREATE TABLE IF NOT EXISTS user_afk (
+    user_id INTEGER PRIMARY KEY,
+    full_name TEXT NOT NULL,
+    reason TEXT NOT NULL DEFAULT '',
+    since_ts INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS group_notes (
+    chat_id INTEGER NOT NULL,
+    note_key TEXT NOT NULL,
+    content TEXT NOT NULL,
+    updated_by INTEGER NOT NULL DEFAULT 0,
+    updated_at TEXT NOT NULL,
+    PRIMARY KEY (chat_id, note_key)
 );
 
 CREATE TABLE IF NOT EXISTS clans (
@@ -1251,6 +1341,15 @@ class Database:
         async with self._session() as s:
             row = await s.fetchone("SELECT * FROM users WHERE LOWER(username) = ?", clean)
             return self._row_to_profile(row) if row else None
+
+    async def find_user(self, ref: str) -> Optional[UserProfile]:
+        """Find a user by numeric user_id or @username."""
+        clean = (ref or "").strip()
+        if not clean:
+            return None
+        if clean.isdigit():
+            return await self.get_user(int(clean))
+        return await self.find_user_by_username(clean)
 
     async def add_balance(
         self,
@@ -3523,6 +3622,326 @@ class Database:
                 chat_id,
             )
         return [(int(r["user_id"]), str(r["full_name"])) for r in rows]
+
+    # ---------------- GROUP MEMBER TAGS & GROUP RULES ----------------
+
+    async def set_group_member_tag(self, chat_id: int, user_id: int, tag: str) -> None:
+        clean = (tag or "").strip()[:16]
+        async with self._session(write=True) as s:
+            if not clean:
+                await s.execute(
+                    "DELETE FROM group_member_tags WHERE chat_id = ? AND user_id = ?",
+                    chat_id,
+                    user_id,
+                )
+            else:
+                await s.execute(
+                    """
+                    INSERT INTO group_member_tags (chat_id, user_id, tag, updated_at)
+                    VALUES (?, ?, ?, ?)
+                    ON CONFLICT(chat_id, user_id) DO UPDATE SET
+                        tag = EXCLUDED.tag,
+                        updated_at = EXCLUDED.updated_at
+                    """,
+                    chat_id,
+                    user_id,
+                    clean,
+                    self._now_iso(),
+                )
+
+    async def get_group_member_tag(self, chat_id: int, user_id: int) -> Optional[str]:
+        async with self._session() as s:
+            row = await s.fetchone(
+                "SELECT tag FROM group_member_tags WHERE chat_id = ? AND user_id = ?",
+                chat_id,
+                user_id,
+            )
+        return str(row["tag"]) if row and row.get("tag") else None
+
+    async def set_group_rules(self, chat_id: int, rules_text: str) -> None:
+        clean = (rules_text or "").strip()[:3000]
+        async with self._session(write=True) as s:
+            if not clean:
+                await s.execute("DELETE FROM group_rules WHERE chat_id = ?", chat_id)
+            else:
+                await s.execute(
+                    """
+                    INSERT INTO group_rules (chat_id, rules_text, updated_at)
+                    VALUES (?, ?, ?)
+                    ON CONFLICT(chat_id) DO UPDATE SET
+                        rules_text = EXCLUDED.rules_text,
+                        updated_at = EXCLUDED.updated_at
+                    """,
+                    chat_id,
+                    clean,
+                    self._now_iso(),
+                )
+
+    async def get_group_rules(self, chat_id: int) -> Optional[str]:
+        async with self._session() as s:
+            row = await s.fetchone(
+                "SELECT rules_text FROM group_rules WHERE chat_id = ?",
+                chat_id,
+            )
+        return str(row["rules_text"]) if row and row.get("rules_text") else None
+
+    # ---------------- GROUP ACTIVITY, KARMA, AFK & SAVED NOTES ----------------
+
+    @staticmethod
+    def _today_uz_key() -> str:
+        return (dt.datetime.now(dt.timezone.utc) + dt.timedelta(hours=5)).strftime("%Y-%m-%d")
+
+    async def record_group_activity(self, chat_id: int, user_id: int, full_name: str) -> None:
+        clean_name = (full_name or str(user_id)).strip()[:64]
+        today = self._today_uz_key()
+        now_iso = self._now_iso()
+        async with self._session(write=True) as s:
+            await s.execute(
+                """
+                INSERT INTO group_activity (chat_id, user_id, full_name, total_messages, day_key, day_messages, karma, last_msg_at)
+                VALUES (?, ?, ?, 1, ?, 1, 0, ?)
+                ON CONFLICT(chat_id, user_id) DO UPDATE SET
+                    full_name = EXCLUDED.full_name,
+                    total_messages = group_activity.total_messages + 1,
+                    day_messages = CASE
+                        WHEN group_activity.day_key = EXCLUDED.day_key THEN group_activity.day_messages + 1
+                        ELSE 1
+                    END,
+                    day_key = EXCLUDED.day_key,
+                    last_msg_at = EXCLUDED.last_msg_at
+                """,
+                chat_id,
+                user_id,
+                clean_name,
+                today,
+                now_iso,
+            )
+
+    async def get_top_group_activity(
+        self,
+        chat_id: int,
+        *,
+        period: str = "total",
+        limit: int = 10,
+    ) -> List[Dict[str, Any]]:
+        async with self._session() as s:
+            if period == "day":
+                today = self._today_uz_key()
+                rows = await s.fetchall(
+                    """
+                    SELECT user_id, full_name, day_messages AS cnt, total_messages, karma
+                    FROM group_activity
+                    WHERE chat_id = ? AND day_key = ? AND day_messages > 0
+                    ORDER BY day_messages DESC, total_messages DESC
+                    LIMIT ?
+                    """,
+                    chat_id,
+                    today,
+                    limit,
+                )
+            else:
+                rows = await s.fetchall(
+                    """
+                    SELECT user_id, full_name, total_messages AS cnt, total_messages, karma
+                    FROM group_activity
+                    WHERE chat_id = ? AND total_messages > 0
+                    ORDER BY total_messages DESC, karma DESC
+                    LIMIT ?
+                    """,
+                    chat_id,
+                    limit,
+                )
+        return [
+            {
+                "user_id": int(r["user_id"]),
+                "full_name": str(r["full_name"]),
+                "count": int(r["cnt"]),
+                "total": int(r["total_messages"]),
+                "karma": int(r["karma"]),
+            }
+            for r in rows
+        ]
+
+    async def add_group_karma(
+        self,
+        chat_id: int,
+        user_id: int,
+        full_name: str,
+        delta: int = 1,
+    ) -> int:
+        clean_name = (full_name or str(user_id)).strip()[:64]
+        today = self._today_uz_key()
+        now_iso = self._now_iso()
+        async with self._session(write=True) as s:
+            await s.execute(
+                """
+                INSERT INTO group_activity (chat_id, user_id, full_name, total_messages, day_key, day_messages, karma, last_msg_at)
+                VALUES (?, ?, ?, 0, ?, 0, ?, ?)
+                ON CONFLICT(chat_id, user_id) DO UPDATE SET
+                    full_name = EXCLUDED.full_name,
+                    karma = group_activity.karma + EXCLUDED.karma
+                """,
+                chat_id,
+                user_id,
+                clean_name,
+                today,
+                delta,
+                now_iso,
+            )
+            row = await s.fetchone(
+                "SELECT karma FROM group_activity WHERE chat_id = ? AND user_id = ?",
+                chat_id,
+                user_id,
+            )
+        return int(row["karma"]) if row else delta
+
+    async def get_group_karma(self, chat_id: int, user_id: int) -> int:
+        async with self._session() as s:
+            row = await s.fetchone(
+                "SELECT karma FROM group_activity WHERE chat_id = ? AND user_id = ?",
+                chat_id,
+                user_id,
+            )
+        return int(row["karma"]) if row else 0
+
+    async def get_top_group_karma(self, chat_id: int, limit: int = 10) -> List[Dict[str, Any]]:
+        async with self._session() as s:
+            rows = await s.fetchall(
+                """
+                SELECT user_id, full_name, karma, total_messages
+                FROM group_activity
+                WHERE chat_id = ? AND karma > 0
+                ORDER BY karma DESC, total_messages DESC
+                LIMIT ?
+                """,
+                chat_id,
+                limit,
+            )
+        return [
+            {
+                "user_id": int(r["user_id"]),
+                "full_name": str(r["full_name"]),
+                "karma": int(r["karma"]),
+                "messages": int(r["total_messages"]),
+            }
+            for r in rows
+        ]
+
+    async def set_user_afk(self, user_id: int, full_name: str, reason: str = "") -> int:
+        clean_name = (full_name or str(user_id)).strip()[:64]
+        clean_reason = (reason or "").strip()[:140]
+        now_ts = int(dt.datetime.now(dt.timezone.utc).timestamp())
+        async with self._session(write=True) as s:
+            await s.execute(
+                """
+                INSERT INTO user_afk (user_id, full_name, reason, since_ts)
+                VALUES (?, ?, ?, ?)
+                ON CONFLICT(user_id) DO UPDATE SET
+                    full_name = EXCLUDED.full_name,
+                    reason = EXCLUDED.reason,
+                    since_ts = EXCLUDED.since_ts
+                """,
+                user_id,
+                clean_name,
+                clean_reason,
+                now_ts,
+            )
+        if not hasattr(self, "_cache_afk"):
+            self._cache_afk: Dict[int, Dict[str, Any]] = {}
+            self._cache_afk_loaded = False
+        self._cache_afk[user_id] = {"user_id": user_id, "full_name": clean_name, "reason": clean_reason, "since_ts": now_ts}
+        return now_ts
+
+    async def _ensure_afk_cache(self) -> Dict[int, Dict[str, Any]]:
+        if not getattr(self, "_cache_afk_loaded", False):
+            async with self._session() as s:
+                rows = await s.fetchall("SELECT user_id, full_name, reason, since_ts FROM user_afk")
+            self._cache_afk = {
+                int(r["user_id"]): {
+                    "user_id": int(r["user_id"]),
+                    "full_name": str(r["full_name"]),
+                    "reason": str(r["reason"] or ""),
+                    "since_ts": int(r["since_ts"]),
+                }
+                for r in rows
+            }
+            self._cache_afk_loaded = True
+        return self._cache_afk
+
+    async def get_user_afk(self, user_id: int) -> Optional[Dict[str, Any]]:
+        cache = await self._ensure_afk_cache()
+        return cache.get(user_id)
+
+    async def clear_user_afk(self, user_id: int) -> Optional[Dict[str, Any]]:
+        cache = await self._ensure_afk_cache()
+        prev = cache.pop(user_id, None)
+        if prev is None:
+            return None
+        async with self._session(write=True) as s:
+            await s.execute("DELETE FROM user_afk WHERE user_id = ?", user_id)
+        return prev
+
+    async def save_group_note(self, chat_id: int, key: str, content: str, updated_by: int = 0) -> str:
+        clean_key = re.sub(r"[^a-zA-Z0-9_'\-]", "", (key or "").strip().lstrip("#").lower())[:32]
+        clean_content = (content or "").strip()[:3000]
+        if not clean_key or not clean_content:
+            return ""
+        async with self._session(write=True) as s:
+            await s.execute(
+                """
+                INSERT INTO group_notes (chat_id, note_key, content, updated_by, updated_at)
+                VALUES (?, ?, ?, ?, ?)
+                ON CONFLICT(chat_id, note_key) DO UPDATE SET
+                    content = EXCLUDED.content,
+                    updated_by = EXCLUDED.updated_by,
+                    updated_at = EXCLUDED.updated_at
+                """,
+                chat_id,
+                clean_key,
+                clean_content,
+                updated_by,
+                self._now_iso(),
+            )
+        return clean_key
+
+    async def get_group_note(self, chat_id: int, key: str) -> Optional[str]:
+        clean_key = (key or "").strip().lstrip("#").lower()
+        if not clean_key:
+            return None
+        async with self._session() as s:
+            row = await s.fetchone(
+                "SELECT content FROM group_notes WHERE chat_id = ? AND note_key = ?",
+                chat_id,
+                clean_key,
+            )
+        return str(row["content"]) if row and row.get("content") else None
+
+    async def delete_group_note(self, chat_id: int, key: str) -> bool:
+        clean_key = (key or "").strip().lstrip("#").lower()
+        if not clean_key:
+            return False
+        async with self._session(write=True) as s:
+            row = await s.fetchone(
+                "SELECT note_key FROM group_notes WHERE chat_id = ? AND note_key = ?",
+                chat_id,
+                clean_key,
+            )
+            if row is None:
+                return False
+            await s.execute(
+                "DELETE FROM group_notes WHERE chat_id = ? AND note_key = ?",
+                chat_id,
+                clean_key,
+            )
+        return True
+
+    async def list_group_notes(self, chat_id: int) -> List[str]:
+        async with self._session() as s:
+            rows = await s.fetchall(
+                "SELECT note_key FROM group_notes WHERE chat_id = ? ORDER BY note_key ASC",
+                chat_id,
+            )
+        return [str(r["note_key"]) for r in rows]
 
     # ---------------- CLANS / MAFIA FAMILIES (/clan, /clantop) ----------------
 

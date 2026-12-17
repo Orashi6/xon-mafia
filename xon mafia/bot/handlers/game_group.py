@@ -21,6 +21,7 @@ from bot.game.engine import GameManager
 from bot.game.state import GamePhase
 from bot.handlers.admin import extract_phase_media
 from bot.handlers.chat_keeper import MUTED_PERMISSIONS, _get_chat_admin_ids
+from bot.handlers.community import handle_group_community_passive
 from bot.keyboards.builders import group_roles_kb, group_settings_kb, group_timers_kb, lobby_kb
 
 router = Router(name="game_group")
@@ -1284,6 +1285,7 @@ async def on_group_game_chat_guard(
     # 2. In-game anti-cheat silence
     game = game_manager.get_game(message.chat.id)
     if game is None or game.phase in (GamePhase.LOBBY, GamePhase.FINISHED):
+        await handle_group_community_passive(message, db)
         return
 
     player = game.players.get(message.from_user.id)
@@ -1301,3 +1303,6 @@ async def on_group_game_chat_guard(
             await message.delete()
         except TelegramAPIError:
             pass
+        return
+
+    await handle_group_community_passive(message, db)

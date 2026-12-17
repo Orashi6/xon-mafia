@@ -1053,13 +1053,15 @@ def test_chat_keeper_composable_combos_and_group_mgmt(tmp_path: Path):
             assert ("promote", -100555, 200, False) in api_calls
             assert "adminlikdan olindi" in ans_unadm[0][0]
 
-            # E) /tag Taskmaster (auto-promotes minimally when user isn't admin yet!)
+            # E) /tag Taskmaster (ONLY sets tag via setChatMemberTag + DB, NEVER promotes to admin!)
             api_calls.clear()
-            fake_bot.fail_first_title = True
+            fake_bot.set_chat_member_tag = lambda chat_id, user_id, tag: _async_record(api_calls, ("member_tag", chat_id, user_id, tag))
+            fake_bot.get_chat_member = lambda chat_id, user_id: _async_val(SimpleNamespace(status="member", user=SimpleNamespace(id=user_id, full_name="Spammer", username="spammer", language_code="uz")))
             m_tag, ans_tag, _ = _make_msg("/tag Taskmaster")
             await on_chat_keeper_command(m_tag, cfg, db)
-            assert ("promote", -100555, 200, True) in api_calls
-            assert ("title", -100555, 200, "Taskmaster") in api_calls
+            assert not any(c[0] == "promote" for c in api_calls)
+            assert ("member_tag", -100555, 200, "Taskmaster") in api_calls
+            assert await db.get_group_member_tag(-100555, 200) == "Taskmaster"
             assert "Taskmaster" in ans_tag[0][0]
 
             # F) /moder + moderator permissions (allowed: /pin, /del warn mute; blocked: /del ban, /admin)
@@ -1085,7 +1087,451 @@ def test_chat_keeper_composable_combos_and_group_mgmt(tmp_path: Path):
         finally:
             await db.close()
 
+    async def _async_record(lst, item):
+        lst.append(item)
+        return True
+
+    async def _async_val(val):
+        return val
+
     _run(scenario())
+
+
+def test_chat_keeper_rights_channel_ban_info_and_conveniences(tmp_path: Path):
+    """Verify mirrored Telegram admin rights, non-admin .tag/.untag, channel sender ban, .info without reply, and member conveniences."""
+    from types import SimpleNamespace
+    from bot.handlers.chat_keeper import (
+        _invalidate_admin_cache,
+        _report_cooldown,
+        cb_chat_keeper_undo,
+        on_at_admin_report,
+        on_chat_keeper_command,
+    )
+
+    async def scenario():
+        cfg = Config(bot_token="test", database_path=str(tmp_path / "keeper2.db"), admin_ids=set())
+        db = Database(cfg.database_path, cfg)
+        await db.init()
+
+        chat_id = -100777888
+        _invalidate_admin_cache(chat_id)
+        _report_cooldown.pop(chat_id, None)
+
+        # Register users in DB so .info @username works without reply!
+        await db.ensure_user(501, "Ali", "ali_dev")
+        await db.ensure_user(502, "Vali", "vali_pro")
+
+        api_calls = []
+
+        # Group admins with DISTINCT granular Telegram permissions:
+        # 101: Creator (full rights)
+        # 102: Admin with ONLY can_delete_messages=True
+        # 103: Admin with ONLY can_pin_messages=True
+        # 104: Admin with ONLY can_restrict_members=True
+        # 105: Admin with ONLY can_manage_tags=True
+        fake_admins = [
+            SimpleNamespace(status="creator", user=SimpleNamespace(id=101, full_name="Owner", username="grp_owner"), custom_title="Boshliq"),
+            SimpleNamespace(status="administrator", user=SimpleNamespace(id=102, full_name="DelAdmin", username="del_adm"), can_delete_messages=True, can_restrict_members=False, can_pin_messages=False, can_promote_members=False, can_change_info=False, can_manage_tags=False, custom_title="Tozalovchi"),
+            SimpleNamespace(status="administrator", user=SimpleNamespace(id=103, full_name="PinAdmin", username="pin_adm"), can_delete_messages=False, can_restrict_members=False, can_pin_messages=True, can_promote_members=False, can_change_info=False, can_manage_tags=False, custom_title=None),
+            SimpleNamespace(status="administrator", user=SimpleNamespace(id=104, full_name="BanAdmin", username="ban_adm"), can_delete_messages=False, can_restrict_members=True, can_pin_messages=False, can_promote_members=False, can_change_info=False, can_manage_tags=False, custom_title=None),
+            SimpleNamespace(status="administrator", user=SimpleNamespace(id=105, full_name="TagAdmin", username="tag_adm"), can_delete_messages=False, can_restrict_members=False, can_pin_messages=False, can_promote_members=False, can_change_info=False, can_manage_tags=True, custom_title=None),
+        ]
+
+        class _FakeBot:
+            async def get_me(self):
+                return SimpleNamespace(id=999)
+
+            async def get_chat_administrators(self, cid):
+                return fake_admins
+
+            async def get_chat_member(self, cid, uid):
+                names = {501: ("Ali", "ali_dev"), 502: ("Vali", "vali_pro")}
+                fn, un = names.get(uid, (f"User{uid}", None))
+                return SimpleNamespace(
+                    status="member",
+                    user=SimpleNamespace(id=uid, full_name=fn, username=un, language_code="uz"),
+                )
+
+            async def set_chat_member_tag(self, chat_id, user_id, tag):
+                api_calls.append(("set_tag", chat_id, user_id, tag))
+                return True
+
+            async def promote_chat_member(self, chat_id, user_id, **kwargs):
+                api_calls.append(("promote", chat_id, user_id))
+
+            async def ban_chat_sender_chat(self, chat_id, sender_chat_id):
+                api_calls.append(("ban_ch", chat_id, sender_chat_id))
+
+            async def unban_chat_sender_chat(self, chat_id, sender_chat_id):
+                api_calls.append(("unban_ch", chat_id, sender_chat_id))
+
+            async def ban_chat_member(self, chat_id, user_id):
+                api_calls.append(("ban_u", chat_id, user_id))
+
+            async def pin_chat_message(self, chat_id, message_id, disable_notification=True):
+                api_calls.append(("pin", chat_id, message_id))
+
+            async def send_message(self, chat_id, text, parse_mode=None, reply_markup=None):
+                api_calls.append(("send", chat_id, text, reply_markup))
+
+        fake_bot = _FakeBot()
+
+        def _mk(text, *, from_id=501, from_name="Ali", from_username="ali_dev", reply_uid=502, reply_name="Vali", reply_ch=None, mid=88):
+            answers = []
+            dels = []
+
+            async def _del_r():
+                dels.append("reply")
+
+            async def _del_m():
+                dels.append("cmd")
+
+            reply_msg = None
+            if reply_ch is not None:
+                reply_msg = SimpleNamespace(
+                    message_id=mid,
+                    from_user=SimpleNamespace(id=136817688, full_name="Channel", username="Channel_Bot", is_bot=True),
+                    sender_chat=reply_ch,
+                    delete=_del_r,
+                )
+            elif reply_uid is not None:
+                reply_msg = SimpleNamespace(
+                    message_id=mid,
+                    from_user=SimpleNamespace(id=reply_uid, full_name=reply_name, username="vali_pro", is_bot=False, language_code="uz"),
+                    sender_chat=None,
+                    delete=_del_r,
+                )
+
+            async def _answer(txt, parse_mode=None, reply_markup=None):
+                answers.append((txt, reply_markup))
+                return SimpleNamespace(edit_text=lambda *a, **k: _noop())
+
+            async def _noop():
+                return None
+
+            msg = SimpleNamespace(
+                chat=SimpleNamespace(id=chat_id, type="supergroup", username="xon_group"),
+                from_user=SimpleNamespace(id=from_id, full_name=from_name, username=from_username, is_bot=False, language_code="uz"),
+                sender_chat=None,
+                text=text,
+                entities=None,
+                reply_to_message=reply_msg,
+                bot=fake_bot,
+                delete=_del_m,
+                answer=_answer,
+            )
+            return msg, answers, dels
+
+        try:
+            # 1. .info works WITHOUT reply: self, @username, numeric ID, and channel reply!
+            m_i1, ans_i1, _ = _mk(".info", reply_uid=None)
+            await on_chat_keeper_command(m_i1, cfg, db)
+            assert "501" in ans_i1[0][0] and "Ali" in ans_i1[0][0]
+
+            m_i2, ans_i2, _ = _mk(".info @vali_pro", reply_uid=None)
+            await on_chat_keeper_command(m_i2, cfg, db)
+            assert "502" in ans_i2[0][0] and "Vali" in ans_i2[0][0]
+
+            m_i3, ans_i3, _ = _mk(".info 502", reply_uid=None)
+            await on_chat_keeper_command(m_i3, cfg, db)
+            assert "502" in ans_i3[0][0]
+
+            ch_obj = SimpleNamespace(id=-100999888777, title="Spam Kanal", username="spam_ch", type="channel")
+            m_ich, ans_ich, _ = _mk(".info", reply_ch=ch_obj)
+            await on_chat_keeper_command(m_ich, cfg, db)
+            assert "-100999888777" in ans_ich[0][0] and "Spam Kanal" in ans_ich[0][0]
+
+            # 2. Granular Telegram admin permissions mirrored accurately!
+            # DelAdmin (102) CAN .del, CANNOT .ban, CANNOT .del ban, CANNOT .pin
+            m_d1, _, dels_d1 = _mk(".del", from_id=102, from_name="DelAdmin")
+            await on_chat_keeper_command(m_d1, cfg, db)
+            assert "reply" in dels_d1
+
+            m_d2, ans_d2, _ = _mk(".ban", from_id=102, from_name="DelAdmin")
+            await on_chat_keeper_command(m_d2, cfg, db)
+            assert "cheklash" in ans_d2[0][0] and not any(c[0] == "ban_u" for c in api_calls)
+
+            m_d3, ans_d3, _ = _mk(".del ban", from_id=102, from_name="DelAdmin")
+            await on_chat_keeper_command(m_d3, cfg, db)
+            assert "cheklash" in ans_d3[0][0]
+
+            m_d4, ans_d4, _ = _mk(".pin", from_id=102, from_name="DelAdmin")
+            await on_chat_keeper_command(m_d4, cfg, db)
+            assert "mahkamlash" in ans_d4[0][0]
+
+            # PinAdmin (103) CAN .pin, CANNOT .del
+            m_p1, ans_p1, _ = _mk(".pin", from_id=103, from_name="PinAdmin")
+            await on_chat_keeper_command(m_p1, cfg, db)
+            assert ("pin", chat_id, 88) in api_calls
+
+            m_p2, ans_p2, _ = _mk(".del", from_id=103, from_name="PinAdmin")
+            await on_chat_keeper_command(m_p2, cfg, db)
+            assert "o'chirish" in ans_p2[0][0]
+
+            # 3. Non-admin .tag & .untag (by TagAdmin 105): NEVER promotes!
+            api_calls.clear()
+            m_t1, ans_t1, _ = _mk(".tag Legend", from_id=105, from_name="TagAdmin", reply_uid=502)
+            await on_chat_keeper_command(m_t1, cfg, db)
+            assert ("set_tag", chat_id, 502, "Legend") in api_calls
+            assert not any(c[0] == "promote" for c in api_calls)
+            assert await db.get_group_member_tag(chat_id, 502) == "Legend"
+
+            # .info shows the newly set tag!
+            m_it, ans_it, _ = _mk(".info @vali_pro", reply_uid=None)
+            await on_chat_keeper_command(m_it, cfg, db)
+            assert "Legend" in ans_it[0][0]
+
+            # .untag clears it
+            m_ut, _, _ = _mk(".untag @vali_pro", from_id=105, from_name="TagAdmin", reply_uid=None)
+            await on_chat_keeper_command(m_ut, cfg, db)
+            assert ("set_tag", chat_id, 502, "") in api_calls
+            assert await db.get_group_member_tag(chat_id, 502) is None
+
+            # 4. Channel Sender Ban (replying to channel post -> ban_chat_sender_chat + undo button!)
+            api_calls.clear()
+            m_cb, _, dels_cb = _mk(".del ban reklama", from_id=101, from_name="Owner", reply_ch=ch_obj)
+            await on_chat_keeper_command(m_cb, cfg, db)
+            assert "reply" in dels_cb
+            assert ("ban_ch", chat_id, -100999888777) in api_calls
+            ch_send = [c for c in api_calls if c[0] == "send"][0]
+            assert "boshqa kanal nomidan ham yoza olmaydi" in ch_send[2]
+            assert ch_send[3].inline_keyboard[0][0].callback_data == f"ck:unbanch:{chat_id}:-100999888777"
+
+            # Undo channel ban via button (blocked for DelAdmin 102, allowed for BanAdmin 104!)
+            cb_denied_alerts = []
+            cb_bad = SimpleNamespace(
+                data=f"ck:unbanch:{chat_id}:-100999888777",
+                from_user=SimpleNamespace(id=102, full_name="DelAdmin"),
+                bot=fake_bot,
+                message=None,
+                answer=lambda txt="", show_alert=False: _rec(cb_denied_alerts, txt),
+            )
+            async def _rec(lst, x):
+                lst.append(x)
+            await cb_chat_keeper_undo(cb_bad, cfg, db)
+            assert cb_denied_alerts and "huquqi yo'q" in cb_denied_alerts[0]
+
+            cb_ok_alerts = []
+            cb_good = SimpleNamespace(
+                data=f"ck:unbanch:{chat_id}:-100999888777",
+                from_user=SimpleNamespace(id=104, full_name="BanAdmin"),
+                bot=fake_bot,
+                message=None,
+                answer=lambda txt="", show_alert=False: _rec(cb_ok_alerts, txt),
+            )
+            await cb_chat_keeper_undo(cb_good, cfg, db)
+            assert ("unban_ch", chat_id, -100999888777) in api_calls
+
+            # 5. Member conveniences usable by regular member (501)!
+            for cmd_txt, needle in (
+                (".id", "501"),
+                (".admins", "Owner"),
+                (".ping", "Pong"),
+                (".stats", "ELO"),
+                (".keeper", "Chat Keeper"),
+            ):
+                m_c, ans_c, _ = _mk(cmd_txt, from_id=501, reply_uid=None)
+                await on_chat_keeper_command(m_c, cfg, db)
+                assert ans_c and needle in ans_c[0][0], f"{cmd_txt} missing {needle}: {ans_c}"
+
+            # Group rules: Owner sets, regular member reads via .qoida & .rules
+            m_sr, ans_sr, _ = _mk(".setrules 1. Hurmat saqlang!", from_id=101, reply_uid=None)
+            await on_chat_keeper_command(m_sr, cfg, db)
+            assert "saqlandi" in ans_sr[0][0]
+            m_qr, ans_qr, _ = _mk(".qoida", from_id=501, reply_uid=None)
+            await on_chat_keeper_command(m_qr, cfg, db)
+            assert "1. Hurmat saqlang!" in ans_qr[0][0]
+
+            # @admin report on reply
+            m_rep, ans_rep, _ = _mk("@admin reklama tashladi", from_id=501, reply_uid=502)
+            await on_at_admin_report(m_rep, db)
+            assert ans_rep and "shikoyat yuborildi" in ans_rep[0][0] and ans_rep[0][1] is not None
+        finally:
+            await db.close()
+
+    _run(scenario())
+
+
+def test_viral_inline_and_community_conveniences(tmp_path: Path):
+    """Test Inline Whisper/Profile/Compatibility/Picker + Activity, Karma, AFK, Notes (#tag), Reminders, /tools."""
+    from types import SimpleNamespace
+    from bot.handlers.community import (
+        _active_reminders,
+        _afk_notify_cooldown,
+        _karma_cooldown,
+        _reminder_tasks,
+        _whisper_store,
+        cb_open_whisper,
+        compute_compatibility,
+        handle_group_community_passive,
+        on_community_command,
+        on_inline_query,
+    )
+
+    async def scenario():
+        cfg = Config(bot_token="test", database_path=str(tmp_path / "comm.db"), admin_ids={101})
+        db = Database(cfg.database_path, cfg)
+        await db.init()
+        gm = GameManager(bot=None, db=db, config=cfg)
+        gm.bot_username = "xon_mafia_bot"
+
+        chat_id = -100333444
+        _karma_cooldown.clear()
+        _afk_notify_cooldown.clear()
+        _whisper_store.clear()
+
+        await db.ensure_user(601, "Ali", "ali_user")
+        await db.ensure_user(602, "Vali", "vali_user")
+        await db.record_group_member(chat_id, 601, "Ali", "ali_user", force=True)
+        await db.record_group_member(chat_id, 602, "Vali", "vali_user", force=True)
+
+        class _FakeBot:
+            async def get_chat_administrators(self, cid):
+                return [SimpleNamespace(status="creator", user=SimpleNamespace(id=101, full_name="Owner", username="owner"))]
+
+            async def send_message(self, chat_id, text, parse_mode=None):
+                pass
+
+        fake_bot = _FakeBot()
+
+        def _mk(text, *, from_id=601, from_name="Ali", from_uname="ali_user", reply_uid=None, reply_name="Vali"):
+            answers = []
+
+            async def _answer(txt, parse_mode=None, reply_markup=None):
+                answers.append((txt, reply_markup))
+
+            reply_msg = None
+            if reply_uid is not None:
+                reply_msg = SimpleNamespace(
+                    message_id=10,
+                    from_user=SimpleNamespace(id=reply_uid, full_name=reply_name, username="vali_user", is_bot=False),
+                    text="Saqlanadigan matn",
+                    caption=None,
+                )
+
+            msg = SimpleNamespace(
+                chat=SimpleNamespace(id=chat_id, type="supergroup"),
+                from_user=SimpleNamespace(id=from_id, full_name=from_name, username=from_uname, is_bot=False),
+                sender_chat=None,
+                text=text,
+                caption=None,
+                reply_to_message=reply_msg,
+                bot=fake_bot,
+                answer=_answer,
+            )
+            return msg, answers
+
+        try:
+            # 1. Inline Mode: Whisper + access control (recipient & sender allowed, stranger denied!)
+            inline_results = []
+
+            async def _iq_answer(res, cache_time=0, is_personal=True):
+                inline_results.extend(res)
+
+            iq_wsp = SimpleNamespace(
+                from_user=SimpleNamespace(id=601, full_name="Ali", username="ali_user"),
+                query="@vali_user Salom, sirli gap!",
+                answer=_iq_answer,
+            )
+            await on_inline_query(iq_wsp, db, gm)
+            assert len(inline_results) == 1
+            wsp_cb_data = inline_results[0].reply_markup.inline_keyboard[0][0].callback_data
+            assert wsp_cb_data.startswith("wsp:")
+
+            # Stranger (603) denied
+            alerts = []
+            async def _cb_ans(txt="", show_alert=False):
+                alerts.append(txt)
+
+            await cb_open_whisper(SimpleNamespace(data=wsp_cb_data, from_user=SimpleNamespace(id=603, username="stranger"), answer=_cb_ans))
+            assert "faqat @vali_user" in alerts[-1]
+
+            # Recipient (@vali_user) allowed!
+            await cb_open_whisper(SimpleNamespace(data=wsp_cb_data, from_user=SimpleNamespace(id=602, username="vali_user"), answer=_cb_ans))
+            assert "Salom, sirli gap!" in alerts[-1]
+
+            # Empty inline query returns Profile Share card with referral link & Add to Group!
+            inline_results.clear()
+            iq_prof = SimpleNamespace(
+                from_user=SimpleNamespace(id=601, full_name="Ali", username="ali_user"),
+                query="",
+                answer=_iq_answer,
+            )
+            await on_inline_query(iq_prof, db, gm)
+            assert any("ref_601" in (b.url or "") for row in inline_results[0].reply_markup.inline_keyboard for b in row)
+
+            # Compatibility deterministic check
+            p1 = compute_compatibility("Ali", "Vali", day_key="2026-12-17")
+            p2 = compute_compatibility("Vali", "Ali", day_key="2026-12-17")
+            assert p1 == p2 and 0 <= p1[0] <= 100
+
+            # 2. Passive Activity + Karma ('+' on reply) + /activ + /reptop
+            m_chat1, _ = _mk("Salom hammaga!", from_id=601)
+            await handle_group_community_passive(m_chat1, db)
+            m_chat2, ans_k = _mk("rahmat", from_id=601, reply_uid=602, reply_name="Vali")
+            await handle_group_community_passive(m_chat2, db)
+            assert ans_k and "+1" in ans_k[0][0] and await db.get_group_karma(chat_id, 602) == 1
+
+            m_act, ans_act = _mk("/activ", from_id=601)
+            await on_community_command(m_act, cfg, db, gm)
+            assert ans_act and "Ali" in ans_act[0][0] and ans_act[0][1] is not None
+
+            m_rt, ans_rt = _mk("/reptop", from_id=601)
+            await on_community_command(m_rt, cfg, db, gm)
+            assert ans_rt and "Vali" in ans_rt[0][0]
+
+            # 3. AFK set -> mention notifies -> sender speaks clears AFK
+            m_afk, ans_afk = _mk("/afk darsdaman", from_id=602, from_name="Vali", from_uname="vali_user")
+            await on_community_command(m_afk, cfg, db, gm)
+            assert ans_afk and "AFK" in ans_afk[0][0]
+
+            m_ping_afk, ans_pa = _mk("Salom @vali_user qayerdasan?", from_id=601)
+            await handle_group_community_passive(m_ping_afk, db)
+            assert any("darsdaman" in t for t, _ in ans_pa)
+
+            m_back, ans_back = _mk("Men keldim!", from_id=602, from_name="Vali", from_uname="vali_user")
+            await handle_group_community_passive(m_back, db)
+            assert any("qaytdi" in t for t, _ in ans_back)
+            assert await db.get_user_afk(602) is None
+
+            # 4. Saved Group Notes: Admin saves, member triggers with #wifi
+            m_save_no, ans_sn = _mk("/save wifi Parol123", from_id=601)
+            await on_community_command(m_save_no, cfg, db, gm)
+            assert "adminlar" in ans_sn[0][0]
+
+            m_save_ok, ans_so = _mk("/save wifi Parol123", from_id=101, from_name="Owner")
+            await on_community_command(m_save_ok, cfg, db, gm)
+            assert "#wifi" in ans_so[0][0]
+
+            m_hash, ans_h = _mk("#wifi", from_id=601)
+            await handle_group_community_passive(m_hash, db)
+            assert ans_h and "Parol123" in ans_h[0][0]
+
+            # 5. /tools, /tanla, /kim, /eslat
+            m_tools, ans_tools = _mk("/tools", from_id=601)
+            await on_community_command(m_tools, cfg, db, gm)
+            assert ans_tools and "Sirli xabar" in ans_tools[0][0] and ans_tools[0][1] is not None
+
+            m_tanla, ans_tanla = _mk("/tanla Osh, Pizza, Shashlik", from_id=601)
+            await on_community_command(m_tanla, cfg, db, gm)
+            assert ans_tanla and any(x in ans_tanla[0][0] for x in ("Osh", "Pizza", "Shashlik"))
+
+            m_kim, ans_kim = _mk("/kim bugun eng faol?", from_id=601)
+            await on_community_command(m_kim, cfg, db, gm)
+            assert ans_kim and any(x in ans_kim[0][0] for x in ("Ali", "Vali"))
+
+            m_rem, ans_rem = _mk("/eslat 10s Choy ichish", from_id=601)
+            await on_community_command(m_rem, cfg, db, gm)
+            assert ans_rem and "Choy ichish" in ans_rem[0][0]
+        finally:
+            for t in list(_reminder_tasks):
+                t.cancel()
+            _active_reminders.clear()
+            await db.close()
+
+    _run(scenario())
+
+
 
 
 
