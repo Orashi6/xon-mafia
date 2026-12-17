@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import logging
 from html import escape
 from typing import Optional
 
@@ -13,6 +14,27 @@ from bot.database import ClanInfo, ClanWarInfo, Database
 from bot.keyboards.builders import format_price_pair
 
 router = Router(name="clans")
+logger = logging.getLogger(__name__)
+
+
+async def _safe_edit(cb: CallbackQuery, text: str, reply_markup=None) -> None:
+    if cb.message is None:
+        return
+    if hasattr(cb.message, "edit_text"):
+        try:
+            await cb.message.edit_text(text, parse_mode="HTML", reply_markup=reply_markup)
+            return
+        except TelegramAPIError as exc:
+            if "message is not modified" in str(exc).lower():
+                return
+            logger.warning("clans _safe_edit edit_text failed (%s): %s", cb.data, exc)
+    try:
+        if hasattr(cb.message, "answer"):
+            await cb.message.answer(text, parse_mode="HTML", reply_markup=reply_markup)
+        elif cb.bot is not None:
+            await cb.bot.send_message(cb.message.chat.id, text, parse_mode="HTML", reply_markup=reply_markup)
+    except TelegramAPIError as exc2:
+        logger.warning("clans _safe_edit fallback failed (%s): %s", cb.data, exc2)
 
 
 def _profile_link(user_id: int, full_name: str) -> str:
@@ -398,21 +420,17 @@ async def cmd_clantop(message: Message, db: Database) -> None:
 async def cb_clan_my(cb: CallbackQuery, db: Database) -> None:
     is_private = cb.message is not None and cb.message.chat.type == "private"
     text, in_clan, is_leader, is_open, req_cnt = await _render_my_clan(db, cb.from_user.id)
-    if cb.message is not None:
-        try:
-            await cb.message.edit_text(
-                text,
-                parse_mode="HTML",
-                reply_markup=_clan_kb(
-                    in_clan,
-                    is_private=is_private,
-                    is_leader=is_leader,
-                    is_open=is_open,
-                    req_count=req_cnt,
-                ),
-            )
-        except TelegramAPIError:
-            pass
+    await _safe_edit(
+        cb,
+        text,
+        reply_markup=_clan_kb(
+            in_clan,
+            is_private=is_private,
+            is_leader=is_leader,
+            is_open=is_open,
+            req_count=req_cnt,
+        ),
+    )
     await cb.answer()
 
 
@@ -442,15 +460,11 @@ async def cb_clan_reqs(cb: CallbackQuery, db: Database) -> None:
         for r in reqs[:10]:
             lines.append(f"• {_profile_link(r['user_id'], r['full_name'])} (<code>{r['user_id']}</code>)")
         text = "\n".join(lines)
-    if cb.message is not None:
-        try:
-            await cb.message.edit_text(
-                text,
-                parse_mode="HTML",
-                reply_markup=_clan_requests_kb(reqs, is_private=is_private),
-            )
-        except TelegramAPIError:
-            pass
+    await _safe_edit(
+        cb,
+        text,
+        reply_markup=_clan_requests_kb(reqs, is_private=is_private),
+    )
     await cb.answer()
 
 
@@ -484,20 +498,16 @@ async def cb_clan_wars(cb: CallbackQuery, db: Database) -> None:
         await cb.answer("❌ Siz klanda emassiz.", show_alert=True)
         return
     wtext, wars = await _render_clan_wars(db, clan)
-    if cb.message is not None:
-        try:
-            await cb.message.edit_text(
-                wtext,
-                parse_mode="HTML",
-                reply_markup=_clan_wars_kb(
-                    wars,
-                    clan.id,
-                    is_leader=(clan.leader_id == cb.from_user.id),
-                    is_private=is_private,
-                ),
-            )
-        except TelegramAPIError:
-            pass
+    await _safe_edit(
+        cb,
+        wtext,
+        reply_markup=_clan_wars_kb(
+            wars,
+            clan.id,
+            is_leader=(clan.leader_id == cb.from_user.id),
+            is_private=is_private,
+        ),
+    )
     await cb.answer()
 
 
@@ -526,15 +536,11 @@ async def cb_clan_war_decline(cb: CallbackQuery, db: Database) -> None:
 @router.callback_query(F.data == "clan:top")
 async def cb_clan_top(cb: CallbackQuery, db: Database) -> None:
     is_private = cb.message is not None and cb.message.chat.type == "private"
-    if cb.message is not None:
-        try:
-            await cb.message.edit_text(
-                await _render_clan_top(db),
-                parse_mode="HTML",
-                reply_markup=_clan_top_kb(is_private=is_private),
-            )
-        except TelegramAPIError:
-            pass
+    await _safe_edit(
+        cb,
+        await _render_clan_top(db),
+        reply_markup=_clan_top_kb(is_private=is_private),
+    )
     await cb.answer()
 
 
@@ -545,17 +551,14 @@ async def cb_clan_leave(cb: CallbackQuery, db: Database) -> None:
     await cb.answer(msg.replace("<b>", "").replace("</b>", ""), show_alert=True)
     if ok and cb.message is not None:
         text, in_clan, is_leader, is_open, req_cnt = await _render_my_clan(db, cb.from_user.id)
-        try:
-            await cb.message.edit_text(
-                text,
-                parse_mode="HTML",
-                reply_markup=_clan_kb(
-                    in_clan,
-                    is_private=is_private,
-                    is_leader=is_leader,
-                    is_open=is_open,
-                    req_count=req_cnt,
-                ),
-            )
-        except TelegramAPIError:
-            pass
+        await _safe_edit(
+            cb,
+            text,
+            reply_markup=_clan_kb(
+                in_clan,
+                is_private=is_private,
+                is_leader=is_leader,
+                is_open=is_open,
+                req_count=req_cnt,
+            ),
+        )

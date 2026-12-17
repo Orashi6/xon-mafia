@@ -1615,7 +1615,7 @@ def test_safe_edit_fallback_on_uneditable_message():
             async def answer(self, text, parse_mode=None, reply_markup=None):
                 sent_answers.append((text, parse_mode, reply_markup))
 
-        await _safe_edit(SimpleNamespace(message=_MediaOrOldMsg()), "Yangi ekran", reply_markup="KB")
+        await _safe_edit(SimpleNamespace(data="menu:profile", bot=None, message=_MediaOrOldMsg()), "Yangi ekran", reply_markup="KB")
         assert sent_answers == [("Yangi ekran", "HTML", "KB")]
 
         sent_answers.clear()
@@ -1627,8 +1627,19 @@ def test_safe_edit_fallback_on_uneditable_message():
             async def answer(self, text, parse_mode=None, reply_markup=None):
                 sent_answers.append((text, parse_mode, reply_markup))
 
-        await _safe_edit(SimpleNamespace(message=_NotModifiedMsg()), "O'sha matn")
+        await _safe_edit(SimpleNamespace(data="menu:profile", bot=None, message=_NotModifiedMsg()), "O'sha matn")
         assert sent_answers == []
+
+        # InaccessibleMessage (>48h old) has chat.id and NO edit_text/answer -> falls back to cb.bot.send_message
+        bot_sends = []
+
+        class _FakeBot:
+            async def send_message(self, chat_id, text, parse_mode=None, reply_markup=None):
+                bot_sends.append((chat_id, text, parse_mode, reply_markup))
+
+        inaccessible_msg = SimpleNamespace(chat=SimpleNamespace(id=777))
+        await _safe_edit(SimpleNamespace(data="menu:home", bot=_FakeBot(), message=inaccessible_msg), "Eski tugma", reply_markup="KB2")
+        assert bot_sends == [(777, "Eski tugma", "HTML", "KB2")]
 
     _run(scenario())
 

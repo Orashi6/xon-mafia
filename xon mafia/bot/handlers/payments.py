@@ -14,6 +14,26 @@ logger = logging.getLogger(__name__)
 router = Router(name="payments")
 
 
+async def _safe_edit(cb: CallbackQuery, text: str, reply_markup=None) -> None:
+    if cb.message is None:
+        return
+    if hasattr(cb.message, "edit_text"):
+        try:
+            await cb.message.edit_text(text, parse_mode="HTML", reply_markup=reply_markup)
+            return
+        except TelegramAPIError as exc:
+            if "message is not modified" in str(exc).lower():
+                return
+            logger.warning("payments _safe_edit edit_text failed (%s): %s", cb.data, exc)
+    try:
+        if hasattr(cb.message, "answer"):
+            await cb.message.answer(text, parse_mode="HTML", reply_markup=reply_markup)
+        elif cb.bot is not None:
+            await cb.bot.send_message(cb.message.chat.id, text, parse_mode="HTML", reply_markup=reply_markup)
+    except TelegramAPIError as exc2:
+        logger.warning("payments _safe_edit fallback failed (%s): %s", cb.data, exc2)
+
+
 async def _build_stars_shop_view(db: Database, user_id: int):
     user = await db.get_user(user_id)
     assert user is not None
@@ -55,11 +75,7 @@ async def cmd_buy_olmos(message: Message, db: Database) -> None:
 async def cb_buy_olmos_menu(cb: CallbackQuery, db: Database) -> None:
     await db.ensure_user(cb.from_user.id, cb.from_user.full_name, cb.from_user.username)
     text, kb = await _build_stars_shop_view(db, cb.from_user.id)
-    if cb.message is not None:
-        try:
-            await cb.message.edit_text(text, parse_mode="HTML", reply_markup=kb)
-        except TelegramAPIError:
-            pass
+    await _safe_edit(cb, text, reply_markup=kb)
     await cb.answer()
 
 
@@ -105,10 +121,7 @@ async def cb_vip_buy(cb: CallbackQuery, db: Database) -> None:
     await cb.answer(msg.replace("<b>", "").replace("</b>", ""), show_alert=True)
     if ok and cb.message is not None:
         text, kb = await _build_stars_shop_view(db, cb.from_user.id)
-        try:
-            await cb.message.edit_text(text, parse_mode="HTML", reply_markup=kb)
-        except TelegramAPIError:
-            pass
+        await _safe_edit(cb, text, reply_markup=kb)
 
 
 @router.pre_checkout_query()

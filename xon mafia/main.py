@@ -9,9 +9,21 @@ from typing import Optional
 from aiohttp import web
 from aiogram import Bot, Dispatcher
 from aiogram.client.default import DefaultBotProperties
+from aiogram.dispatcher.event.bases import UNHANDLED
 from aiogram.enums import ParseMode
 from aiogram.exceptions import TelegramAPIError
-from aiogram.types import BotCommand, BotCommandScopeChat, ErrorEvent
+from aiogram.types import BotCommand, BotCommandScopeChat, CallbackQuery, ErrorEvent, InlineQuery
+
+ALLOWED_UPDATES = [
+    "message",
+    "edited_message",
+    "callback_query",
+    "inline_query",
+    "chosen_inline_result",
+    "pre_checkout_query",
+    "my_chat_member",
+    "chat_member",
+]
 
 from bot.config import load_config
 from bot.database import Database
@@ -170,6 +182,28 @@ async def run() -> None:
     dp.message.middleware(force_sub)
     dp.callback_query.middleware(force_sub)
 
+    async def _trace_cb_outer(handler, event, data):
+        if isinstance(event, CallbackQuery):
+            chat_id = event.message.chat.id if event.message is not None else None
+            logging.info("CB in: user=%s data=%r chat=%s", event.from_user.id, event.data, chat_id)
+            res = await handler(event, data)
+            if res is UNHANDLED:
+                logging.warning("CB UNHANDLED: user=%s data=%r", event.from_user.id, event.data)
+                try:
+                    await event.answer("⚠️ Bu tugma eskirgan, /start ni bosing.", show_alert=False)
+                except TelegramAPIError:
+                    pass
+            return res
+        return await handler(event, data)
+
+    async def _trace_inline_outer(handler, event, data):
+        if isinstance(event, InlineQuery):
+            logging.info("INLINE in: user=%s query=%r", event.from_user.id, event.query)
+        return await handler(event, data)
+
+    dp.callback_query.outer_middleware(_trace_cb_outer)
+    dp.inline_query.outer_middleware(_trace_inline_outer)
+
     @dp.error()
     async def on_dispatcher_error(event: ErrorEvent) -> None:
         logging.exception("Unhandled update error: %s", event.exception)
@@ -201,9 +235,15 @@ async def run() -> None:
     logging.info("Xon Mafia bot ishga tushdi: @%s", game_manager.bot_username)
 
     try:
+        await bot.delete_webhook(drop_pending_updates=False)
+    except TelegramAPIError as exc:
+        logging.warning("delete_webhook failed: %s", exc)
+    logging.info("Allowed updates: %s", ALLOWED_UPDATES)
+
+    try:
         await dp.start_polling(
             bot,
-            allowed_updates=dp.resolve_used_update_types(),
+            allowed_updates=ALLOWED_UPDATES,
         )
     finally:
         for chat_id in list(game_manager.games.keys()):

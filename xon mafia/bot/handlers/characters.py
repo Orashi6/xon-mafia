@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import logging
 from collections import Counter
 
 from typing import Dict, Optional, Tuple
@@ -15,20 +16,27 @@ from bot.models.heroes import MAX_HERO_LEVEL, list_heroes
 from bot.models.roles import ROLES, RoleId, build_role_pool
 
 router = Router(name="characters")
+logger = logging.getLogger(__name__)
 
 
 async def _safe_edit(cb: CallbackQuery, text: str, reply_markup=None) -> None:
     if cb.message is None:
         return
-    try:
-        await cb.message.edit_text(text, parse_mode="HTML", reply_markup=reply_markup)
-    except TelegramAPIError as exc:
-        if "message is not modified" in str(exc).lower():
-            return
+    if hasattr(cb.message, "edit_text"):
         try:
+            await cb.message.edit_text(text, parse_mode="HTML", reply_markup=reply_markup)
+            return
+        except TelegramAPIError as exc:
+            if "message is not modified" in str(exc).lower():
+                return
+            logger.warning("_safe_edit edit_text failed (%s), falling back to send: %s", cb.data, exc)
+    try:
+        if hasattr(cb.message, "answer"):
             await cb.message.answer(text, parse_mode="HTML", reply_markup=reply_markup)
-        except TelegramAPIError:
-            pass
+        elif cb.bot is not None:
+            await cb.bot.send_message(cb.message.chat.id, text, parse_mode="HTML", reply_markup=reply_markup)
+    except TelegramAPIError as exc2:
+        logger.warning("_safe_edit fallback send failed (%s): %s", cb.data, exc2)
 
 
 def build_roles_list_text() -> str:

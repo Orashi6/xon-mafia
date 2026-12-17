@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import logging
 from html import escape
 from typing import List, Optional, Tuple
 
@@ -25,20 +26,27 @@ from bot.models.items import get_item
 from bot.models.roles import ROLES, RoleId
 
 router = Router(name="private")
+logger = logging.getLogger(__name__)
 
 
 async def _safe_edit(cb: CallbackQuery, text: str, reply_markup=None) -> None:
     if cb.message is None:
         return
-    try:
-        await cb.message.edit_text(text, parse_mode="HTML", reply_markup=reply_markup)
-    except TelegramAPIError as exc:
-        if "message is not modified" in str(exc).lower():
-            return
+    if hasattr(cb.message, "edit_text"):
         try:
+            await cb.message.edit_text(text, parse_mode="HTML", reply_markup=reply_markup)
+            return
+        except TelegramAPIError as exc:
+            if "message is not modified" in str(exc).lower():
+                return
+            logger.warning("_safe_edit edit_text failed (%s), falling back to send: %s", cb.data, exc)
+    try:
+        if hasattr(cb.message, "answer"):
             await cb.message.answer(text, parse_mode="HTML", reply_markup=reply_markup)
-        except TelegramAPIError:
-            pass
+        elif cb.bot is not None:
+            await cb.bot.send_message(cb.message.chat.id, text, parse_mode="HTML", reply_markup=reply_markup)
+    except TelegramAPIError as exc2:
+        logger.warning("_safe_edit fallback send failed (%s): %s", cb.data, exc2)
 
 
 def _user_profile_link(user_id: int, full_name: str) -> str:

@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import logging
 import time
 from typing import Any, Awaitable, Callable, Dict
 
@@ -7,6 +8,8 @@ from aiogram import BaseMiddleware
 from aiogram.types import CallbackQuery, Message, TelegramObject
 
 from bot.config import Config
+
+logger = logging.getLogger(__name__)
 
 
 class RateLimitMiddleware(BaseMiddleware):
@@ -59,6 +62,7 @@ class RateLimitMiddleware(BaseMiddleware):
             if (event.data or "").startswith(("night:", "vote:", "lynch:", "wsp:")):
                 return await handler(event, data)
             if not self.check_allowed(event.from_user.id, "cb"):
+                logger.info("RateLimit blocked callback user=%s data=%r", event.from_user.id, event.data)
                 await event.answer("⏳ Biroz kuting...", show_alert=False)
                 return None
 

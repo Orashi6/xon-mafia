@@ -131,8 +131,9 @@ class ForceSubscribeMiddleware(BaseMiddleware):
         if isinstance(event, Message):
             await event.answer(build_force_sub_text(), parse_mode="HTML", reply_markup=kb)
         elif isinstance(event, CallbackQuery):
+            logger.info("ForceSubscribe blocked callback user=%s data=%r missing=%d", user_id, event.data, len(missing))
             await event.answer("📢 Avval kanallarga obuna bo'ling!", show_alert=True)
-            if event.message is not None:
+            if event.message is not None and hasattr(event.message, "edit_text"):
                 try:
                     await event.message.edit_text(
                         build_force_sub_text(),

@@ -443,6 +443,7 @@ async def on_inline_query(
 
     try:
         await inline_query.answer(results[:5], cache_time=0, is_personal=True)
+        logger.info("Inline answered: user=%s query=%r results=%d", user.id, query, len(results[:5]))
     except TelegramAPIError as exc:
         logger.warning("Inline query answer failed: %s", exc)
 
