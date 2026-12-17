@@ -881,6 +881,15 @@ def test_chat_keeper_composable_combos_and_group_mgmt(tmp_path: Path):
     c7 = parse_keeper_combo("del", "15 daqiqa oldin")
     assert c7 is not None and c7.actions == {"del"} and c7.duration is None and c7.reason == "15 daqiqa oldin"
 
+    # Short 2-letter tokens like 'db'/'dm'/'dw' without prefix are treated as reason, NOT ban/mute/warn!
+    c8 = parse_keeper_combo("del", "db")
+    assert c8 is not None and c8.actions == {"del"} and c8.reason == "db"
+    c9 = parse_keeper_combo("del", "dm yozma")
+    assert c9 is not None and c9.actions == {"del"} and c9.reason == "dm yozma"
+    # While explicit '.db' / '/db' as primary command still works as del+ban
+    c10 = parse_keeper_combo("db", "spam")
+    assert c10 is not None and c10.actions == {"del", "ban"} and c10.reason == "spam"
+
     # 3. _is_keeper_message preserves '/tag <text>' for game_group's group call
     assert _is_keeper_message(SimpleNamespace(text="/tag O'yinga kiring!", reply_to_message=None)) is False
     assert _is_keeper_message(SimpleNamespace(text="/tag", reply_to_message=None)) is False
@@ -980,7 +989,7 @@ def test_chat_keeper_composable_combos_and_group_mgmt(tmp_path: Path):
             send_events = [c for c in api_calls if c[0] == "send"]
             assert len(send_events) == 1
             combo_txt, combo_kb = send_events[0][2], send_events[0][3]
-            assert "1/3" in combo_txt and "Mute" in combo_txt and "spam" in combo_txt
+            assert "1/3" in combo_txt and "Mute" in combo_txt and "spam" in combo_txt and "°" not in combo_txt
             assert combo_kb is not None and len(combo_kb.inline_keyboard[0]) == 2
             cb_datas = [b.callback_data for b in combo_kb.inline_keyboard[0]]
             assert "ck:unwarn:-100555:200" in cb_datas and "ck:unmute:-100555:200" in cb_datas
@@ -989,6 +998,21 @@ def test_chat_keeper_composable_combos_and_group_mgmt(tmp_path: Path):
             assert remaining_kb is not None and len(remaining_kb.inline_keyboard[0]) == 1
             assert remaining_kb.inline_keyboard[0][0].callback_data == "ck:unmute:-100555:200"
             assert _strip_clicked_button(remaining_kb, "ck:unmute:-100555:200") is None
+
+            # A2) .del db -> ONLY deletes message (with reason 'db'), NEVER bans!
+            api_calls.clear()
+            m_del_db, _, del_db_flags = _make_msg(".del db")
+            await on_chat_keeper_command(m_del_db, cfg, db)
+            assert ("del_reply", 55) in del_db_flags
+            assert not any(c[0] == "ban" for c in api_calls)
+            assert any(c[0] == "send" and "db" in c[2] for c in api_calls)
+
+            # A3) Pure .warn has NO '°' degree sign
+            api_calls.clear()
+            m_warn_only, _, _ = _make_msg(".warn qoidabuzar")
+            await on_chat_keeper_command(m_warn_only, cfg, db)
+            warn_sends = [c[2] for c in api_calls if c[0] == "send"]
+            assert len(warn_sends) == 1 and "2/3" in warn_sends[0] and "°" not in warn_sends[0]
 
             # B) /del kick reklama -> deletes + ban + unban
             api_calls.clear()

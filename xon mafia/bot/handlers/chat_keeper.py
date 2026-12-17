@@ -34,6 +34,11 @@ MODER_EXTRA_CMDS = frozenset({
 })
 MODER_ALLOWED_ACTIONS = frozenset({"del", "warn", "mute"})
 
+# Bare (unprefixed) words allowed as secondary actions inside a combo (e.g. '/del warn mute').
+# Short 2-3 letter shorthands like 'db', 'dm', 'dw', 'dk' are intentionally excluded here so
+# reasons like '.del db' or '.del dm yozma' are NEVER misread as 'del+ban' or 'del+mute'.
+SECONDARY_ACTION_WORDS = frozenset({"del", "delete", "warn", "mute", "ban", "kick"})
+
 ACTION_TOKEN_MAP: Dict[str, Tuple[str, ...]] = {
     "del": ("del",),
     "delete": ("del",),
@@ -106,15 +111,21 @@ def parse_keeper_combo(cmd: str, args: str) -> Optional[KeeperCombo]:
     idx = 0
     while idx < len(tokens):
         raw_tok = tokens[idx]
+        has_prefix = raw_tok.startswith((".", "/"))
         clean_action = raw_tok.lstrip("./").lower()
-        # 1. Check if token is another moderation action keyword (also supports '+'-joined like del+warn+mute)
-        if clean_action in ACTION_TOKEN_MAP:
+        # 1. Check if token is another moderation action keyword.
+        # Unprefixed tokens must be full action words (del/warn/mute/ban/kick) so short reasons
+        # like '.del db' or '.del dm' stay as the reason instead of triggering del+ban / del+mute.
+        if clean_action in ACTION_TOKEN_MAP and (has_prefix or clean_action in SECONDARY_ACTION_WORDS):
             combo.actions.update(ACTION_TOKEN_MAP[clean_action])
             idx += 1
             continue
         if "+" in clean_action:
             plus_parts = [p.lstrip("./") for p in clean_action.split("+") if p.lstrip("./")]
-            if plus_parts and all(p in ACTION_TOKEN_MAP for p in plus_parts):
+            if plus_parts and all(
+                p in ACTION_TOKEN_MAP and (has_prefix or p in SECONDARY_ACTION_WORDS)
+                for p in plus_parts
+            ):
                 for p in plus_parts:
                     combo.actions.update(ACTION_TOKEN_MAP[p])
                 idx += 1
@@ -133,9 +144,13 @@ def parse_keeper_combo(cmd: str, args: str) -> Optional[KeeperCombo]:
         if combo.duration is None and not (raw_tok.isdigit() and len(raw_tok) >= 5):
             # Look ahead to see if 'mute' is in actions or anywhere in remaining prefix tokens
             has_mute_context = "mute" in combo.actions or any(
-                any(
-                    part in ("mute", "dm", "delmute", "dmute", "wm", "warnmute", "dwm", "delwarnmute")
-                    for part in t.lstrip("./").lower().split("+")
+                (
+                    t.lstrip("./").lower() == "mute"
+                    or (
+                        t.startswith((".", "/"))
+                        and t.lstrip("./").lower() in ("dm", "delmute", "dmute", "wm", "warnmute", "dwm", "delwarnmute")
+                    )
+                    or ("+" in t and "mute" in t.lstrip("./").lower().split("+"))
                 )
                 for t in tokens[idx + 1:]
             )
@@ -1417,7 +1432,7 @@ async def on_chat_keeper_command(message: Message, config: Config, db: Database)
                         await message.bot.send_message(
                             chat_id=message.chat.id,
                             text=(
-                                f"{del_prefix}{user_tag} <b>{MAX_WARNS}°</b> marta ogohlantirildi ({MAX_WARNS}/{MAX_WARNS}).\n"
+                                f"{del_prefix}{user_tag} <b>{MAX_WARNS}</b> marta ogohlantirildi ({MAX_WARNS}/{MAX_WARNS}).\n"
                                 "<i>Auto-mute uchun botga cheklash huquqi kerak.</i>"
                             ),
                             parse_mode="HTML",
@@ -1426,7 +1441,7 @@ async def on_chat_keeper_command(message: Message, config: Config, db: Database)
                 await message.bot.send_message(
                     chat_id=message.chat.id,
                     text=(
-                        f"{del_prefix}{user_tag} <b>{w_cnt}°</b> marta ogohlantirildi ({w_cnt}/{MAX_WARNS})."
+                        f"{del_prefix}{user_tag} <b>{w_cnt}</b> marta ogohlantirildi ({w_cnt}/{MAX_WARNS})."
                         f"{_reason_line(reason)}{footer_note}"
                     ),
                     parse_mode="HTML",
@@ -1435,7 +1450,7 @@ async def on_chat_keeper_command(message: Message, config: Config, db: Database)
                 return
 
             warned_lines = [
-                (f"• {tag} — 3/3 mute 🔇" if (wc or 0) >= MAX_WARNS else f"• {tag} — <b>{wc}°</b> ({wc}/{MAX_WARNS})")
+                (f"• {tag} — 3/3 mute 🔇" if (wc or 0) >= MAX_WARNS else f"• {tag} — <b>{wc}</b> ({wc}/{MAX_WARNS})")
                 for _, tag, wc, _, _, _, _ in per_user
             ]
             markup = _bulk_cancel_kb("unwarn", message.chat.id, warned_ids) if warned_ids else None
@@ -1525,7 +1540,7 @@ async def on_chat_keeper_command(message: Message, config: Config, db: Database)
             if w_cnt >= MAX_WARNS:
                 lines.append(f"• ⚠️ Ogohlantirildi: <b>{MAX_WARNS}/{MAX_WARNS}</b> (nollashtirildi)")
             else:
-                lines.append(f"• ⚠️ Ogohlantirildi: <b>{w_cnt}°</b> ({w_cnt}/{MAX_WARNS})")
+                lines.append(f"• ⚠️ Ogohlantirildi: <b>{w_cnt}</b> ({w_cnt}/{MAX_WARNS})")
         if want_mute:
             if was_muted:
                 m_str = f"<b>{_fmt_uz_dt(mute_until)}</b> gacha" if mute_until is not None else "<b>Abadiy</b>"
