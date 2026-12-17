@@ -3,6 +3,7 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 import asyncio
 import datetime as dt
+import logging
 import re
 import secrets
 import time
@@ -15,6 +16,7 @@ from aiogram.filters import Command, CommandObject
 from aiogram.methods import TelegramMethod
 from aiogram.types import (
     CallbackQuery,
+    ChatMemberUpdated,
     ChatPermissions,
     InlineKeyboardButton,
     InlineKeyboardMarkup,
@@ -364,7 +366,8 @@ async def send_group_log(
         return
     try:
         gs = await db.get_group_settings(chat.id)
-    except Exception:
+    except Exception as exc:
+        logging.warning("send_group_log get_group_settings failed chat=%s: %s", chat.id, exc)
         return
     log_chat_id = int(getattr(gs, "log_chat_id", 0) or 0)
     if not log_chat_id or log_chat_id == chat.id:
@@ -382,8 +385,8 @@ async def send_group_log(
         kwargs["reply_markup"] = reply_markup
     try:
         await bot.send_message(**kwargs)
-    except TelegramAPIError:
-        pass
+    except TelegramAPIError as exc:
+        logging.warning("send_group_log send_message failed chat=%s log_chat=%s: %s", chat.id, log_chat_id, exc)
 
 
 def format_del_notice(target_id: Optional[int], target_name: str, reason: str = "") -> Optional[str]:
@@ -2202,6 +2205,13 @@ async def on_chat_keeper_command(message: Message, config: Config, db: Database)
             parse_mode="HTML",
             reply_markup=kb,
         )
+        await send_group_log(
+            message.bot,
+            db,
+            message.chat,
+            "🚫 Kanal ban qilindi",
+            f"👮 Admin: {_actor_tag(message.from_user)}\n📢 Kanal: {ch_list}{_reason_line(reason)}",
+        )
         return
 
     # Filter out protected targets (admins, bot, and moders when actor is moder)
@@ -2823,3 +2833,89 @@ async def cb_chat_keeper_bulk_undo(cb: CallbackQuery, config: Config, db: Databa
             f"👮 Admin: {_actor_tag(cb.from_user)}\n🎯 IDlar: {', '.join(f'<code>{x}</code>' for x in target_ids)}",
         )
     await cb.answer("✅ Bekor qilindi")
+
+
+@router.chat_member(F.chat.type.in_({"group", "supergroup"}))
+async def on_native_chat_member_update(event: ChatMemberUpdated, db: Database) -> None:
+    """Log manual Telegram UI mutes, unmutes, bans, unbans, and admin role changes to group log chat."""
+    global _cached_bot_id
+    if event.bot is None or event.from_user is None:
+        return
+    if _cached_bot_id is None:
+        try:
+            _cached_bot_id = (await event.bot.get_me()).id
+        except TelegramAPIError:
+            pass
+    # Actions done by the bot itself (/mute, /ban, /admin, etc.) are already logged with command context.
+    if _cached_bot_id is not None and event.from_user.id == _cached_bot_id:
+        return
+
+    old_m = event.old_chat_member
+    new_m = event.new_chat_member
+    target_u = getattr(new_m, "user", None) or getattr(old_m, "user", None)
+    if target_u is None or getattr(target_u, "is_bot", False):
+        return
+    # Self join/leave is handled by new_chat_members / left_chat_member service message handlers.
+    if target_u.id == event.from_user.id:
+        return
+
+    old_s = getattr(old_m, "status", "")
+    new_s = getattr(new_m, "status", "")
+    old_can_send = bool(getattr(old_m, "can_send_messages", old_s != "restricted"))
+    new_can_send = bool(getattr(new_m, "can_send_messages", new_s != "restricted"))
+
+    actor = _actor_tag(event.from_user)
+    target = _user_tag_id(target_u.id, getattr(target_u, "full_name", str(target_u.id)), getattr(target_u, "username", None))
+
+    if new_s == "restricted" and not new_can_send and (old_s != "restricted" or old_can_send):
+        until_dt = getattr(new_m, "until_date", None)
+        until_str = f"\nMuddat: <b>{_fmt_uz_dt(until_dt)}</b>" if until_dt else ""
+        await send_group_log(
+            event.bot,
+            db,
+            event.chat,
+            "🔇 Mute qilindi (Telegram)",
+            f"👮 Admin: {actor}\n🎯 Nishon: {target}{until_str}",
+        )
+    elif old_s == "restricted" and not old_can_send and (new_s == "member" or (new_s == "restricted" and new_can_send)):
+        await send_group_log(
+            event.bot,
+            db,
+            event.chat,
+            "🔊 Mutedan chiqarildi (Telegram)",
+            f"👮 Admin: {actor}\n🎯 Nishon: {target}",
+        )
+    elif old_s != "kicked" and new_s == "kicked":
+        await send_group_log(
+            event.bot,
+            db,
+            event.chat,
+            "🚫 Ban qilindi (Telegram)",
+            f"👮 Admin: {actor}\n🎯 Nishon: {target}",
+        )
+    elif old_s == "kicked" and new_s != "kicked":
+        await send_group_log(
+            event.bot,
+            db,
+            event.chat,
+            "🔓 Bandan chiqarildi (Telegram)",
+            f"👮 Admin: {actor}\n🎯 Nishon: {target}",
+        )
+    elif old_s != "administrator" and new_s == "administrator":
+        _invalidate_admin_cache(event.chat.id)
+        await send_group_log(
+            event.bot,
+            db,
+            event.chat,
+            "👮 Admin tayinlandi (Telegram)",
+            f"👮 Admin: {actor}\n🎯 Nishon: {target}",
+        )
+    elif old_s == "administrator" and new_s not in ("administrator", "creator", "kicked"):
+        _invalidate_admin_cache(event.chat.id)
+        await send_group_log(
+            event.bot,
+            db,
+            event.chat,
+            "⬇️ Adminlikdan olindi (Telegram)",
+            f"👮 Admin: {actor}\n🎯 Nishon: {target}",
+        )

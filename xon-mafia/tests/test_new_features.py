@@ -1406,6 +1406,7 @@ def test_dual_log_system_admin_and_group(tmp_path):
         _invalidate_admin_cache,
         cb_chat_keeper_undo,
         on_chat_keeper_command,
+        on_native_chat_member_update,
     )
     from bot.handlers.game_group import on_left_chat_member, on_new_chat_members
 
@@ -1513,6 +1514,38 @@ def test_dual_log_system_admin_and_group(tmp_path):
             )
             await cb_chat_keeper_undo(cb_undo, cfg, db)
             assert any(cid == group_log_id and "Warn bekor qilindi" in t for cid, t, _ in sent_msgs)
+
+            # 3b. Standalone /warn & /mute + native Telegram UI chat_member mute/ban log
+            sent_msgs.clear()
+            await on_chat_keeper_command(_mk_cmd("/warn qoidabuzarlik", reply_uid=502), cfg, db)
+            assert any(cid == group_log_id and "Ogohlantirish (Warn)" in t and "502" in t for cid, t, _ in sent_msgs)
+
+            sent_msgs.clear()
+            await on_chat_keeper_command(_mk_cmd("/mute 10m spamer", reply_uid=502), cfg, db)
+            assert any(cid == group_log_id and "Mute qilindi" in t and "502" in t for cid, t, _ in sent_msgs)
+
+            sent_msgs.clear()
+            native_mute_ev = SimpleNamespace(
+                chat=SimpleNamespace(id=chat_id, type="supergroup", title="Test Mafia"),
+                from_user=SimpleNamespace(id=101, full_name="Owner", username="grp_owner"),
+                old_chat_member=SimpleNamespace(status="member", user=SimpleNamespace(id=502, full_name="Vali", username="vali", is_bot=False)),
+                new_chat_member=SimpleNamespace(status="restricted", can_send_messages=False, until_date=None, user=SimpleNamespace(id=502, full_name="Vali", username="vali", is_bot=False)),
+                bot=fake_bot,
+            )
+            await on_native_chat_member_update(native_mute_ev, db)
+            assert any(cid == group_log_id and "Mute qilindi (Telegram)" in t and "502" in t for cid, t, _ in sent_msgs)
+
+            # Bot's own chat_member change is skipped to prevent duplicate logs
+            sent_msgs.clear()
+            bot_mute_ev = SimpleNamespace(
+                chat=SimpleNamespace(id=chat_id, type="supergroup", title="Test Mafia"),
+                from_user=SimpleNamespace(id=999, full_name="XonMafiaBot", username="bot"),
+                old_chat_member=SimpleNamespace(status="member", user=SimpleNamespace(id=502, full_name="Vali", username="vali", is_bot=False)),
+                new_chat_member=SimpleNamespace(status="restricted", can_send_messages=False, until_date=None, user=SimpleNamespace(id=502, full_name="Vali", username="vali", is_bot=False)),
+                bot=fake_bot,
+            )
+            await on_native_chat_member_update(bot_mute_ev, db)
+            assert not sent_msgs
 
             # 4. Member join & leave log to group_log_id
             sent_msgs.clear()
