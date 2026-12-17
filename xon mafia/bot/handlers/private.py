@@ -32,8 +32,13 @@ async def _safe_edit(cb: CallbackQuery, text: str, reply_markup=None) -> None:
         return
     try:
         await cb.message.edit_text(text, parse_mode="HTML", reply_markup=reply_markup)
-    except TelegramAPIError:
-        pass
+    except TelegramAPIError as exc:
+        if "message is not modified" in str(exc).lower():
+            return
+        try:
+            await cb.message.answer(text, parse_mode="HTML", reply_markup=reply_markup)
+        except TelegramAPIError:
+            pass
 
 
 def _user_profile_link(user_id: int, full_name: str) -> str:

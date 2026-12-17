@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 import datetime as dt
 import hashlib
+import logging
 import random
 import re
 import secrets
@@ -29,16 +30,29 @@ from bot.handlers.chat_keeper import _get_actor_rights, parse_mute_duration
 from bot.models.extras import get_league_for_rating
 
 router = Router(name="community")
+logger = logging.getLogger(__name__)
 
 # ---------------- BOUNDED IN-MEMORY STORES ----------------
 
-# Whisper store: token -> (sender_id, sender_name, target_ref_lower, secret_text, created_mono)
-_whisper_store: Dict[str, Tuple[int, str, str, str, float]] = {}
+# Whisper store: token -> (sender_id, sender_name, targets_lower, secret_text, created_mono)
+_whisper_store: Dict[str, Tuple[int, str, List[str], str, float]] = {}
 MAX_WHISPERS = 2000
 
-# Karma cooldown: (chat_id, giver_id, receiver_id) -> monotonic timestamp
+# Multi-layered Karma anti-flood cooldowns:
+# 1) Pair cooldown: 30 min between same giver -> receiver in a chat
+# 2) Giver cooldown: 3 min between ANY two karma grants by same giver in a chat
+# 3) Chat burst cooldown: min 12s between passive karma replies in one group
 _karma_cooldown: Dict[Tuple[int, int, int], float] = {}
-KARMA_COOLDOWN_SECONDS = 60.0
+_karma_giver_cooldown: Dict[Tuple[int, int], float] = {}
+_karma_chat_cooldown: Dict[int, float] = {}
+KARMA_COOLDOWN_SECONDS = 1800.0
+KARMA_PAIR_COOLDOWN_SECONDS = KARMA_COOLDOWN_SECONDS
+KARMA_GIVER_COOLDOWN_SECONDS = 180.0
+KARMA_CHAT_BURST_SECONDS = 12.0
+KARMA_NOTICE_DELETE_SECONDS = 20
+
+# Background task tracker for auto-delete and periodic activity flush
+_bg_tasks: Set[asyncio.Task] = set()
 
 # AFK mention reply cooldown: (chat_id, afk_uid) -> monotonic timestamp
 _afk_notify_cooldown: Dict[Tuple[int, int], float] = {}
@@ -56,13 +70,57 @@ COMMUNITY_CMD_RE = re.compile(
 )
 
 KARMA_TRIGGER_RE = re.compile(
-    r"^(?:\+{1,3}|👍|❤️|🔥|rahmat|raxmat|tashakkur|spasibo|sps|thanks|thx)(?:[!.\s]*)$",
+    r"^(?:\+{1,3}|rahmat|raxmat|tashakkur|spasibo|sps|thanks|thx)(?:[!.\s]*)$",
     re.IGNORECASE,
 )
 
 HASH_NOTE_RE = re.compile(r"^#([a-zA-Z0-9_'\-]{2,32})$")
 MENTION_RE = re.compile(r"@([a-zA-Z0-9_]{3,32})")
-WHISPER_QUERY_RE = re.compile(r"^(@[a-zA-Z0-9_]{3,32}|\d{5,15})\s+(.+)$", re.DOTALL)
+_WHISPER_TARGET_RE = re.compile(r"^(?:@[a-zA-Z0-9_]{3,32}|\d{5,15})$")
+
+
+def _is_whisper_target(tok: str) -> bool:
+    return bool(_WHISPER_TARGET_RE.match(tok))
+
+
+def parse_whisper_query(query: str) -> Optional[Tuple[List[str], str]]:
+    """Parse both '@user matn' and 'matn @user' (single or multiple recipients).
+
+    Examples:
+      '@ali Salom' -> (['@ali'], 'Salom')
+      'Salom qalaysan @ali' -> (['@ali'], 'Salom qalaysan')
+      '@ali @vali Sirli gap' -> (['@ali', '@vali'], 'Sirli gap')
+      'Sirli gap @ali @vali' -> (['@ali', '@vali'], 'Sirli gap')
+      '602 Salom' -> (['602'], 'Salom')
+    """
+    text = (query or "").strip()
+    if not text:
+        return None
+    low = text.lower()
+    if low.startswith(("moslik ", "ship ", "juft ", "tanla ", "pick ")):
+        return None
+
+    parts = text.split()
+    n = len(parts)
+    start = 0
+    while start < n and _is_whisper_target(parts[start]):
+        start += 1
+    end = n
+    while end > start and _is_whisper_target(parts[end - 1]):
+        end -= 1
+
+    raw_targets: List[str] = []
+    seen: Set[str] = set()
+    for t in parts[:start] + parts[end:]:
+        norm = t.lstrip("@").lower()
+        if norm not in seen and len(raw_targets) < 5:
+            seen.add(norm)
+            raw_targets.append(t)
+
+    secret_text = " ".join(parts[start:end]).strip()
+    if not raw_targets or not secret_text:
+        return None
+    return raw_targets, secret_text
 
 
 def _profile_link(user_id: int, full_name: str) -> str:
@@ -110,20 +168,31 @@ def compute_compatibility(name_a: str, name_b: str, *, day_key: Optional[str] = 
     return pct, bar, verdict
 
 
-def _create_whisper(sender_id: int, sender_name: str, target_ref: str, secret_text: str) -> str:
+async def _create_whisper(
+    db: Database,
+    sender_id: int,
+    sender_name: str,
+    targets: List[str],
+    secret_text: str,
+) -> str:
     if len(_whisper_store) >= MAX_WHISPERS:
-        # Evict oldest 20% entries
         oldest = sorted(_whisper_store.items(), key=lambda kv: kv[1][4])[: MAX_WHISPERS // 5]
         for k, _ in oldest:
             _whisper_store.pop(k, None)
     token = secrets.token_hex(5)
+    norm_targets = [t.strip().lstrip("@").lower() for t in targets if t.strip()]
+    clean_secret = secret_text.strip()[:190]
     _whisper_store[token] = (
         sender_id,
         sender_name[:48],
-        target_ref.strip().lstrip("@").lower(),
-        secret_text.strip()[:190],
+        norm_targets,
+        clean_secret,
         time.monotonic(),
     )
+    try:
+        await db.save_whisper(token, sender_id, sender_name, norm_targets, clean_secret)
+    except Exception as exc:
+        logger.warning("Whisper DB persist failed: %s", exc)
     return token
 
 
@@ -206,32 +275,31 @@ async def on_inline_query(
     bot_uname = game_manager.bot_username or ""
     results: List[InlineQueryResultArticle] = []
 
-    # 1. Whisper mode: '@bot @username secret message' or '@bot 123456789 secret message'
-    w_match = WHISPER_QUERY_RE.match(query)
-    if w_match:
-        target_raw = w_match.group(1)
-        secret_msg = w_match.group(2).strip()
-        if secret_msg:
-            token = _create_whisper(user.id, user.full_name, target_raw, secret_msg)
-            display_target = escape(target_raw)
-            kb = InlineKeyboardMarkup(
-                inline_keyboard=[[InlineKeyboardButton(text="🔓 O'qish", callback_data=f"wsp:{token}")]]
-            )
-            results.append(
-                InlineQueryResultArticle(
-                    id=f"wsp_{token}",
-                    title=f"🤫 {target_raw} uchun sirli xabar",
-                    description=secret_msg[:80],
-                    input_message_content=InputTextMessageContent(
-                        message_text=(
-                            f"🤫 <b>{display_target}</b> uchun sirli xabar\n"
-                            "<i>Faqat u va yuboruvchi o'qiy oladi.</i>"
-                        ),
-                        parse_mode="HTML",
+    # 1. Whisper mode: '@bot @username matn' OR '@bot matn @username' (supports multiple targets & numeric IDs)
+    parsed_w = parse_whisper_query(query)
+    if parsed_w is not None:
+        raw_targets, secret_msg = parsed_w
+        token = await _create_whisper(db, user.id, user.full_name, raw_targets, secret_msg)
+        targets_display = ", ".join(escape(t) for t in raw_targets)
+        title_targets = ", ".join(raw_targets)
+        kb = InlineKeyboardMarkup(
+            inline_keyboard=[[InlineKeyboardButton(text="🔓 O'qish", callback_data=f"wsp:{token}")]]
+        )
+        results.append(
+            InlineQueryResultArticle(
+                id=f"wsp_{token}",
+                title=f"🤫 {title_targets} uchun sirli xabar",
+                description=secret_msg[:80],
+                input_message_content=InputTextMessageContent(
+                    message_text=(
+                        f"🤫 <b>{targets_display}</b> uchun sirli xabar\n"
+                        "<i>Faqat manzil egasi va yuboruvchi o'qiy oladi.</i>"
                     ),
-                    reply_markup=kb,
-                )
+                    parse_mode="HTML",
+                ),
+                reply_markup=kb,
             )
+        )
 
     # 2. Compatibility meter: '@bot moslik Ali Vali' or '@bot @u1 @u2'
     low_q = query.lower()
@@ -349,15 +417,21 @@ async def on_inline_query(
 
     # Helpful whisper tip if user hasn't formed a full whisper yet
     if not results:
+        single_target = _is_whisper_target(query)
+        hint_title = (
+            "🤫 Endi xabar matnini yozing (masalan: @ali Salom!)"
+            if single_target
+            else "🤫 Sirli xabar: @user matn yoki matn @user"
+        )
         results.append(
             InlineQueryResultArticle(
                 id="hint_whisper",
-                title="🤫 Sirli xabar: @username Matn",
-                description="Masalan: @ali Salom, faqat sen o'qiysan!",
+                title=hint_title,
+                description="Misol: @ali Salom · yoki · Salom @ali",
                 input_message_content=InputTextMessageContent(
                     message_text=(
                         "💡 <b>Inline imkoniyatlar:</b>\n"
-                        f"• <code>@{escape(bot_uname or 'bot')} @user matn</code> — sirli xabar\n"
+                        f"• <code>@{escape(bot_uname or 'bot')} @user matn</code> (yoki <code>matn @user</code>) — sirli xabar\n"
                         f"• <code>@{escape(bot_uname or 'bot')} moslik Ali Vali</code> — moslik foizi\n"
                         f"• <code>@{escape(bot_uname or 'bot')} tanla Osh, Pizza</code> — adolatli tanlov\n"
                         f"• <code>@{escape(bot_uname or 'bot')}</code> — profil kartasi"
@@ -368,31 +442,52 @@ async def on_inline_query(
         )
 
     try:
-        await inline_query.answer(results[:5], cache_time=1, is_personal=True)
-    except TelegramAPIError:
-        pass
+        await inline_query.answer(results[:5], cache_time=0, is_personal=True)
+    except TelegramAPIError as exc:
+        logger.warning("Inline query answer failed: %s", exc)
 
 
 @router.callback_query(F.data.startswith("wsp:"))
-async def cb_open_whisper(cb: CallbackQuery) -> None:
+async def cb_open_whisper(cb: CallbackQuery, db: Database) -> None:
     token = (cb.data or "").split(":", 1)[1] if ":" in (cb.data or "") else ""
     entry = _whisper_store.get(token)
+    if entry is None and token:
+        db_row = await db.get_whisper(token)
+        if db_row is not None:
+            entry = (
+                int(db_row["sender_id"]),
+                str(db_row["sender_name"]),
+                list(db_row["targets"]),
+                str(db_row["secret_text"]),
+                time.monotonic(),
+            )
+            if len(_whisper_store) < MAX_WHISPERS:
+                _whisper_store[token] = entry
     if entry is None:
         await cb.answer("⏳ Bu sirli xabar muddati tugagan.", show_alert=True)
         return
 
-    sender_id, sender_name, target_ref, secret_text, _ = entry
+    sender_id, sender_name, targets, secret_text, _ = entry
     viewer_id = cb.from_user.id
     viewer_uname = (cb.from_user.username or "").lstrip("@").lower()
 
     is_sender = viewer_id == sender_id
-    is_recipient = (
-        (target_ref.isdigit() and int(target_ref) == viewer_id)
-        or (bool(viewer_uname) and viewer_uname == target_ref)
+    is_recipient = any(
+        (t.isdigit() and int(t) == viewer_id)
+        or (bool(viewer_uname) and viewer_uname == t)
+        for t in targets
     )
+    # DB username fallback in case viewer's Telegram update omitted username
+    if not is_sender and not is_recipient:
+        for t in targets:
+            if not t.isdigit():
+                prof = await db.find_user_by_username(t)
+                if prof is not None and prof.user_id == viewer_id:
+                    is_recipient = True
+                    break
 
     if not is_sender and not is_recipient:
-        shown = f"@{target_ref}" if not target_ref.isdigit() else f"ID {target_ref}"
+        shown = ", ".join(f"@{t}" if not t.isdigit() else f"ID {t}" for t in targets)
         await cb.answer(f"🔒 Bu sirli xabar faqat {shown} uchun!", show_alert=True)
         return
 
@@ -488,7 +583,7 @@ async def on_community_command(
         await message.answer(
             "✨ <b>Hamma uchun qulayliklar</b>\n\n"
             "<b>🌐 Istalgan chatda (Inline):</b>\n"
-            f"• <code>{escape(mention_ex)} @user matn</code> — 🤫 Sirli xabar (faqat u o'qiydi)\n"
+            f"• <code>{escape(mention_ex)} @user matn</code> (yoki <code>matn @user</code>) — 🤫 Sirli xabar (faqat u o'qiydi)\n"
             f"• <code>{escape(mention_ex)} moslik Ali Vali</code> — 💞 Kunlik moslik foizi\n"
             f"• <code>{escape(mention_ex)} tanla Osh, Pizza</code> — 🎯 Adolatli tanlov\n"
             f"• <code>{escape(mention_ex)}</code> — 🃏 Profil va liga kartasini ulashish\n\n"
@@ -734,6 +829,24 @@ async def on_community_command(
 
 # ---------------- PASSIVE GROUP HOOK (ACTIVITY + AFK + KARMA + #NOTE) ----------------
 
+def _spawn_bg(coro) -> None:
+    try:
+        task = asyncio.create_task(coro)
+        _bg_tasks.add(task)
+        task.add_done_callback(_bg_tasks.discard)
+    except RuntimeError:
+        pass
+
+
+async def _delete_later(msg: Any, delay_seconds: int) -> None:
+    try:
+        await asyncio.sleep(delay_seconds)
+        if msg is not None and hasattr(msg, "delete"):
+            await msg.delete()
+    except (asyncio.CancelledError, TelegramAPIError):
+        pass
+
+
 async def _try_give_karma(message: Message, db: Database, *, explicit: bool = False) -> bool:
     if (
         message.from_user is None
@@ -749,27 +862,61 @@ async def _try_give_karma(message: Message, db: Database, *, explicit: bool = Fa
         return False
 
     now = time.monotonic()
-    key = (message.chat.id, giver.id, target.id)
-    last = _karma_cooldown.get(key)
-    if last is not None and (now - last) < KARMA_COOLDOWN_SECONDS:
+    chat_id = message.chat.id
+    pair_key = (chat_id, giver.id, target.id)
+    giver_key = (chat_id, giver.id)
+
+    # 1. Pair cooldown (30 min per giver -> receiver)
+    last_pair = _karma_cooldown.get(pair_key)
+    if last_pair is not None and (now - last_pair) < KARMA_PAIR_COOLDOWN_SECONDS:
         if explicit:
-            wait = int(KARMA_COOLDOWN_SECONDS - (now - last)) + 1
-            await message.answer(f"⏳ Bu foydalanuvchiga {wait}s dan keyin yana obro' bera olasiz.")
+            wait = int(KARMA_PAIR_COOLDOWN_SECONDS - (now - last_pair)) + 1
+            await message.answer(
+                f"⏳ Bu foydalanuvchiga <b>{_format_duration_short(wait)}</b> dan keyin yana obro' bera olasiz.",
+                parse_mode="HTML",
+            )
         return False
 
+    # 2. Giver cooldown (3 min between any two karma grants by same giver)
+    last_giver = _karma_giver_cooldown.get(giver_key)
+    if last_giver is not None and (now - last_giver) < KARMA_GIVER_COOLDOWN_SECONDS:
+        if explicit:
+            wait = int(KARMA_GIVER_COOLDOWN_SECONDS - (now - last_giver)) + 1
+            await message.answer(
+                f"⏳ Navbatdagi obro'ni <b>{_format_duration_short(wait)}</b> dan keyin bera olasiz.",
+                parse_mode="HTML",
+            )
+        return False
+
+    # 3. Chat burst cooldown (prevents Telegram 429 flood in active groups)
+    if not explicit:
+        last_chat = _karma_chat_cooldown.get(chat_id)
+        if last_chat is not None and (now - last_chat) < KARMA_CHAT_BURST_SECONDS:
+            return False
+
     if len(_karma_cooldown) > 5000:
-        cutoff = now - KARMA_COOLDOWN_SECONDS
-        _karma_cooldown.clear() if len(_karma_cooldown) > 10000 else None
+        cutoff = now - KARMA_PAIR_COOLDOWN_SECONDS
         for k in [k for k, ts in _karma_cooldown.items() if ts < cutoff]:
             _karma_cooldown.pop(k, None)
-    _karma_cooldown[key] = now
+    if len(_karma_giver_cooldown) > 5000:
+        cutoff_g = now - KARMA_GIVER_COOLDOWN_SECONDS
+        for k in [k for k, ts in _karma_giver_cooldown.items() if ts < cutoff_g]:
+            _karma_giver_cooldown.pop(k, None)
+    if len(_karma_chat_cooldown) > 2000:
+        _karma_chat_cooldown.clear()
 
-    new_karma = await db.add_group_karma(message.chat.id, target.id, target.full_name, delta=1)
-    await message.answer(
+    _karma_cooldown[pair_key] = now
+    _karma_giver_cooldown[giver_key] = now
+    _karma_chat_cooldown[chat_id] = now
+
+    new_karma = await db.add_group_karma(chat_id, target.id, target.full_name, delta=1)
+    sent = await message.answer(
         f"⭐ {_profile_link(target.id, target.full_name)} <b>+1</b> obro' oldi (Jami: <b>{new_karma}</b>) · "
         f"<i>{escape(giver.full_name)} dan</i>",
         parse_mode="HTML",
     )
+    if sent is not None and hasattr(sent, "delete"):
+        _spawn_bg(_delete_later(sent, KARMA_NOTICE_DELETE_SECONDS))
     return True
 
 
@@ -782,68 +929,67 @@ async def handle_group_community_passive(message: Message, db: Database) -> None
     sender = message.from_user
     text = (message.text or message.caption or "").strip()
 
-    # 1. Record group activity (total & today's messages)
-    try:
-        await db.record_group_activity(chat_id, sender.id, sender.full_name)
-    except Exception:
-        pass
+    # 1. Queue group activity in RAM & flush periodically in a background batch (0ms hot path)
+    db.queue_group_activity(chat_id, sender.id, sender.full_name)
+    _spawn_bg(db.flush_group_activity())
 
-    # 2. Auto-clear sender's own AFK status on speaking
-    prev_afk = await db.clear_user_afk(sender.id)
-    if prev_afk is not None:
-        elapsed = max(1, int(dt.datetime.now(dt.timezone.utc).timestamp()) - int(prev_afk["since_ts"]))
-        try:
-            await message.answer(
-                f"👋 {_profile_link(sender.id, sender.full_name)} qaytdi! "
-                f"<i>(AFK: {_format_duration_short(elapsed)})</i>",
-                parse_mode="HTML",
-            )
-        except TelegramAPIError:
-            pass
+    # 2. Auto-clear sender's own AFK status on speaking + check AFK mentions only if anyone is AFK
+    if await db.has_any_afk_users():
+        prev_afk = await db.clear_user_afk(sender.id)
+        if prev_afk is not None:
+            elapsed = max(1, int(dt.datetime.now(dt.timezone.utc).timestamp()) - int(prev_afk["since_ts"]))
+            try:
+                await message.answer(
+                    f"👋 {_profile_link(sender.id, sender.full_name)} qaytdi! "
+                    f"<i>(AFK: {_format_duration_short(elapsed)})</i>",
+                    parse_mode="HTML",
+                )
+            except TelegramAPIError:
+                pass
 
-    # 3. Notify if replying to or mentioning an AFK user
-    afk_targets: List[Dict[str, Any]] = []
-    seen_afk: Set[int] = set()
-    if (
-        message.reply_to_message is not None
-        and message.reply_to_message.from_user is not None
-        and message.reply_to_message.from_user.id != sender.id
-    ):
-        ru = message.reply_to_message.from_user
-        rec = await db.get_user_afk(ru.id)
-        if rec is not None:
-            seen_afk.add(ru.id)
-            afk_targets.append(rec)
+        # 3. Notify if replying to or mentioning an AFK user
+        afk_targets: List[Dict[str, Any]] = []
+        seen_afk: Set[int] = set()
+        if (
+            message.reply_to_message is not None
+            and message.reply_to_message.from_user is not None
+            and message.reply_to_message.from_user.id != sender.id
+        ):
+            ru = message.reply_to_message.from_user
+            rec = await db.get_user_afk(ru.id)
+            if rec is not None:
+                seen_afk.add(ru.id)
+                afk_targets.append(rec)
 
-    if text:
-        for uname in MENTION_RE.findall(text)[:3]:
-            prof = await db.find_user_by_username(uname)
-            if prof is not None and prof.user_id != sender.id and prof.user_id not in seen_afk:
-                rec = await db.get_user_afk(prof.user_id)
-                if rec is not None:
-                    seen_afk.add(prof.user_id)
-                    afk_targets.append(rec)
+        if text:
+            for uname in MENTION_RE.findall(text)[:3]:
+                prof = await db.find_user_by_username(uname)
+                if prof is not None and prof.user_id != sender.id and prof.user_id not in seen_afk:
+                    rec = await db.get_user_afk(prof.user_id)
+                    if rec is not None:
+                        seen_afk.add(prof.user_id)
+                        afk_targets.append(rec)
 
-    now_mono = time.monotonic()
-    for rec in afk_targets[:2]:
-        uid = int(rec["user_id"])
-        cd_key = (chat_id, uid)
-        last_n = _afk_notify_cooldown.get(cd_key)
-        if last_n is not None and (now_mono - last_n) < AFK_NOTIFY_COOLDOWN_SECONDS:
-            continue
-        _afk_notify_cooldown[cd_key] = now_mono
-        elapsed = max(1, int(dt.datetime.now(dt.timezone.utc).timestamp()) - int(rec["since_ts"]))
-        r_txt = f" · Sabab: <i>{escape(rec['reason'])}</i>" if rec.get("reason") else ""
-        try:
-            await message.answer(
-                f"💤 <b>{escape(rec['full_name'])}</b> hozir AFK "
-                f"({_format_duration_short(elapsed)}){r_txt}",
-                parse_mode="HTML",
-            )
-        except TelegramAPIError:
-            pass
+        now_mono = time.monotonic()
+        for rec in afk_targets[:2]:
+            uid = int(rec["user_id"])
+            cd_key = (chat_id, uid)
+            last_n = _afk_notify_cooldown.get(cd_key)
+            if last_n is not None and (now_mono - last_n) < AFK_NOTIFY_COOLDOWN_SECONDS:
+                continue
+            _afk_notify_cooldown[cd_key] = now_mono
+            elapsed = max(1, int(dt.datetime.now(dt.timezone.utc).timestamp()) - int(rec["since_ts"]))
+            r_txt = f" · Sabab: <i>{escape(rec['reason'])}</i>" if rec.get("reason") else ""
+            try:
+                await message.answer(
+                    f"💤 <b>{escape(rec['full_name'])}</b> hozir AFK "
+                    f"({_format_duration_short(elapsed)}){r_txt}",
+                    parse_mode="HTML",
+                )
+            except TelegramAPIError:
+                pass
 
-    # 4. Karma trigger on reply ('+', '++', 'rahmat', 'raxmat', '👍', etc.)
+    # 4. Karma trigger on reply ('+', '++', 'rahmat', 'raxmat', etc.)
     if text and message.reply_to_message is not None and KARMA_TRIGGER_RE.match(text):
         await _try_give_karma(message, db, explicit=False)
         return

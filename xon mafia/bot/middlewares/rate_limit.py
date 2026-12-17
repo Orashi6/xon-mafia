@@ -55,8 +55,8 @@ class RateLimitMiddleware(BaseMiddleware):
         elif isinstance(event, CallbackQuery):
             if event.from_user.id in admin_ids:
                 return await handler(event, data)
-            # Never throttle urgent in-game action clicks
-            if (event.data or "").startswith(("night:", "vote:", "lynch:")):
+            # Never throttle urgent in-game action clicks or inline whispers
+            if (event.data or "").startswith(("night:", "vote:", "lynch:", "wsp:")):
                 return await handler(event, data)
             if not self.check_allowed(event.from_user.id, "cb"):
                 await event.answer("⏳ Biroz kuting...", show_alert=False)

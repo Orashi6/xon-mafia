@@ -11,7 +11,7 @@ from aiogram import Bot, Dispatcher
 from aiogram.client.default import DefaultBotProperties
 from aiogram.enums import ParseMode
 from aiogram.exceptions import TelegramAPIError
-from aiogram.types import BotCommand, BotCommandScopeChat
+from aiogram.types import BotCommand, BotCommandScopeChat, ErrorEvent
 
 from bot.config import load_config
 from bot.database import Database
@@ -163,12 +163,22 @@ async def run() -> None:
     dp["db"] = db
     dp["game_manager"] = game_manager
 
-    rate_limit = RateLimitMiddleware()
+    rate_limit = RateLimitMiddleware(msg_interval=0.8, cb_interval=0.25)
     force_sub = ForceSubscribeMiddleware()
     dp.message.middleware(rate_limit)
     dp.callback_query.middleware(rate_limit)
     dp.message.middleware(force_sub)
     dp.callback_query.middleware(force_sub)
+
+    @dp.error()
+    async def on_dispatcher_error(event: ErrorEvent) -> None:
+        logging.exception("Unhandled update error: %s", event.exception)
+        cq = getattr(event.update, "callback_query", None)
+        if cq is not None:
+            try:
+                await cq.answer("⚠️ Xatolik yuz berdi, qayta urinib ko'ring.", show_alert=False)
+            except TelegramAPIError:
+                pass
 
     dp.include_router(admin_router)
     dp.include_router(payments_router)

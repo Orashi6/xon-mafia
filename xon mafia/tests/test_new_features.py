@@ -1356,9 +1356,13 @@ def test_viral_inline_and_community_conveniences(tmp_path: Path):
     """Test Inline Whisper/Profile/Compatibility/Picker + Activity, Karma, AFK, Notes (#tag), Reminders, /tools."""
     from types import SimpleNamespace
     from bot.handlers.community import (
+        KARMA_TRIGGER_RE,
         _active_reminders,
         _afk_notify_cooldown,
+        _bg_tasks,
+        _karma_chat_cooldown,
         _karma_cooldown,
+        _karma_giver_cooldown,
         _reminder_tasks,
         _whisper_store,
         cb_open_whisper,
@@ -1366,6 +1370,7 @@ def test_viral_inline_and_community_conveniences(tmp_path: Path):
         handle_group_community_passive,
         on_community_command,
         on_inline_query,
+        parse_whisper_query,
     )
 
     async def scenario():
@@ -1377,6 +1382,8 @@ def test_viral_inline_and_community_conveniences(tmp_path: Path):
 
         chat_id = -100333444
         _karma_cooldown.clear()
+        _karma_giver_cooldown.clear()
+        _karma_chat_cooldown.clear()
         _afk_notify_cooldown.clear()
         _whisper_store.clear()
 
@@ -1422,6 +1429,16 @@ def test_viral_inline_and_community_conveniences(tmp_path: Path):
             return msg, answers
 
         try:
+            # 0. parse_whisper_query handles leading, trailing, multi-target, and rejects non-whispers
+            assert parse_whisper_query("@ali Salom") == (["@ali"], "Salom")
+            assert parse_whisper_query("Salom qalaysan @ali") == (["@ali"], "Salom qalaysan")
+            assert parse_whisper_query("@ali @vali Sirli") == (["@ali", "@vali"], "Sirli")
+            assert parse_whisper_query("Sirli @ali @vali") == (["@ali", "@vali"], "Sirli")
+            assert parse_whisper_query("60200 Salom") == (["60200"], "Salom")
+            assert parse_whisper_query("Salom 60200") == (["60200"], "Salom")
+            assert parse_whisper_query("@ali @vali") is None
+            assert parse_whisper_query("moslik @ali @vali") is None
+
             # 1. Inline Mode: Whisper + access control (recipient & sender allowed, stranger denied!)
             inline_results = []
 
@@ -1443,12 +1460,42 @@ def test_viral_inline_and_community_conveniences(tmp_path: Path):
             async def _cb_ans(txt="", show_alert=False):
                 alerts.append(txt)
 
-            await cb_open_whisper(SimpleNamespace(data=wsp_cb_data, from_user=SimpleNamespace(id=603, username="stranger"), answer=_cb_ans))
+            await cb_open_whisper(SimpleNamespace(data=wsp_cb_data, from_user=SimpleNamespace(id=603, username="stranger"), answer=_cb_ans), db)
             assert "faqat @vali_user" in alerts[-1]
 
             # Recipient (@vali_user) allowed!
-            await cb_open_whisper(SimpleNamespace(data=wsp_cb_data, from_user=SimpleNamespace(id=602, username="vali_user"), answer=_cb_ans))
+            await cb_open_whisper(SimpleNamespace(data=wsp_cb_data, from_user=SimpleNamespace(id=602, username="vali_user"), answer=_cb_ans), db)
             assert "Salom, sirli gap!" in alerts[-1]
+
+            # Trailing-username whisper + DB persistence after clearing _whisper_store (simulating restart)
+            inline_results.clear()
+            iq_trail = SimpleNamespace(
+                from_user=SimpleNamespace(id=601, full_name="Ali", username="ali_user"),
+                query="Salom maxfiy @vali_user",
+                answer=_iq_answer,
+            )
+            await on_inline_query(iq_trail, db, gm)
+            assert len(inline_results) == 1
+            trail_cb_data = inline_results[0].reply_markup.inline_keyboard[0][0].callback_data
+            _whisper_store.clear()  # Simulate bot restart!
+            await cb_open_whisper(SimpleNamespace(data=trail_cb_data, from_user=SimpleNamespace(id=602, username="vali_user"), answer=_cb_ans), db)
+            assert "Salom maxfiy" in alerts[-1]
+
+            # Multi-recipient whisper opens for both recipients and denies stranger
+            inline_results.clear()
+            iq_multi = SimpleNamespace(
+                from_user=SimpleNamespace(id=101, full_name="Owner", username="owner"),
+                query="@ali_user @vali_user Ikkalangizga",
+                answer=_iq_answer,
+            )
+            await on_inline_query(iq_multi, db, gm)
+            multi_cb_data = inline_results[0].reply_markup.inline_keyboard[0][0].callback_data
+            await cb_open_whisper(SimpleNamespace(data=multi_cb_data, from_user=SimpleNamespace(id=601, username="ali_user"), answer=_cb_ans), db)
+            assert "Ikkalangizga" in alerts[-1]
+            await cb_open_whisper(SimpleNamespace(data=multi_cb_data, from_user=SimpleNamespace(id=602, username="vali_user"), answer=_cb_ans), db)
+            assert "Ikkalangizga" in alerts[-1]
+            await cb_open_whisper(SimpleNamespace(data=multi_cb_data, from_user=SimpleNamespace(id=603, username="stranger"), answer=_cb_ans), db)
+            assert "faqat" in alerts[-1]
 
             # Empty inline query returns Profile Share card with referral link & Add to Group!
             inline_results.clear()
@@ -1465,16 +1512,34 @@ def test_viral_inline_and_community_conveniences(tmp_path: Path):
             p2 = compute_compatibility("Vali", "Ali", day_key="2026-12-17")
             assert p1 == p2 and 0 <= p1[0] <= 100
 
-            # 2. Passive Activity + Karma ('+' on reply) + /activ + /reptop
+            # 2. Passive Activity + Karma ('+' / 'rahmat' on reply; emojis NEVER trigger!) + /activ + /reptop
+            for emoji_txt in ("❤️", "🔥", "👍"):
+                assert KARMA_TRIGGER_RE.match(emoji_txt) is None
+
             m_chat1, _ = _mk("Salom hammaga!", from_id=601)
             await handle_group_community_passive(m_chat1, db)
+            m_emoji, ans_em = _mk("❤️", from_id=601, reply_uid=602, reply_name="Vali")
+            await handle_group_community_passive(m_emoji, db)
+            assert not ans_em and await db.get_group_karma(chat_id, 602) == 0
+
             m_chat2, ans_k = _mk("rahmat", from_id=601, reply_uid=602, reply_name="Vali")
             await handle_group_community_passive(m_chat2, db)
             assert ans_k and "+1" in ans_k[0][0] and await db.get_group_karma(chat_id, 602) == 1
 
+            # Giver (601) cannot spam '+' to another user (101) within 3-minute giver cooldown!
+            m_spam_passive, ans_sp = _mk("+", from_id=601, reply_uid=101, reply_name="Owner")
+            await handle_group_community_passive(m_spam_passive, db)
+            assert not ans_sp and await db.get_group_karma(chat_id, 101) == 0
+
+            # Explicit /rep informs giver about remaining wait time
+            m_spam_rep, ans_sr = _mk("/rep", from_id=601, reply_uid=101, reply_name="Owner")
+            await on_community_command(m_spam_rep, cfg, db, gm)
+            assert ans_sr and "Navbatdagi obro'ni" in ans_sr[0][0]
+
+            # Batched activity flushes accurately when /activ is called (4 messages from 601 above!)
             m_act, ans_act = _mk("/activ", from_id=601)
             await on_community_command(m_act, cfg, db, gm)
-            assert ans_act and "Ali" in ans_act[0][0] and ans_act[0][1] is not None
+            assert ans_act and "Ali" in ans_act[0][0] and "4" in ans_act[0][0] and ans_act[0][1] is not None
 
             m_rt, ans_rt = _mk("/reptop", from_id=601)
             await on_community_command(m_rt, cfg, db, gm)
@@ -1526,10 +1591,47 @@ def test_viral_inline_and_community_conveniences(tmp_path: Path):
         finally:
             for t in list(_reminder_tasks):
                 t.cancel()
+            for t in list(_bg_tasks):
+                t.cancel()
             _active_reminders.clear()
             await db.close()
 
     _run(scenario())
+
+
+def test_safe_edit_fallback_on_uneditable_message():
+    """Verify _safe_edit falls back to message.answer() when edit_text fails (e.g. >48h old or media message), while ignoring 'not modified'."""
+    from types import SimpleNamespace
+    from aiogram.exceptions import TelegramBadRequest
+    from bot.handlers.private import _safe_edit
+
+    async def scenario():
+        sent_answers = []
+
+        class _MediaOrOldMsg:
+            async def edit_text(self, *args, **kwargs):
+                raise TelegramBadRequest(method=None, message="Bad Request: there is no text in the message to edit")
+
+            async def answer(self, text, parse_mode=None, reply_markup=None):
+                sent_answers.append((text, parse_mode, reply_markup))
+
+        await _safe_edit(SimpleNamespace(message=_MediaOrOldMsg()), "Yangi ekran", reply_markup="KB")
+        assert sent_answers == [("Yangi ekran", "HTML", "KB")]
+
+        sent_answers.clear()
+
+        class _NotModifiedMsg:
+            async def edit_text(self, *args, **kwargs):
+                raise TelegramBadRequest(method=None, message="Bad Request: message is not modified")
+
+            async def answer(self, text, parse_mode=None, reply_markup=None):
+                sent_answers.append((text, parse_mode, reply_markup))
+
+        await _safe_edit(SimpleNamespace(message=_NotModifiedMsg()), "O'sha matn")
+        assert sent_answers == []
+
+    _run(scenario())
+
 
 
 

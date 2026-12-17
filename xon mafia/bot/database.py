@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 import datetime as dt
 import json
 import logging
@@ -524,6 +525,16 @@ POSTGRES_SCHEMA_STATEMENTS = [
     )
     """,
     """
+    CREATE TABLE IF NOT EXISTS whispers (
+        token TEXT PRIMARY KEY,
+        sender_id BIGINT NOT NULL,
+        sender_name TEXT NOT NULL,
+        targets TEXT NOT NULL,
+        secret_text TEXT NOT NULL,
+        created_ts BIGINT NOT NULL
+    )
+    """,
+    """
     CREATE TABLE IF NOT EXISTS clans (
         id BIGSERIAL PRIMARY KEY,
         name TEXT NOT NULL UNIQUE,
@@ -843,6 +854,15 @@ CREATE TABLE IF NOT EXISTS group_notes (
     PRIMARY KEY (chat_id, note_key)
 );
 
+CREATE TABLE IF NOT EXISTS whispers (
+    token TEXT PRIMARY KEY,
+    sender_id INTEGER NOT NULL,
+    sender_name TEXT NOT NULL,
+    targets TEXT NOT NULL,
+    secret_text TEXT NOT NULL,
+    created_ts INTEGER NOT NULL
+);
+
 CREATE TABLE IF NOT EXISTS clans (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     name TEXT NOT NULL UNIQUE,
@@ -982,6 +1002,9 @@ class Database:
         self._cache_group_settings: Dict[int, GroupSettings] = {}
         self._cache_group_moders: Dict[int, set[int]] = {}
         self._seen_group_members: set[tuple[int, int]] = set()
+        self._sqlite_write_lock: Optional[asyncio.Lock] = None
+        self._pending_activity: Dict[Tuple[int, int], Tuple[str, str, int]] = {}
+        self._activity_last_flush: float = 0.0
 
     @property
     def backend_label(self) -> str:
@@ -1117,6 +1140,10 @@ class Database:
             logger.info("Connected to local SQLite database: %s", self.target)
 
     async def close(self) -> None:
+        try:
+            await self.flush_group_activity(force=True)
+        except Exception:
+            pass
         if self._pool is not None:
             await self._pool.close()
             self._pool = None
@@ -1151,15 +1178,20 @@ class Database:
         else:
             if self._sqlite_conn is None:
                 raise RuntimeError("Database is not initialized. Call await db.init() first.")
-            session = _Session("sqlite", self._sqlite_conn)
-            try:
+            if write:
+                if self._sqlite_write_lock is None:
+                    self._sqlite_write_lock = asyncio.Lock()
+                async with self._sqlite_write_lock:
+                    session = _Session("sqlite", self._sqlite_conn)
+                    try:
+                        yield session
+                        await self._sqlite_conn.commit()
+                    except Exception:
+                        await self._sqlite_conn.rollback()
+                        raise
+            else:
+                session = _Session("sqlite", self._sqlite_conn)
                 yield session
-                if write:
-                    await self._sqlite_conn.commit()
-            except Exception:
-                if write:
-                    await self._sqlite_conn.rollback()
-                raise
 
     @staticmethod
     def _now_iso() -> str:
@@ -3691,31 +3723,54 @@ class Database:
     def _today_uz_key() -> str:
         return (dt.datetime.now(dt.timezone.utc) + dt.timedelta(hours=5)).strftime("%Y-%m-%d")
 
-    async def record_group_activity(self, chat_id: int, user_id: int, full_name: str) -> None:
+    def queue_group_activity(self, chat_id: int, user_id: int, full_name: str) -> None:
         clean_name = (full_name or str(user_id)).strip()[:64]
         today = self._today_uz_key()
+        key = (chat_id, user_id)
+        prev = self._pending_activity.get(key)
+        if prev is not None and prev[1] == today:
+            self._pending_activity[key] = (clean_name, today, prev[2] + 1)
+        else:
+            self._pending_activity[key] = (clean_name, today, 1)
+
+    async def flush_group_activity(self, *, force: bool = False) -> None:
+        if not self._pending_activity:
+            return
+        now = time.monotonic()
+        if not force and len(self._pending_activity) < 40 and (now - self._activity_last_flush) < 15.0:
+            return
+        batch = self._pending_activity
+        self._pending_activity = {}
+        self._activity_last_flush = now
         now_iso = self._now_iso()
         async with self._session(write=True) as s:
-            await s.execute(
-                """
-                INSERT INTO group_activity (chat_id, user_id, full_name, total_messages, day_key, day_messages, karma, last_msg_at)
-                VALUES (?, ?, ?, 1, ?, 1, 0, ?)
-                ON CONFLICT(chat_id, user_id) DO UPDATE SET
-                    full_name = EXCLUDED.full_name,
-                    total_messages = group_activity.total_messages + 1,
-                    day_messages = CASE
-                        WHEN group_activity.day_key = EXCLUDED.day_key THEN group_activity.day_messages + 1
-                        ELSE 1
-                    END,
-                    day_key = EXCLUDED.day_key,
-                    last_msg_at = EXCLUDED.last_msg_at
-                """,
-                chat_id,
-                user_id,
-                clean_name,
-                today,
-                now_iso,
-            )
+            for (chat_id, user_id), (clean_name, today, delta) in batch.items():
+                await s.execute(
+                    """
+                    INSERT INTO group_activity (chat_id, user_id, full_name, total_messages, day_key, day_messages, karma, last_msg_at)
+                    VALUES (?, ?, ?, ?, ?, ?, 0, ?)
+                    ON CONFLICT(chat_id, user_id) DO UPDATE SET
+                        full_name = EXCLUDED.full_name,
+                        total_messages = group_activity.total_messages + EXCLUDED.total_messages,
+                        day_messages = CASE
+                            WHEN group_activity.day_key = EXCLUDED.day_key THEN group_activity.day_messages + EXCLUDED.day_messages
+                            ELSE EXCLUDED.day_messages
+                        END,
+                        day_key = EXCLUDED.day_key,
+                        last_msg_at = EXCLUDED.last_msg_at
+                    """,
+                    chat_id,
+                    user_id,
+                    clean_name,
+                    delta,
+                    today,
+                    delta,
+                    now_iso,
+                )
+
+    async def record_group_activity(self, chat_id: int, user_id: int, full_name: str) -> None:
+        self.queue_group_activity(chat_id, user_id, full_name)
+        await self.flush_group_activity(force=False)
 
     async def get_top_group_activity(
         self,
@@ -3724,6 +3779,7 @@ class Database:
         period: str = "total",
         limit: int = 10,
     ) -> List[Dict[str, Any]]:
+        await self.flush_group_activity(force=True)
         async with self._session() as s:
             if period == "day":
                 today = self._today_uz_key()
@@ -3868,6 +3924,10 @@ class Database:
             self._cache_afk_loaded = True
         return self._cache_afk
 
+    async def has_any_afk_users(self) -> bool:
+        cache = await self._ensure_afk_cache()
+        return bool(cache)
+
     async def get_user_afk(self, user_id: int) -> Optional[Dict[str, Any]]:
         cache = await self._ensure_afk_cache()
         return cache.get(user_id)
@@ -3942,6 +4002,55 @@ class Database:
                 chat_id,
             )
         return [str(r["note_key"]) for r in rows]
+
+    async def save_whisper(
+        self,
+        token: str,
+        sender_id: int,
+        sender_name: str,
+        targets: List[str],
+        secret_text: str,
+    ) -> None:
+        now_ts = int(dt.datetime.now(dt.timezone.utc).timestamp())
+        targets_str = ",".join(t.strip().lstrip("@").lower() for t in targets if t.strip())
+        async with self._session(write=True) as s:
+            await s.execute(
+                """
+                INSERT INTO whispers (token, sender_id, sender_name, targets, secret_text, created_ts)
+                VALUES (?, ?, ?, ?, ?, ?)
+                ON CONFLICT(token) DO UPDATE SET
+                    targets = EXCLUDED.targets,
+                    secret_text = EXCLUDED.secret_text,
+                    created_ts = EXCLUDED.created_ts
+                """,
+                token,
+                sender_id,
+                (sender_name or str(sender_id))[:48],
+                targets_str,
+                secret_text[:190],
+                now_ts,
+            )
+            if random.random() < 0.05:
+                cutoff = now_ts - (7 * 86400)
+                await s.execute("DELETE FROM whispers WHERE created_ts < ?", cutoff)
+
+    async def get_whisper(self, token: str) -> Optional[Dict[str, Any]]:
+        async with self._session() as s:
+            row = await s.fetchone(
+                "SELECT token, sender_id, sender_name, targets, secret_text, created_ts FROM whispers WHERE token = ?",
+                token,
+            )
+        if row is None:
+            return None
+        targets_list = [t for t in str(row["targets"] or "").split(",") if t]
+        return {
+            "token": str(row["token"]),
+            "sender_id": int(row["sender_id"]),
+            "sender_name": str(row["sender_name"]),
+            "targets": targets_list,
+            "secret_text": str(row["secret_text"]),
+            "created_ts": int(row["created_ts"]),
+        }
 
     # ---------------- CLANS / MAFIA FAMILIES (/clan, /clantop) ----------------
 
