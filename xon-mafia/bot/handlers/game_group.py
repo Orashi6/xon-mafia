@@ -20,7 +20,13 @@ from bot.database import VALID_GAME_MODES, Database, GroupSettings
 from bot.game.engine import GameManager
 from bot.game.state import GamePhase
 from bot.handlers.admin import extract_phase_media
-from bot.handlers.chat_keeper import MUTED_PERMISSIONS, _get_chat_admin_ids, mark_member_event_seen, send_group_log
+from bot.handlers.chat_keeper import (
+    MUTED_PERMISSIONS,
+    _get_chat_admin_ids,
+    extract_deleted_preview,
+    mark_member_event_seen,
+    send_group_log,
+)
 from bot.keyboards.builders import group_roles_kb, group_settings_kb, group_timers_kb, lobby_kb
 
 router = Router(name="game_group")
@@ -1350,6 +1356,7 @@ async def on_group_game_chat_guard(
                 entities = list(message.entities or ()) + list(message.caption_entities or ())
                 has_link_entity = any(e.type in ("url", "text_link") for e in entities)
                 if has_link_entity or has_disallowed_link(text_body):
+                    del_preview = extract_deleted_preview(message)
                     try:
                         await message.delete()
                     except TelegramAPIError:
@@ -1359,16 +1366,20 @@ async def on_group_game_chat_guard(
                         if message.from_user.username
                         else f'<a href="tg://user?id={uid}">{escape(message.from_user.full_name)}</a> [<code>{uid}</code>]'
                     )
+                    del_line = f"\n🗑️ O'chirilgan xabar: <i>{escape(del_preview)}</i>" if del_preview else ""
                     await send_group_log(
                         message.bot,
                         db,
                         message.chat,
                         "🔗 Anti-link (Xabar o'chirildi)",
-                        f"👤 Foydalanuvchi: {u_tag}",
+                        f"👤 Foydalanuvchi: {u_tag}{del_line}",
+                        actor_id=uid,
+                        msg_id=getattr(message, "message_id", None),
                     )
                     return
 
             if gs.anti_flood and record_flood_hit(message.chat.id, uid):
+                del_preview = extract_deleted_preview(message)
                 try:
                     await message.delete()
                 except TelegramAPIError:
@@ -1393,12 +1404,15 @@ async def on_group_game_chat_guard(
                             if message.from_user.username
                             else f"{u_link} [<code>{uid}</code>]"
                         )
+                        del_line = f"\n🗑️ O'chirilgan xabar: <i>{escape(del_preview)}</i>" if del_preview else ""
                         await send_group_log(
                             message.bot,
                             db,
                             message.chat,
                             "🌊 Anti-flood (5 daqiqa mute)",
-                            f"👤 Foydalanuvchi: {u_tag}",
+                            f"👤 Foydalanuvchi: {u_tag}{del_line}",
+                            actor_id=uid,
+                            msg_id=getattr(message, "message_id", None),
                         )
                     except TelegramAPIError:
                         pass

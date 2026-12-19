@@ -1818,6 +1818,152 @@ def test_inline_whisper_and_antiflood_obro(tmp_path):
     _run(scenario())
 
 
+def test_deleted_message_audit_link_and_para_unpara_nikoh(tmp_path):
+    """Verify deleted message preview + group link in Audit, and Nikoh / Ajralish dual mentions on /para & /unpara."""
+    from types import SimpleNamespace
+    from bot.config import Config
+    from bot.database import Database
+    from bot.handlers.chat_keeper import _invalidate_admin_cache, on_chat_keeper_command
+    from bot.handlers.pairs import cb_para_response, cmd_para, cmd_unpara
+
+    async def scenario():
+        cfg = Config(bot_token="test", database_path=str(tmp_path / "del_para.db"), admin_ids={1})
+        db = Database(cfg.database_path, cfg)
+        await db.init()
+
+        pub_chat_id = -100123456
+        priv_chat_id = -100987654
+        audit_id = -100777888
+        _invalidate_admin_cache(pub_chat_id)
+        _invalidate_admin_cache(priv_chat_id)
+
+        sent_audit = []
+
+        class _FakeBot:
+            async def get_me(self):
+                return SimpleNamespace(id=999)
+
+            async def get_chat_administrators(self, cid):
+                return [
+                    SimpleNamespace(
+                        status="creator",
+                        user=SimpleNamespace(id=101, full_name="Owner", username="grp_owner"),
+                        custom_title="Boshliq",
+                    )
+                ]
+
+            async def send_message(self, chat_id, text, parse_mode=None, reply_markup=None):
+                sent_audit.append((chat_id, text))
+
+        bot = _FakeBot()
+        db.set_log_bot(bot)
+        await db.set_admin_log_chat(audit_id)
+
+        async def _noop(*args, **kwargs):
+            return None
+
+        async def _ans_noop(txt, parse_mode=None, reply_markup=None):
+            return SimpleNamespace(edit_text=_noop)
+
+        try:
+            # 1. Public group pure .del -> deleted text + https://t.me/xon_pub link in Audit
+            m_pub = SimpleNamespace(
+                message_id=321,
+                chat=SimpleNamespace(id=pub_chat_id, type="supergroup", title="Xon Public", username="xon_pub"),
+                from_user=SimpleNamespace(id=101, full_name="Owner", username="grp_owner", is_bot=False),
+                sender_chat=None,
+                text=".del spam",
+                entities=None,
+                reply_to_message=SimpleNamespace(
+                    message_id=320,
+                    from_user=SimpleNamespace(id=502, full_name="Vali", username="vali", is_bot=False),
+                    sender_chat=None,
+                    text="Bu reklama xabari edi",
+                    caption=None,
+                    delete=_noop,
+                ),
+                bot=bot,
+                delete=_noop,
+                answer=_ans_noop,
+            )
+            await on_chat_keeper_command(m_pub, cfg, db)
+            pub_logs = [t for cid, t in sent_audit if cid == audit_id]
+            assert pub_logs and "Bu reklama xabari edi" in pub_logs[0] and "https://t.me/xon_pub" in pub_logs[0]
+
+            # 2. Private supergroup /del warn -> deleted media+caption + https://t.me/c/987654/555 link in Audit
+            sent_audit.clear()
+            m_priv = SimpleNamespace(
+                message_id=555,
+                chat=SimpleNamespace(id=priv_chat_id, type="supergroup", title="Xon Private", username=None),
+                from_user=SimpleNamespace(id=101, full_name="Owner", username="grp_owner", is_bot=False),
+                sender_chat=None,
+                text="/del warn reklama",
+                entities=None,
+                reply_to_message=SimpleNamespace(
+                    message_id=554,
+                    from_user=SimpleNamespace(id=502, full_name="Vali", username="vali", is_bot=False),
+                    sender_chat=None,
+                    text=None,
+                    caption="Sotuv e'loni",
+                    photo=[object()],
+                    delete=_noop,
+                ),
+                bot=bot,
+                delete=_noop,
+                answer=_ans_noop,
+            )
+            await on_chat_keeper_command(m_priv, cfg, db)
+            priv_logs = [t for cid, t in sent_audit if cid == audit_id]
+            assert priv_logs and "Sotuv e&#x27;loni" in priv_logs[0] and "🖼️ [Rasm]" in priv_logs[0] and "https://t.me/c/987654/555" in priv_logs[0]
+
+            # 3. /para Nikoh & /unpara Ajralish mention both profiles cleanly
+            para_msgs = []
+            async def _para_ans(txt, parse_mode=None, reply_markup=None):
+                para_msgs.append((txt, reply_markup))
+
+            m_para = SimpleNamespace(
+                chat=SimpleNamespace(id=pub_chat_id, type="supergroup"),
+                from_user=SimpleNamespace(id=601, full_name="Aziz", username="aziz_u", is_bot=False),
+                reply_to_message=SimpleNamespace(
+                    from_user=SimpleNamespace(id=602, full_name="Madina", username="madina_u", is_bot=False)
+                ),
+                answer=_para_ans,
+            )
+            await cmd_para(m_para, SimpleNamespace(args=""), db)
+            pid_cb = para_msgs[0][1].inline_keyboard[0][0].callback_data
+
+            edited_nikoh = []
+            async def _edit_nikoh(txt, parse_mode=None, reply_markup=None):
+                edited_nikoh.append(txt)
+
+            cb_yes = SimpleNamespace(
+                data=pid_cb,
+                from_user=SimpleNamespace(id=602, full_name="Madina", username="madina_u"),
+                message=SimpleNamespace(chat=SimpleNamespace(id=pub_chat_id), edit_text=_edit_nikoh, edit_reply_markup=_noop),
+                answer=_noop,
+            )
+            await cb_para_response(cb_yes, db)
+            assert edited_nikoh and "NIKOH MAROSIMI" in edited_nikoh[0]
+            assert "tg://user?id=601" in edited_nikoh[0] and "tg://user?id=602" in edited_nikoh[0]
+
+            unpara_msgs = []
+            async def _unpara_ans(txt, parse_mode=None, reply_markup=None):
+                unpara_msgs.append(txt)
+
+            m_unpara = SimpleNamespace(
+                chat=SimpleNamespace(id=pub_chat_id, type="supergroup"),
+                from_user=SimpleNamespace(id=601, full_name="Aziz", username="aziz_u", is_bot=False),
+                answer=_unpara_ans,
+            )
+            await cmd_unpara(m_unpara, db)
+            assert unpara_msgs and "AJRALISH MAROSIMI" in unpara_msgs[0]
+            assert "tg://user?id=601" in unpara_msgs[0] and "tg://user?id=602" in unpara_msgs[0]
+        finally:
+            await db.close()
+
+    _run(scenario())
+
+
 
 
 

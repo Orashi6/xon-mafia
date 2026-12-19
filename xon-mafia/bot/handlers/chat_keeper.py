@@ -377,6 +377,49 @@ def _strip_html(raw: str) -> str:
     return " ".join(unescape(_HTML_TAG_RE.sub(" ", raw or "")).split())
 
 
+def extract_deleted_preview(msg: Optional[Message]) -> str:
+    """Extract a safe, compact preview of a message before it is deleted for Audit logs."""
+    if msg is None:
+        return ""
+    body = " ".join(((getattr(msg, "text", None) or getattr(msg, "caption", None) or "")).split())
+    media_tag = ""
+    if getattr(msg, "photo", None):
+        media_tag = "🖼️ [Rasm]"
+    elif getattr(msg, "video", None):
+        media_tag = "🎥 [Video]"
+    elif getattr(msg, "animation", None):
+        media_tag = "🎞️ [GIF]"
+    elif getattr(msg, "sticker", None):
+        em = getattr(msg.sticker, "emoji", None) or ""
+        media_tag = f"🎭 [Stiker {em}]".strip()
+    elif getattr(msg, "voice", None):
+        media_tag = "🎤 [Ovozli xabar]"
+    elif getattr(msg, "video_note", None):
+        media_tag = "⭕ [Video xabar]"
+    elif getattr(msg, "audio", None):
+        media_tag = "🎵 [Audio]"
+    elif getattr(msg, "document", None):
+        fname = getattr(msg.document, "file_name", None) or "Fayl"
+        media_tag = f"📄 [{fname[:28]}]"
+    if media_tag and body:
+        combined = f"{media_tag} {body}"
+    else:
+        combined = body or media_tag or "[Bo'sh xabar]"
+    return combined[:180]
+
+
+def _chat_group_link(chat, msg_id: Optional[int] = None) -> str:
+    if chat is None:
+        return ""
+    username = getattr(chat, "username", None)
+    if username:
+        return f"https://t.me/{username}"
+    raw_id = str(getattr(chat, "id", ""))
+    if raw_id.startswith("-100") and msg_id:
+        return f"https://t.me/c/{raw_id[4:]}/{msg_id}"
+    return ""
+
+
 async def send_group_log(
     bot,
     db: Database,
@@ -385,6 +428,7 @@ async def send_group_log(
     body: str,
     *,
     actor_id: int = 0,
+    msg_id: Optional[int] = None,
     reply_markup: Optional[InlineKeyboardMarkup] = None,
 ) -> None:
     """Send a formatted event log to the group's /setlog chat AND mirror to the Audit Group + Audit DB."""
@@ -392,6 +436,13 @@ async def send_group_log(
         return
     chat_title_raw = getattr(chat, "title", None) or str(chat.id)
     chat_title = escape(chat_title_raw)
+    group_url = _chat_group_link(chat, msg_id=msg_id)
+    group_display = (
+        f'<a href="{escape(group_url)}"><b>{chat_title}</b></a>'
+        if group_url
+        else f"<b>{chat_title}</b>"
+    )
+    link_line = f"\n🔗 Guruh linki: {escape(group_url)}" if group_url else ""
     destinations: List[int] = []
 
     try:
@@ -416,7 +467,7 @@ async def send_group_log(
 
     try:
         clean_title = _strip_html(title)[:64] or "group_event"
-        clean_body = _strip_html(body)[:210]
+        clean_body = _strip_html(f"{body}{link_line}")[:220]
         await db.log_admin_action(
             int(actor_id),
             clean_title,
@@ -434,7 +485,8 @@ async def send_group_log(
     now_str = _fmt_uz_dt(dt.datetime.now(dt.timezone.utc))
     text = (
         f"📋 <b>{title}</b>\n"
-        f"💬 Guruh: <b>{chat_title}</b> [<code>{chat.id}</code>]\n"
+        f"💬 Guruh: {group_display} [<code>{chat.id}</code>]"
+        f"{link_line}\n"
         f"{body}\n"
         f"🕒 <i>{now_str}</i>"
     )
@@ -2148,6 +2200,7 @@ async def on_chat_keeper_command(message: Message, config: Config, db: Database)
             )
             return
         replied_user = message.reply_to_message.from_user
+        del_preview = extract_deleted_preview(message.reply_to_message)
         try:
             await message.reply_to_message.delete()
         except TelegramAPIError:
@@ -2173,18 +2226,22 @@ async def on_chat_keeper_command(message: Message, config: Config, db: Database)
             if replied_user
             else "Xabar"
         )
+        del_line = f"\n🗑️ O'chirilgan xabar: <i>{escape(del_preview)}</i>" if del_preview else ""
         await send_group_log(
             message.bot,
             db,
             message.chat,
             "🗑️ Xabar o'chirildi",
-            f"👮 Admin: {_actor_tag(message.from_user)}\n🎯 Nishon: {target_str}{_reason_line(reason)}",
+            f"👮 Admin: {_actor_tag(message.from_user)}\n🎯 Nishon: {target_str}{del_line}{_reason_line(reason)}",
+            actor_id=message.from_user.id,
+            msg_id=getattr(message, "message_id", None),
         )
         return
 
     # -------- Channel Sender Ban: when replying to a channel post (bans ALL channels of that user!) --------
     reply_ch = _get_reply_channel(message)
     if reply_ch is not None and not combo.target_tokens:
+        ch_del_preview = extract_deleted_preview(message.reply_to_message) if ("del" in actions and message.reply_to_message is not None) else ""
         if "del" in actions and message.reply_to_message is not None:
             try:
                 await message.reply_to_message.delete()
@@ -2218,12 +2275,15 @@ async def on_chat_keeper_command(message: Message, config: Config, db: Database)
                 parse_mode="HTML",
                 reply_markup=_cancel_action_kb("unbanch", message.chat.id, reply_ch.id),
             )
+            ch_del_line = f"\n🗑️ O'chirilgan xabar: <i>{escape(ch_del_preview)}</i>" if ch_del_preview else ""
             await send_group_log(
                 message.bot,
                 db,
                 message.chat,
                 "🚫 Kanal ban qilindi",
-                f"👮 Admin: {_actor_tag(message.from_user)}\n📢 Kanal: <b>{ch_title}</b> [<code>{reply_ch.id}</code>]{_reason_line(reason)}",
+                f"👮 Admin: {_actor_tag(message.from_user)}\n📢 Kanal: <b>{ch_title}</b> [<code>{reply_ch.id}</code>]{ch_del_line}{_reason_line(reason)}",
+                actor_id=message.from_user.id,
+                msg_id=getattr(message, "message_id", None),
             )
             return
         if "warn" in actions:
@@ -2320,7 +2380,9 @@ async def on_chat_keeper_command(message: Message, config: Config, db: Database)
 
     # 1. Execute delete first if requested
     deleted_ok = False
+    deleted_preview = ""
     if want_del and message.reply_to_message is not None:
+        deleted_preview = extract_deleted_preview(message.reply_to_message)
         try:
             await message.reply_to_message.delete()
             deleted_ok = True
@@ -2330,6 +2392,8 @@ async def on_chat_keeper_command(message: Message, config: Config, db: Database)
             await message.delete()
         except TelegramAPIError:
             pass
+    del_log_line = f"\n🗑️ O'chirilgan xabar: <i>{escape(deleted_preview)}</i>" if deleted_preview else ""
+    cmd_mid = getattr(message, "message_id", None)
 
     # Prepare mute until_date if mute requested
     mute_until: Optional[dt.datetime] = None
@@ -2470,7 +2534,9 @@ async def on_chat_keeper_command(message: Message, config: Config, db: Database)
                         db,
                         message.chat,
                         "⚠️ 3/3 Ogohlantirish" + (" + Auto-mute 🔇" if was_auto_muted else ""),
-                        f"👮 Admin: {_actor_tag(message.from_user)}\n🎯 Nishon: {user_tag}{_reason_line(reason)}",
+                        f"👮 Admin: {_actor_tag(message.from_user)}\n🎯 Nishon: {user_tag}{del_log_line}{_reason_line(reason)}",
+                        actor_id=message.from_user.id,
+                        msg_id=cmd_mid,
                     )
                     return
                 await message.bot.send_message(
@@ -2487,7 +2553,9 @@ async def on_chat_keeper_command(message: Message, config: Config, db: Database)
                     db,
                     message.chat,
                     "⚠️ Ogohlantirish (Warn)",
-                    f"👮 Admin: {_actor_tag(message.from_user)}\n🎯 Nishon: {user_tag} ({w_cnt}/{MAX_WARNS}){_reason_line(reason)}",
+                    f"👮 Admin: {_actor_tag(message.from_user)}\n🎯 Nishon: {user_tag} ({w_cnt}/{MAX_WARNS}){del_log_line}{_reason_line(reason)}",
+                    actor_id=message.from_user.id,
+                    msg_id=cmd_mid,
                 )
                 return
 
@@ -2511,7 +2579,9 @@ async def on_chat_keeper_command(message: Message, config: Config, db: Database)
                 db,
                 message.chat,
                 "⚠️ Ommaviy ogohlantirish",
-                f"👮 Admin: {_actor_tag(message.from_user)}\n" + "\n".join(warned_lines) + _reason_line(reason),
+                f"👮 Admin: {_actor_tag(message.from_user)}\n" + "\n".join(warned_lines) + f"{del_log_line}{_reason_line(reason)}",
+                actor_id=message.from_user.id,
+                msg_id=cmd_mid,
             )
             return
 
@@ -2537,7 +2607,9 @@ async def on_chat_keeper_command(message: Message, config: Config, db: Database)
                 db,
                 message.chat,
                 "🔇 Mute qilindi",
-                f"👮 Admin: {_actor_tag(message.from_user)}\n🎯 Nishon: {', '.join(muted_tags)}{until_line}{_reason_line(reason)}",
+                f"👮 Admin: {_actor_tag(message.from_user)}\n🎯 Nishon: {', '.join(muted_tags)}{until_line}{del_log_line}{_reason_line(reason)}",
+                actor_id=message.from_user.id,
+                msg_id=cmd_mid,
             )
             return
 
@@ -2562,7 +2634,9 @@ async def on_chat_keeper_command(message: Message, config: Config, db: Database)
                 db,
                 message.chat,
                 "🚫 Ban qilindi",
-                f"👮 Admin: {_actor_tag(message.from_user)}\n🎯 Nishon: {', '.join(banned_tags)}{_reason_line(reason)}",
+                f"👮 Admin: {_actor_tag(message.from_user)}\n🎯 Nishon: {', '.join(banned_tags)}{del_log_line}{_reason_line(reason)}",
+                actor_id=message.from_user.id,
+                msg_id=cmd_mid,
             )
             return
 
@@ -2586,7 +2660,9 @@ async def on_chat_keeper_command(message: Message, config: Config, db: Database)
                 db,
                 message.chat,
                 "👢 Guruhdan chiqarildi (Kick)",
-                f"👮 Admin: {_actor_tag(message.from_user)}\n🎯 Nishon: {', '.join(kicked_tags)}{_reason_line(reason)}",
+                f"👮 Admin: {_actor_tag(message.from_user)}\n🎯 Nishon: {', '.join(kicked_tags)}{del_log_line}{_reason_line(reason)}",
+                actor_id=message.from_user.id,
+                msg_id=cmd_mid,
             )
             return
 
@@ -2666,7 +2742,9 @@ async def on_chat_keeper_command(message: Message, config: Config, db: Database)
         db,
         message.chat,
         "⚡ Jazo qo'llandi (Kombo)",
-        f"👮 Admin: {_actor_tag(message.from_user)}\n{body}",
+        f"👮 Admin: {_actor_tag(message.from_user)}\n{body}{del_log_line}",
+        actor_id=message.from_user.id,
+        msg_id=cmd_mid,
     )
 
 

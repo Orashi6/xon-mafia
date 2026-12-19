@@ -183,13 +183,23 @@ async def cb_para_response(cb: CallbackQuery, db: Database) -> None:
                 pass
         return
 
-    await cb.answer("💍 Tabriklaymiz!")
+    await cb.answer("💍 Nikoh o'qildi!")
+    await db.log_admin_action(
+        proposal.from_id,
+        "para_nikoh",
+        target=str(proposal.to_id),
+        details=f"{proposal.from_name} & {proposal.to_name}",
+        category="bot",
+        chat_id=cb.message.chat.id if cb.message is not None else 0,
+    )
     if cb.message is not None:
         try:
             await cb.message.edit_text(
-                "💍 <b>TABRIKLAYMIZ!</b>\n\n"
-                f"{from_link} ❤️ {to_link}\n"
-                "Endi rasmiy <b>para (juftlik)</b>!",
+                "💍 <b>NIKOH MAROSIMI</b>\n\n"
+                f"👰‍♀️🤵‍♂️ {from_link} va {to_link} — bugun sizlarning nikohingiz rasman o'qildi!\n\n"
+                "🕊️ <i>Yuraklaringiz birlashdi: o'rtangizda mehr-muhabbat, hurmat va sadoqat "
+                "abadiy bo'lsin. Barcha o'yinlarda ham bir-biringizga suyanch bo'ling!</i>\n\n"
+                "❤️ <b>Tabriklaymiz — endi sizlar rasmiy para (juftlik)siz!</b>",
                 parse_mode="HTML",
                 reply_markup=None,
             )
@@ -228,8 +238,19 @@ async def cmd_unpara(message: Message, db: Database) -> None:
     if not removed or partner_id is None:
         await message.answer("ℹ️ Sizda hozir para yo'q.")
         return
+    me_link = _profile_link(message.from_user.id, message.from_user.full_name)
+    partner_link = _profile_link(partner_id, partner_name)
+    await db.log_admin_action(
+        message.from_user.id,
+        "unpara_ajralish",
+        target=str(partner_id),
+        details=f"{message.from_user.full_name} & {partner_name}",
+        category="bot",
+        chat_id=message.chat.id if message.chat.type != "private" else 0,
+    )
     await message.answer(
-        f"💔 {_profile_link(message.from_user.id, message.from_user.full_name)} va "
-        f"{_profile_link(partner_id, partner_name)} juftligi ajraldi.",
+        "💔 <b>AJRALISH MAROSIMI</b>\n\n"
+        f"⚖️ {me_link} va {partner_link} — bugun sizlarning nikohingiz (parangiz) rasman bekor qilindi.\n\n"
+        "🕊️ <i>Yo'llaringiz ayri tushgan bo'lsa-da, o'rtangizda hurmat saqlansin va har ikkingizga kelgusida omad yor bo'lsin!</i>",
         parse_mode="HTML",
     )
