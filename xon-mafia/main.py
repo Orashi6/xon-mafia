@@ -31,6 +31,7 @@ from bot.handlers import (
     characters_router,
     chat_keeper_router,
     clans_router,
+    community_router,
     extras_router,
     game_actions_router,
     game_group_router,
@@ -78,6 +79,7 @@ async def set_bot_commands(bot: Bot, admin_ids: set[int]) -> None:
         BotCommand(command="unpara", description="Paradan ajralish"),
         BotCommand(command="info", description="Foydalanuvchi ma'lumotlari"),
         BotCommand(command="keeper", description="Chat Keeper buyruqlari"),
+        BotCommand(command="tools", description="Foydali toollar (Random, Parol, Kalkulyator, ID)"),
         BotCommand(command="setlog", description="Guruh log kanalini ulash"),
         BotCommand(command="setnight", description="Guruh tun rasmini o'rnatish"),
         BotCommand(command="setday", description="Guruh kun rasmini o'rnatish"),
@@ -206,6 +208,7 @@ async def run() -> None:
     dp.include_router(pairs_router)
     dp.include_router(extras_router)
     dp.include_router(characters_router)
+    dp.include_router(community_router)
     dp.include_router(private_router)
     dp.include_router(shop_router)
     dp.include_router(chat_keeper_router)

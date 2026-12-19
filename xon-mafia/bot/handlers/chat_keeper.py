@@ -7,7 +7,7 @@ import logging
 import re
 import secrets
 import time
-from html import escape
+from html import escape, unescape
 from typing import Dict, List, Optional, Set, Tuple, Union
 
 from aiogram import F, Router
@@ -352,6 +352,31 @@ def _actor_tag(user) -> str:
     return _user_tag_id(user.id, getattr(user, "full_name", str(user.id)), getattr(user, "username", None))
 
 
+_member_event_dedup: Dict[Tuple[int, int, str], float] = {}
+
+
+def mark_member_event_seen(chat_id: int, user_id: int, kind: str) -> bool:
+    """Return True if this join/leave event was already logged within the last 5 seconds."""
+    now = time.monotonic()
+    if len(_member_event_dedup) > 1000:
+        cutoff = now - 10.0
+        for k in [k for k, ts in _member_event_dedup.items() if ts < cutoff]:
+            _member_event_dedup.pop(k, None)
+    key = (int(chat_id), int(user_id), kind)
+    prev = _member_event_dedup.get(key)
+    if prev is not None and (now - prev) < 5.0:
+        return True
+    _member_event_dedup[key] = now
+    return False
+
+
+_HTML_TAG_RE = re.compile(r"<[^>]+>")
+
+
+def _strip_html(raw: str) -> str:
+    return " ".join(unescape(_HTML_TAG_RE.sub(" ", raw or "")).split())
+
+
 async def send_group_log(
     bot,
     db: Database,
@@ -359,20 +384,53 @@ async def send_group_log(
     title: str,
     body: str,
     *,
+    actor_id: int = 0,
     reply_markup: Optional[InlineKeyboardMarkup] = None,
 ) -> None:
-    """Send a formatted moderation/membership log to the group's linked log chat/channel."""
-    if bot is None or chat is None:
+    """Send a formatted event log to the group's /setlog chat AND mirror to the Audit Group + Audit DB."""
+    if chat is None:
         return
+    chat_title_raw = getattr(chat, "title", None) or str(chat.id)
+    chat_title = escape(chat_title_raw)
+    destinations: List[int] = []
+
     try:
         gs = await db.get_group_settings(chat.id)
+        log_chat_id = int(getattr(gs, "log_chat_id", 0) or 0)
+        if log_chat_id and log_chat_id != chat.id:
+            destinations.append(log_chat_id)
     except Exception as exc:
         logging.warning("send_group_log get_group_settings failed chat=%s: %s", chat.id, exc)
+
+    try:
+        audit_cid = await db.get_admin_log_chat()
+        if (
+            audit_cid is not None
+            and audit_cid != chat.id
+            and audit_cid not in destinations
+            and await db.is_audit_mirror_enabled()
+        ):
+            destinations.append(int(audit_cid))
+    except Exception as exc:
+        logging.warning("send_group_log audit mirror lookup failed chat=%s: %s", chat.id, exc)
+
+    try:
+        clean_title = _strip_html(title)[:64] or "group_event"
+        clean_body = _strip_html(body)[:210]
+        await db.log_admin_action(
+            int(actor_id),
+            clean_title,
+            target=f"{chat_title_raw[:45]} [{chat.id}]",
+            details=clean_body,
+            category="group",
+            chat_id=chat.id,
+        )
+    except Exception as exc:
+        logging.warning("send_group_log DB audit record failed chat=%s: %s", chat.id, exc)
+
+    if bot is None or not destinations:
         return
-    log_chat_id = int(getattr(gs, "log_chat_id", 0) or 0)
-    if not log_chat_id or log_chat_id == chat.id:
-        return
-    chat_title = escape(getattr(chat, "title", None) or str(chat.id))
+
     now_str = _fmt_uz_dt(dt.datetime.now(dt.timezone.utc))
     text = (
         f"📋 <b>{title}</b>\n"
@@ -380,13 +438,14 @@ async def send_group_log(
         f"{body}\n"
         f"🕒 <i>{now_str}</i>"
     )
-    kwargs = {"chat_id": log_chat_id, "text": text, "parse_mode": "HTML"}
-    if reply_markup is not None:
-        kwargs["reply_markup"] = reply_markup
-    try:
-        await bot.send_message(**kwargs)
-    except TelegramAPIError as exc:
-        logging.warning("send_group_log send_message failed chat=%s log_chat=%s: %s", chat.id, log_chat_id, exc)
+    for dest_cid in destinations:
+        kwargs = {"chat_id": dest_cid, "text": text, "parse_mode": "HTML"}
+        if reply_markup is not None:
+            kwargs["reply_markup"] = reply_markup
+        try:
+            await bot.send_message(**kwargs)
+        except TelegramAPIError as exc:
+            logging.warning("send_group_log send_message failed chat=%s dest=%s: %s", chat.id, dest_cid, exc)
 
 
 def format_del_notice(target_id: Optional[int], target_name: str, reason: str = "") -> Optional[str]:
@@ -1430,6 +1489,14 @@ async def on_chat_keeper_command(message: Message, config: Config, db: Database)
         if cmd == "dellog" or args.lower() in ("off", "0", "del", "clear", "none", "ochir"):
             await db.set_group_log_chat(message.chat.id, 0)
             await message.answer("🗑️ Guruh log kanali/guruhi uzildi.")
+            await send_group_log(
+                message.bot,
+                db,
+                message.chat,
+                "🗑️ Setlog uzildi",
+                f"👮 Admin: {_actor_tag(message.from_user)}",
+                actor_id=message.from_user.id,
+            )
             return
         if not args:
             gs = await db.get_group_settings(message.chat.id)
@@ -1487,6 +1554,14 @@ async def on_chat_keeper_command(message: Message, config: Config, db: Database)
         await message.answer(
             f"✅ Guruh log tizimi ulandi!\n📋 Log chat ID: <code>{target_log_id}</code>",
             parse_mode="HTML",
+        )
+        await send_group_log(
+            message.bot,
+            db,
+            message.chat,
+            "📋 Setlog ulandi",
+            f"👮 Admin: {_actor_tag(message.from_user)}\n📌 Log ID: <code>{target_log_id}</code>",
+            actor_id=message.from_user.id,
         )
         return
 
@@ -2855,9 +2930,6 @@ async def on_native_chat_member_update(event: ChatMemberUpdated, db: Database) -
     target_u = getattr(new_m, "user", None) or getattr(old_m, "user", None)
     if target_u is None or getattr(target_u, "is_bot", False):
         return
-    # Self join/leave is handled by new_chat_members / left_chat_member service message handlers.
-    if target_u.id == event.from_user.id:
-        return
 
     old_s = getattr(old_m, "status", "")
     new_s = getattr(new_m, "status", "")
@@ -2866,6 +2938,44 @@ async def on_native_chat_member_update(event: ChatMemberUpdated, db: Database) -
 
     actor = _actor_tag(event.from_user)
     target = _user_tag_id(target_u.id, getattr(target_u, "full_name", str(target_u.id)), getattr(target_u, "username", None))
+
+    # Native join/leave (covers large supergroups where service messages may be hidden; deduped with message handlers)
+    if old_s in ("left", "kicked") and new_s in ("member", "restricted"):
+        if not mark_member_event_seen(event.chat.id, target_u.id, "join"):
+            extra = f"\n➕ Qo'shdi: {actor}" if target_u.id != event.from_user.id else ""
+            await send_group_log(
+                event.bot,
+                db,
+                event.chat,
+                "🟢 Guruhga kirdi",
+                f"👤 A'zo: {target}{extra}",
+                actor_id=event.from_user.id,
+            )
+        return
+    if old_s in ("member", "restricted", "administrator") and new_s == "left":
+        if not mark_member_event_seen(event.chat.id, target_u.id, "leave"):
+            if target_u.id != event.from_user.id:
+                await send_group_log(
+                    event.bot,
+                    db,
+                    event.chat,
+                    "👢 Guruhdan chiqarildi",
+                    f"👤 A'zo: {target}\n👮 Kim: {actor}",
+                    actor_id=event.from_user.id,
+                )
+            else:
+                await send_group_log(
+                    event.bot,
+                    db,
+                    event.chat,
+                    "🔴 Guruhdan chiqdi",
+                    f"👤 A'zo: {target}",
+                    actor_id=target_u.id,
+                )
+        return
+
+    if target_u.id == event.from_user.id:
+        return
 
     if new_s == "restricted" and not new_can_send and (old_s != "restricted" or old_can_send):
         until_dt = getattr(new_m, "until_date", None)
@@ -2876,6 +2986,7 @@ async def on_native_chat_member_update(event: ChatMemberUpdated, db: Database) -
             event.chat,
             "🔇 Mute qilindi (Telegram)",
             f"👮 Admin: {actor}\n🎯 Nishon: {target}{until_str}",
+            actor_id=event.from_user.id,
         )
     elif old_s == "restricted" and not old_can_send and (new_s == "member" or (new_s == "restricted" and new_can_send)):
         await send_group_log(
@@ -2884,14 +2995,17 @@ async def on_native_chat_member_update(event: ChatMemberUpdated, db: Database) -
             event.chat,
             "🔊 Mutedan chiqarildi (Telegram)",
             f"👮 Admin: {actor}\n🎯 Nishon: {target}",
+            actor_id=event.from_user.id,
         )
     elif old_s != "kicked" and new_s == "kicked":
+        mark_member_event_seen(event.chat.id, target_u.id, "leave")
         await send_group_log(
             event.bot,
             db,
             event.chat,
             "🚫 Ban qilindi (Telegram)",
             f"👮 Admin: {actor}\n🎯 Nishon: {target}",
+            actor_id=event.from_user.id,
         )
     elif old_s == "kicked" and new_s != "kicked":
         await send_group_log(
@@ -2900,6 +3014,7 @@ async def on_native_chat_member_update(event: ChatMemberUpdated, db: Database) -
             event.chat,
             "🔓 Bandan chiqarildi (Telegram)",
             f"👮 Admin: {actor}\n🎯 Nishon: {target}",
+            actor_id=event.from_user.id,
         )
     elif old_s != "administrator" and new_s == "administrator":
         _invalidate_admin_cache(event.chat.id)
@@ -2909,6 +3024,7 @@ async def on_native_chat_member_update(event: ChatMemberUpdated, db: Database) -
             event.chat,
             "👮 Admin tayinlandi (Telegram)",
             f"👮 Admin: {actor}\n🎯 Nishon: {target}",
+            actor_id=event.from_user.id,
         )
     elif old_s == "administrator" and new_s not in ("administrator", "creator", "kicked"):
         _invalidate_admin_cache(event.chat.id)
@@ -2918,4 +3034,5 @@ async def on_native_chat_member_update(event: ChatMemberUpdated, db: Database) -
             event.chat,
             "⬇️ Adminlikdan olindi (Telegram)",
             f"👮 Admin: {actor}\n🎯 Nishon: {target}",
+            actor_id=event.from_user.id,
         )

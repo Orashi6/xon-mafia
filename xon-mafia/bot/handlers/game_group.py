@@ -20,7 +20,7 @@ from bot.database import VALID_GAME_MODES, Database, GroupSettings
 from bot.game.engine import GameManager
 from bot.game.state import GamePhase
 from bot.handlers.admin import extract_phase_media
-from bot.handlers.chat_keeper import MUTED_PERMISSIONS, _get_chat_admin_ids, send_group_log
+from bot.handlers.chat_keeper import MUTED_PERMISSIONS, _get_chat_admin_ids, mark_member_event_seen, send_group_log
 from bot.keyboards.builders import group_roles_kb, group_settings_kb, group_timers_kb, lobby_kb
 
 router = Router(name="game_group")
@@ -605,6 +605,16 @@ async def cb_group_settings(cb: CallbackQuery, db: Database, config: Config) -> 
             )
         except TelegramAPIError:
             pass
+    if field in ("mode", "items", "heroes", "events", "night", "dead", "spec", "welc", "link", "flood", "adminstart", "minp") and cb.message is not None:
+        adm_tag = f'<a href="tg://user?id={cb.from_user.id}">{escape(cb.from_user.full_name)}</a> [<code>{cb.from_user.id}</code>]'
+        await send_group_log(
+            cb.bot,
+            db,
+            cb.message.chat,
+            "⚙️ Guruh sozlamasi o'zgardi",
+            f"👮 Admin: {adm_tag}\n🔧 Bo'lim: <b>{escape(field)}</b> · Rejim: <b>{escape(gs.mode)}</b>",
+            actor_id=cb.from_user.id,
+        )
     await cb.answer("✅ Saqlandi")
 
 
@@ -644,6 +654,15 @@ async def cb_group_timers(cb: CallbackQuery, db: Database, config: Config) -> No
             )
         except TelegramAPIError:
             pass
+        adm_tag = f'<a href="tg://user?id={cb.from_user.id}">{escape(cb.from_user.full_name)}</a> [<code>{cb.from_user.id}</code>]'
+        await send_group_log(
+            cb.bot,
+            db,
+            cb.message.chat,
+            "⏱️ O'yin taymerlari o'zgardi",
+            f"👮 Admin: {adm_tag}\n🔧 Taymer: <b>{escape(kind)}</b>",
+            actor_id=cb.from_user.id,
+        )
     await cb.answer("✅ Saqlandi")
 
 
@@ -670,6 +689,16 @@ async def cb_group_role_toggle(cb: CallbackQuery, db: Database, config: Config) 
         except TelegramAPIError:
             pass
     status_lbl = "❌ O'chirildi" if role_val in gs.disabled_roles else "✅ Yoqildi"
+    if cb.message is not None:
+        adm_tag = f'<a href="tg://user?id={cb.from_user.id}">{escape(cb.from_user.full_name)}</a> [<code>{cb.from_user.id}</code>]'
+        await send_group_log(
+            cb.bot,
+            db,
+            cb.message.chat,
+            "🎭 Guruh roli o'zgardi",
+            f"👮 Admin: {adm_tag}\n🎭 Rol: <b>{escape(role_val)}</b> — {status_lbl}",
+            actor_id=cb.from_user.id,
+        )
     await cb.answer(status_lbl)
 
 
@@ -709,6 +738,15 @@ async def cmd_group_set_phase_media(message: Message, db: Database, config: Conf
         f"<i>Bekor qilish: <code>/del{phase}</code></i>",
         parse_mode="HTML",
     )
+    adm_tag = f'<a href="tg://user?id={message.from_user.id}">{escape(message.from_user.full_name)}</a> [<code>{message.from_user.id}</code>]'
+    await send_group_log(
+        message.bot,
+        db,
+        message.chat,
+        f"🖼️ {label} rasmi o'rnatildi",
+        f"👮 Admin: {adm_tag}\n🎞️ Turi: <b>{escape(mtype)}</b>",
+        actor_id=message.from_user.id,
+    )
 
 
 @router.message(Command("delnight", "delday"))
@@ -734,6 +772,16 @@ async def cmd_group_del_phase_media(message: Message, db: Database, config: Conf
         else f"⚪ Ushbu guruhda shaxsiy {label} rasmi o'rnatilmagan.",
         parse_mode="HTML",
     )
+    if removed:
+        adm_tag = f'<a href="tg://user?id={message.from_user.id}">{escape(message.from_user.full_name)}</a> [<code>{message.from_user.id}</code>]'
+        await send_group_log(
+            message.bot,
+            db,
+            message.chat,
+            f"🗑️ {label} rasmi o'chirildi",
+            f"👮 Admin: {adm_tag}",
+            actor_id=message.from_user.id,
+        )
 
 
 # ---------------- LOBBY CALLBACKS ----------------
@@ -1193,19 +1241,23 @@ async def on_new_chat_members(message: Message, db: Database) -> None:
 
     joined_tags = []
     for m in humans:
+        if mark_member_event_seen(message.chat.id, m.id, "join"):
+            continue
         tag = f"@{escape(m.username)} [<code>{m.id}</code>]" if m.username else f'<a href="tg://user?id={m.id}">{escape(m.full_name)}</a> [<code>{m.id}</code>]'
         joined_tags.append(tag)
-    inviter_note = ""
-    if message.from_user is not None and len(humans) == 1 and message.from_user.id != humans[0].id:
-        inv_tag = f'<a href="tg://user?id={message.from_user.id}">{escape(message.from_user.full_name)}</a> [<code>{message.from_user.id}</code>]'
-        inviter_note = f"\n➕ Qo'shdi: {inv_tag}"
-    await send_group_log(
-        message.bot,
-        db,
-        message.chat,
-        "🟢 Guruhga kirdi",
-        f"👤 A'zo: {', '.join(joined_tags)}{inviter_note}",
-    )
+    if joined_tags:
+        inviter_note = ""
+        if message.from_user is not None and len(humans) == 1 and message.from_user.id != humans[0].id:
+            inv_tag = f'<a href="tg://user?id={message.from_user.id}">{escape(message.from_user.full_name)}</a> [<code>{message.from_user.id}</code>]'
+            inviter_note = f"\n➕ Qo'shdi: {inv_tag}"
+        await send_group_log(
+            message.bot,
+            db,
+            message.chat,
+            "🟢 Guruhga kirdi",
+            f"👤 A'zo: {', '.join(joined_tags)}{inviter_note}",
+            actor_id=message.from_user.id if message.from_user else humans[0].id,
+        )
 
     gs = await db.get_group_settings(message.chat.id)
     if not gs.welcome_enabled:
@@ -1229,6 +1281,8 @@ async def on_left_chat_member(message: Message, db: Database) -> None:
     left = message.left_chat_member
     if left is None or left.is_bot:
         return
+    if mark_member_event_seen(message.chat.id, left.id, "leave"):
+        return
     left_tag = (
         f"@{escape(left.username)} [<code>{left.id}</code>]"
         if left.username
@@ -1242,6 +1296,7 @@ async def on_left_chat_member(message: Message, db: Database) -> None:
             message.chat,
             "👢 Guruhdan chiqarildi",
             f"👤 A'zo: {left_tag}\n👮 Kim: {actor_tag}",
+            actor_id=message.from_user.id,
         )
     else:
         await send_group_log(
@@ -1250,6 +1305,7 @@ async def on_left_chat_member(message: Message, db: Database) -> None:
             message.chat,
             "🔴 Guruhdan chiqdi",
             f"👤 A'zo: {left_tag}",
+            actor_id=left.id,
         )
 
 

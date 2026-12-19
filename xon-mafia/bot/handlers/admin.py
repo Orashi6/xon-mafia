@@ -261,18 +261,93 @@ async def _admin_rates_markup(db: Database):
     return admin_rates_kb(exchange_limit=ex_lim, sell_enabled=sell_on)
 
 
-async def _build_audit_text(db: Database) -> str:
-    logs = await db.get_audit_logs(limit=12)
-    lines = ["🧾 <b>ADMIN AUDIT LOG</b>", ""]
+AUDIT_PAGE_SIZE = 10
+
+
+async def _build_audit_text(db: Database, *, category: str = "all", page: int = 0) -> Tuple[str, bool, bool]:
+    """Return (formatted_html, has_next, mirror_on) for the redesigned Audit Center."""
+    cat = category if category in ("all", "admin", "group") else "all"
+    offset = max(0, page) * AUDIT_PAGE_SIZE
+    total, logs, audit_cid, mirror_on = await asyncio.gather(
+        db.count_audit_logs(category=cat),
+        db.get_audit_logs(limit=AUDIT_PAGE_SIZE + 1, category=cat, offset=offset),
+        db.get_admin_log_chat(),
+        db.is_audit_mirror_enabled(),
+    )
+    has_next = len(logs) > AUDIT_PAGE_SIZE
+    logs = logs[:AUDIT_PAGE_SIZE]
+    audit_status = f"✅ Ulangan (<code>{audit_cid}</code>)" if audit_cid is not None else "❌ Ulanmagan"
+    mirror_status = "🟢 Yoniq" if mirror_on else "🔴 O'chiq"
+    cat_labels = {"all": "🌐 Barchasi", "admin": "🛠️ Admin va Bot", "group": "💬 Guruhlar (/setlog)"}
+    total_pages = max(1, (total + AUDIT_PAGE_SIZE - 1) // AUDIT_PAGE_SIZE)
+
+    lines = [
+        "🧾 <b>AUDIT MARKAZI</b>",
+        "",
+        f"📋 Audit guruhi: {audit_status}",
+        f"🪞 Guruh hodisalarini Audit'ga uzatish: {mirror_status}",
+        f"📂 Filtr: <b>{cat_labels[cat]}</b> · Sahifa: <b>{page + 1}/{total_pages}</b> ({total} ta yozuv)",
+        "",
+    ]
     if not logs:
-        lines.append("<i>Hozircha yozuvlar yo'q.</i>")
+        lines.append("<i>Bu bo'limda hozircha yozuvlar yo'q.</i>")
     else:
         for entry in logs:
             ts = entry.created_at[5:16].replace("T", " ")
+            icon = "💬" if entry.category == "group" else ("🤖" if entry.category == "bot" else "🛠️")
             tgt = f" → <code>{escape(entry.target)}</code>" if entry.target else ""
-            det = f" ({escape(entry.details)})" if entry.details else ""
-            lines.append(f"• <code>{ts}</code> | <b>{escape(entry.action)}</b>{tgt}{det}")
-    return "\n".join(lines)
+            det = f" · <i>{escape(entry.details)}</i>" if entry.details else ""
+            lines.append(f"{icon} <code>{ts}</code> | <b>{escape(entry.action)}</b>{tgt}{det}")
+    return "\n".join(lines), has_next, mirror_on
+
+
+async def _apply_audit_log_chat(bot: Optional[Bot], db: Database, actor_id: int, raw: str) -> Tuple[bool, str]:
+    tok = (raw or "").strip().split()[0] if (raw or "").strip() else ""
+    if not tok:
+        return False, "❌ Guruh/kanal ID (<code>-100...</code>) yoki <code>@username</code> yuboring (yoki <code>off</code>)."
+    if tok.lower() in ("off", "clear", "0", "del", "ochir"):
+        await db.set_admin_log_chat(None)
+        await db.log_admin_action(actor_id, "set_audit_chat", "OFF")
+        return True, "🗑️ Audit guruhi o'chirildi."
+
+    target_id: Optional[int] = None
+    if tok.lstrip("-").isdigit():
+        target_id = int(tok)
+    elif tok.startswith("@") and bot is not None:
+        try:
+            ch = await bot.get_chat(tok)
+            target_id = ch.id
+        except TelegramAPIError:
+            target_id = None
+
+    if target_id is None:
+        return False, "❌ Noto'g'ri chat ID yoki @username. Guruh ichida <code>/id</code> yozib <code>-100...</code> ID ni oling."
+    if target_id > 0:
+        return (
+            False,
+            "❌ Bu guruh ID si emas (musbat raqam). Telegram guruh/kanal ID si har doim <code>-100...</code> bilan boshlanadi.\n"
+            "<i>Log guruh ichida <code>/id</code> yozib to'g'ri ID ni oling.</i>",
+        )
+
+    if bot is not None:
+        try:
+            await bot.send_message(
+                target_id,
+                "🧾 <b>AUDIT GURUH TIZIMI ULANDI!</b>\n"
+                f"👮 Uladi: <code>{actor_id}</code>\n"
+                "<i>Endi botdagi barcha o'zgarishlar hamda guruhlardagi kirish/chiqish, warn, mute, ban va sozlamalar shu yerga tushadi.</i>",
+                parse_mode="HTML",
+            )
+        except TelegramAPIError:
+            return (
+                False,
+                "❌ Ushbu Audit guruhiga xabar yuborib bo'lmadi.\n"
+                "<i>Botni o'sha guruh/kanalga qo'shib admin qiling va qayta urinib ko'ring.</i>",
+            )
+
+    await db.set_admin_log_chat(target_id)
+    await db.log_admin_action(actor_id, "set_audit_chat", str(target_id))
+    return True, f"✅ Audit guruhi ulandi va tekshirildi: <code>{target_id}</code>"
 
 
 async def _build_stars_admin_text(db: Database) -> str:
@@ -554,6 +629,7 @@ async def cmd_give_coin(
 
     updated = await db.add_balance(target.user_id, coin=amount, reason=f"admin:{message.from_user.id}")
     assert updated is not None
+    await db.log_admin_action(message.from_user.id, "give_coin", str(updated.user_id), f"{amount:+,}")
     await message.answer(
         f"✅ <b>{escape(updated.full_name)}</b> (<code>{updated.user_id}</code>) hisobiga "
         f"<b>{amount:+,} 💵 Xon Coin</b> o'zgartirildi.\n"
@@ -599,6 +675,7 @@ async def cmd_give_olmos(
 
     updated = await db.add_balance(target.user_id, olmos=amount, reason=f"admin:{message.from_user.id}")
     assert updated is not None
+    await db.log_admin_action(message.from_user.id, "give_olmos", str(updated.user_id), f"{amount:+,}")
     await message.answer(
         f"✅ <b>{escape(updated.full_name)}</b> (<code>{updated.user_id}</code>) hisobiga "
         f"<b>{amount:+,} 💎 Olmos</b> o'zgartirildi.\n"
@@ -635,6 +712,7 @@ async def cmd_set_coin(
         return
     updated = await db.set_balance(target.user_id, coin=int(amount_raw), reason=f"admin_set:{message.from_user.id}")
     assert updated is not None
+    await db.log_admin_action(message.from_user.id, "set_coin", str(updated.user_id), f"{updated.xon_coin:,}")
     await message.answer(
         f"✅ <b>{escape(updated.full_name)}</b> balansi <b>{updated.xon_coin:,} 💵 Xon Coin</b> etib belgilandi.",
         parse_mode="HTML",
@@ -669,6 +747,7 @@ async def cmd_set_olmos(
         return
     updated = await db.set_balance(target.user_id, olmos=int(amount_raw), reason=f"admin_set:{message.from_user.id}")
     assert updated is not None
+    await db.log_admin_action(message.from_user.id, "set_olmos", str(updated.user_id), f"{updated.olmos:,}")
     await message.answer(
         f"✅ <b>{escape(updated.full_name)}</b> balansi <b>{updated.olmos:,} 💎 Olmos</b> etib belgilandi.",
         parse_mode="HTML",
@@ -712,7 +791,9 @@ async def cmd_give_hero(
         await message.answer("❌ Foydalanuvchi bazada topilmadi.")
         return
     assert hero_id is not None
-    _, msg = await db.grant_hero(target.user_id, hero_id, level=level)
+    ok_h, msg = await db.grant_hero(target.user_id, hero_id, level=level)
+    if ok_h:
+        await db.log_admin_action(message.from_user.id, "give_hero", str(target.user_id), f"{hero_id} Lv.{level}")
     await message.answer(msg, parse_mode="HTML")
 
 
@@ -736,6 +817,7 @@ async def cmd_ban_unban(
         return
     updated = await db.set_banned(target.user_id, ban_flag)
     assert updated is not None
+    await db.log_admin_action(message.from_user.id, "ban" if ban_flag else "unban", str(updated.user_id))
     status = "🚫 bloklandi" if ban_flag else "✅ blokdan chiqarildi"
     await message.answer(
         f"<b>{escape(updated.full_name)}</b> (<code>{updated.user_id}</code>) {status}.",
@@ -761,6 +843,7 @@ async def cmd_set_welcome(
         )
         return
     w_coin, w_olmos = await db.set_welcome_bonus(coin=int(parts[0]), olmos=int(parts[1]))
+    await db.log_admin_action(message.from_user.id, "set_welcome", details=f"{w_coin}c/{w_olmos}o")
     await message.answer(
         f"✅ Welcome bonus yangilandi!\n"
         f"💵 Xon Coin: <b>{w_coin:,}</b>\n💎 Olmos: <b>{w_olmos:,}</b>",
@@ -1165,6 +1248,7 @@ async def cmd_set_stars(
         await message.answer("❌ Ikkala qiymat ham 0 dan katta bo'lishi kerak.")
         return
     packages = await db.set_star_package(olmos, stars)
+    await db.log_admin_action(message.from_user.id, "set_stars", details=f"{olmos}o={stars}stars")
     vip_price = await db.get_vip_price()
     await message.answer(
         f"✅ Paket saqlandi: <b>{olmos:,} 💎 = {stars:,} ⭐</b>\n\n" + await _build_stars_admin_text(db),
@@ -1187,6 +1271,7 @@ async def cmd_del_stars(
         await message.answer("Format: <code>/del_stars &lt;olmos_miqdori&gt;</code>", parse_mode="HTML")
         return
     packages = await db.delete_star_package(int(raw))
+    await db.log_admin_action(message.from_user.id, "del_stars", details=raw)
     vip_price = await db.get_vip_price()
     await message.answer(
         await _build_stars_admin_text(db),
@@ -1209,6 +1294,7 @@ async def cmd_set_vip_price(
         await message.answer("Format: <code>/set_vip_price &lt;olmos&gt;</code>", parse_mode="HTML")
         return
     new_price = await db.set_vip_price(int(raw))
+    await db.log_admin_action(message.from_user.id, "set_vip_price", details=str(new_price))
     packages = await db.get_star_packages()
     await message.answer(
         f"✅ VIP (30 kun) narxi <b>{new_price:,} 💎 Olmos</b> etib belgilandi!",
@@ -1227,6 +1313,8 @@ async def cmd_add_channel(
     if not _is_admin(message, config):
         return
     ok, msg = await _save_channel_from_args(message.bot, db, command.args or "")
+    if ok:
+        await db.log_admin_action(message.from_user.id, "add_channel", (command.args or "").strip())
     channels = await db.list_required_channels()
     await message.answer(msg, parse_mode="HTML", reply_markup=admin_channels_kb(channels) if ok else None)
 
@@ -1245,6 +1333,8 @@ async def cmd_del_channel(
         await message.answer("Format: <code>/del_channel @kanal_username</code>", parse_mode="HTML")
         return
     removed = await db.remove_required_channel(raw)
+    if removed:
+        await db.log_admin_action(message.from_user.id, "del_channel", raw)
     channels = await db.list_required_channels()
     msg = "✅ Kanal o'chirildi." if removed else "❌ Bunday kanal topilmadi."
     await message.answer(msg, reply_markup=admin_channels_kb(channels))
@@ -1744,24 +1834,13 @@ async def on_admin_pending_input(message: Message, db: Database, config: Config)
         if not _is_owner_id(message.from_user.id, config):
             await message.answer("❌ Faqat asosiy egasi sozlay oladi.")
             return
-        if raw.lower() in ("off", "clear", "0", "del"):
-            await db.set_admin_log_chat(None)
-            kb = await _admin_home_markup(db, message.from_user.id, config)
-            await message.answer("🗑️ Admin log guruhi o'chirildi.", reply_markup=kb)
+        ok, res_msg = await _apply_audit_log_chat(message.bot, db, message.from_user.id, raw)
+        if not ok:
+            _pending_admin_action[message.from_user.id] = "set_logchat"
+            await message.answer(res_msg, parse_mode="HTML", reply_markup=admin_cancel_input_kb())
             return
-        try:
-            log_cid = int(raw)
-        except ValueError:
-            await message.answer("❌ Guruh chat ID sini kiriting (masalan: <code>-1001234567890</code>) yoki <code>off</code>.", parse_mode="HTML")
-            return
-        await db.set_admin_log_chat(log_cid)
-        await db.log_admin_action(message.from_user.id, "set_logchat", str(log_cid))
         kb = await _admin_home_markup(db, message.from_user.id, config)
-        await message.answer(
-            f"✅ Admin log guruhi o'rnatildi: <code>{log_cid}</code>",
-            parse_mode="HTML",
-            reply_markup=kb,
-        )
+        await message.answer(res_msg, parse_mode="HTML", reply_markup=kb)
         return
 
 
@@ -1861,13 +1940,72 @@ async def cb_admin_maintenance(
     await _safe_edit(cb, await _build_admin_home_text(db, game_manager), reply_markup=kb)
 
 
+@router.message(Command("set_audit_chat", "setaudit"))
+async def cmd_set_audit_chat(message: Message, command: CommandObject, db: Database, config: Config) -> None:
+    if not _is_admin(message, config) or message.from_user is None:
+        return
+    if not (command.args or "").strip():
+        cur = await db.get_admin_log_chat()
+        cur_str = f"<code>{cur}</code>" if cur is not None else "<i>ulanmagan</i>"
+        await message.answer(
+            f"🧾 <b>Audit guruhi:</b> {cur_str}\n\n"
+            "Ulash: <code>/set_audit_chat -1001234567890</code> yoki <code>/set_audit_chat @kanal</code>\n"
+            "Uzish: <code>/set_audit_chat off</code>",
+            parse_mode="HTML",
+        )
+        return
+    _, res_msg = await _apply_audit_log_chat(message.bot, db, message.from_user.id, command.args or "")
+    await message.answer(res_msg, parse_mode="HTML")
+
+
 @router.callback_query(F.data == "adm:audit")
+@router.callback_query(F.data.startswith("adm:audit:"))
 async def cb_admin_audit(cb: CallbackQuery, db: Database, config: Config) -> None:
     if not await _has_admin_access(cb.from_user.id, db, config):
         await cb.answer("❌ Faqat adminlar uchun!", show_alert=True)
         return
-    await _safe_edit(cb, await _build_audit_text(db), reply_markup=admin_audit_kb())
+    parts = (cb.data or "").split(":")
+    category = parts[2] if len(parts) >= 3 and parts[2] in ("all", "admin", "group") else "all"
+    page = int(parts[3]) if len(parts) >= 4 and parts[3].isdigit() else 0
+    text, has_next, mirror_on = await _build_audit_text(db, category=category, page=page)
+    await _safe_edit(
+        cb,
+        text,
+        reply_markup=admin_audit_kb(
+            category=category,
+            page=page,
+            has_next=has_next,
+            mirror_on=mirror_on,
+            is_owner=_is_owner_id(cb.from_user.id, config),
+        ),
+    )
     await cb.answer()
+
+
+@router.callback_query(F.data.startswith("adm:audit_mirror:"))
+async def cb_admin_audit_mirror(cb: CallbackQuery, db: Database, config: Config) -> None:
+    if not _is_owner_id(cb.from_user.id, config):
+        await cb.answer("❌ Faqat asosiy bot egasi o'zgartira oladi!", show_alert=True)
+        return
+    parts = (cb.data or "").split(":")
+    category = parts[2] if len(parts) >= 3 and parts[2] in ("all", "admin", "group") else "all"
+    page = int(parts[3]) if len(parts) >= 4 and parts[3].isdigit() else 0
+    cur = await db.is_audit_mirror_enabled()
+    new_val = await db.set_audit_mirror_enabled(not cur)
+    await db.log_admin_action(cb.from_user.id, "audit_mirror_groups", details="ON" if new_val else "OFF")
+    text, has_next, mirror_on = await _build_audit_text(db, category=category, page=page)
+    await _safe_edit(
+        cb,
+        text,
+        reply_markup=admin_audit_kb(
+            category=category,
+            page=page,
+            has_next=has_next,
+            mirror_on=mirror_on,
+            is_owner=True,
+        ),
+    )
+    await cb.answer("🪞 Guruh loglarini Audit'ga uzatish YOQILDI" if new_val else "🪞 Guruh loglarini Audit'ga uzatish O'CHIRILDI")
 
 
 @router.callback_query(F.data.in_({"adm:csv:audit", "adm:csv:olmos"}))
@@ -1878,9 +2016,9 @@ async def cb_admin_csv_export(cb: CallbackQuery, db: Database, config: Config) -
     kind = (cb.data or "").split(":")[-1]
     if kind == "audit":
         rows = await db.get_audit_csv_rows(limit=500)
-        data = build_csv_bytes(rows, ["id", "admin_id", "action", "target", "details", "created_at"])
+        data = build_csv_bytes(rows, ["id", "category", "chat_id", "admin_id", "action", "target", "details", "created_at"])
         fname = "xon_mafia_audit_logs.csv"
-        caption = f"🧾 Admin Audit Log ({len(rows)} yozuv)"
+        caption = f"🧾 Audit Markazi Loglari ({len(rows)} yozuv)"
     else:
         rows = await db.get_olmos_tx_csv_rows(limit=500)
         data = build_csv_bytes(rows, ["id", "user_id", "full_name", "currency", "amount", "reason", "created_at"])
@@ -1950,10 +2088,11 @@ async def cb_admin_logchat(cb: CallbackQuery, db: Database, config: Config) -> N
     cur_str = f"<code>{cur}</code>" if cur is not None else "<i>O'rnatilmagan</i>"
     await _safe_edit(
         cb,
-        "📋 <b>ADMIN LOG GURUHI</b>\n\n"
-        f"Joriy log chat ID: {cur_str}\n\n"
-        "Yangi guruh/kanal ID sini yuboring (masalan: <code>-1001234567890</code>)\n"
-        "yoki o'chirish uchun <code>off</code> yozing:",
+        "📋 <b>AUDIT LOG GURUHI</b>\n\n"
+        f"Joriy Audit chat ID: {cur_str}\n\n"
+        "Guruh yoki kanal ID sini (<code>-100...</code>) yoki <code>@username</code> yuboring\n"
+        "yoki o'chirish uchun <code>off</code> yozing:\n"
+        "<i>Bot o'sha chatda admin bo'lishi shart. ID olish uchun guruhda <code>/id</code> yozing.</i>",
         reply_markup=admin_cancel_input_kb(),
     )
     await cb.answer()

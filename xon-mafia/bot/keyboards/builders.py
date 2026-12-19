@@ -53,6 +53,9 @@ def main_menu_kb(
     )
     kb.row(
         InlineKeyboardButton(text="🎁 Sovg'alar", callback_data="menu:gifts"),
+        InlineKeyboardButton(text="🧰 Toollar", callback_data="menu:tools"),
+    )
+    kb.row(
         InlineKeyboardButton(text="📖 Qoidalar", callback_data="menu:rules"),
     )
     if is_admin:
@@ -580,13 +583,13 @@ def admin_home_kb(
         InlineKeyboardButton(text=maint_label, callback_data="adm:maint"),
     )
     kb.row(
-        InlineKeyboardButton(text="🧾 Audit & CSV", callback_data="adm:audit"),
+        InlineKeyboardButton(text="🧾 Audit bo'limi", callback_data="adm:audit"),
         InlineKeyboardButton(text="🎮 Faol o'yinlar", callback_data="adm:games"),
     )
     if is_owner:
         kb.row(
             InlineKeyboardButton(text="👮 Sub-Adminlar", callback_data="adm:subadmins"),
-            InlineKeyboardButton(text="📋 Log guruhi", callback_data="adm:logchat"),
+            InlineKeyboardButton(text="📋 Audit guruhi", callback_data="adm:logchat"),
         )
     kb.row(
         InlineKeyboardButton(text="🔄 Yangilash", callback_data="adm:home"),
@@ -608,13 +611,50 @@ def admin_broadcast_scope_kb() -> InlineKeyboardMarkup:
     return kb.as_markup()
 
 
-def admin_audit_kb() -> InlineKeyboardMarkup:
+def admin_audit_kb(
+    *,
+    category: str = "all",
+    page: int = 0,
+    has_next: bool = False,
+    mirror_on: bool = True,
+    is_owner: bool = True,
+) -> InlineKeyboardMarkup:
     kb = InlineKeyboardBuilder()
+    tabs = [
+        ("all", "🌐 Barchasi"),
+        ("admin", "🛠️ Admin/Bot"),
+        ("group", "💬 Guruhlar"),
+    ]
     kb.row(
-        InlineKeyboardButton(text="📥 Audit CSV yuklash", callback_data="adm:csv:audit"),
-        InlineKeyboardButton(text="💎 Olmos CSV yuklash", callback_data="adm:csv:olmos"),
+        *[
+            InlineKeyboardButton(
+                text=f"• {lbl}" if category == key else lbl,
+                callback_data=f"adm:audit:{key}:0",
+            )
+            for key, lbl in tabs
+        ]
     )
-    kb.row(InlineKeyboardButton(text="⬅️ Admin panel", callback_data="adm:home"))
+    nav_row: List[InlineKeyboardButton] = []
+    if page > 0:
+        nav_row.append(InlineKeyboardButton(text="⬅️ Oldingi", callback_data=f"adm:audit:{category}:{page - 1}"))
+    if has_next:
+        nav_row.append(InlineKeyboardButton(text="➡️ Keyingi", callback_data=f"adm:audit:{category}:{page + 1}"))
+    if nav_row:
+        kb.row(*nav_row)
+    if is_owner:
+        mirror_lbl = "🪞 Guruh -> Audit: ON" if mirror_on else "🪞 Guruh -> Audit: OFF"
+        kb.row(
+            InlineKeyboardButton(text="📋 Audit guruhini ulash", callback_data="adm:logchat"),
+            InlineKeyboardButton(text=mirror_lbl, callback_data=f"adm:audit_mirror:{category}:{page}"),
+        )
+    kb.row(
+        InlineKeyboardButton(text="📥 Audit CSV", callback_data="adm:csv:audit"),
+        InlineKeyboardButton(text="💎 Olmos CSV", callback_data="adm:csv:olmos"),
+    )
+    kb.row(
+        InlineKeyboardButton(text="🔄 Yangilash", callback_data=f"adm:audit:{category}:{page}"),
+        InlineKeyboardButton(text="⬅️ Admin panel", callback_data="adm:home"),
+    )
     return kb.as_markup()
 
 

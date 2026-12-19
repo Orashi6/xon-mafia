@@ -212,6 +212,8 @@ class AuditEntry:
     target: str
     details: str
     created_at: str
+    category: str = "admin"
+    chat_id: int = 0
 
 
 @dataclass(frozen=True)
@@ -596,6 +598,8 @@ POSTGRES_SCHEMA_STATEMENTS = [
     "ALTER TABLE group_settings ADD COLUMN IF NOT EXISTS allow_items INTEGER NOT NULL DEFAULT 1",
     "ALTER TABLE group_settings ADD COLUMN IF NOT EXISTS allow_heroes INTEGER NOT NULL DEFAULT 1",
     "ALTER TABLE group_settings ADD COLUMN IF NOT EXISTS log_chat_id BIGINT NOT NULL DEFAULT 0",
+    "ALTER TABLE admin_audit_logs ADD COLUMN IF NOT EXISTS category TEXT NOT NULL DEFAULT 'admin'",
+    "ALTER TABLE admin_audit_logs ADD COLUMN IF NOT EXISTS chat_id BIGINT NOT NULL DEFAULT 0",
     "ALTER TABLE clans ADD COLUMN IF NOT EXISTS level INTEGER NOT NULL DEFAULT 1",
     "ALTER TABLE clans ADD COLUMN IF NOT EXISTS xp INTEGER NOT NULL DEFAULT 0",
     "ALTER TABLE clans ADD COLUMN IF NOT EXISTS treasury_coin BIGINT NOT NULL DEFAULT 0",
@@ -774,7 +778,9 @@ CREATE TABLE IF NOT EXISTS admin_audit_logs (
     action TEXT NOT NULL,
     target TEXT NOT NULL DEFAULT '',
     details TEXT NOT NULL DEFAULT '',
-    created_at TEXT NOT NULL
+    created_at TEXT NOT NULL,
+    category TEXT NOT NULL DEFAULT 'admin',
+    chat_id INTEGER NOT NULL DEFAULT 0
 );
 
 CREATE TABLE IF NOT EXISTS group_members (
@@ -992,6 +998,7 @@ class Database:
         self._cache_double_event: Optional[bool] = None
         self._cache_sub_admins: Optional[Set[int]] = None
         self._cache_admin_log_chat: Optional[Tuple[bool, Optional[int]]] = None
+        self._cache_audit_mirror: Optional[bool] = None
         self._cache_welcome: Optional[Tuple[int, int]] = None
         self._cache_star_packages: Optional[List[StarPackage]] = None
         self._cache_vip_price: Optional[int] = None
@@ -1143,6 +1150,16 @@ class Database:
             if "xp" not in uh_cols:
                 await self._sqlite_conn.execute(
                     "ALTER TABLE user_heroes ADD COLUMN xp INTEGER NOT NULL DEFAULT 0"
+                )
+            cur_au = await self._sqlite_conn.execute("PRAGMA table_info(admin_audit_logs)")
+            au_cols = {r["name"] for r in await cur_au.fetchall()}
+            if "category" not in au_cols:
+                await self._sqlite_conn.execute(
+                    "ALTER TABLE admin_audit_logs ADD COLUMN category TEXT NOT NULL DEFAULT 'admin'"
+                )
+            if "chat_id" not in au_cols:
+                await self._sqlite_conn.execute(
+                    "ALTER TABLE admin_audit_logs ADD COLUMN chat_id INTEGER NOT NULL DEFAULT 0"
                 )
             await self._sqlite_conn.commit()
             logger.info("Connected to local SQLite database: %s", self.target)
@@ -2820,46 +2837,88 @@ class Database:
         action: str,
         target: str = "",
         details: str = "",
+        *,
+        category: str = "admin",
+        chat_id: int = 0,
     ) -> None:
         clean_action = action.strip()[:64]
         clean_target = str(target).strip()[:80]
-        clean_details = details.strip()[:200]
+        clean_details = details.strip()[:220]
+        clean_cat = category if category in ("admin", "bot", "group") else "admin"
+        now_iso = self._now_iso()
         async with self._session(write=True) as s:
             await s.execute(
                 """
-                INSERT INTO admin_audit_logs (admin_id, action, target, details, created_at)
-                VALUES (?, ?, ?, ?, ?)
+                INSERT INTO admin_audit_logs (admin_id, action, target, details, created_at, category, chat_id)
+                VALUES (?, ?, ?, ?, ?, ?, ?)
                 """,
                 admin_id,
                 clean_action,
                 clean_target,
                 clean_details,
-                self._now_iso(),
+                now_iso,
+                clean_cat,
+                int(chat_id),
             )
-        if self._log_bot is not None:
+        if self._log_bot is not None and clean_cat != "group":
             log_cid = await self.get_admin_log_chat()
             if log_cid is not None:
+                badge = "🤖 <b>BOT O'ZGARISH LOGI</b>" if clean_cat == "bot" else "🛠️ <b>ADMIN AUDIT LOG</b>"
+                actor_lbl = "👤 Foydalanuvchi" if clean_cat == "bot" else "👮 Admin"
                 tgt_line = f"\n🎯 Nishon: <code>{escape(clean_target)}</code>" if clean_target else ""
                 det_line = f"\n📝 Tafsilot: <i>{escape(clean_details)}</i>" if clean_details else ""
+                uz_now = dt.datetime.now(dt.timezone(dt.timedelta(hours=5))).strftime("%d/%m/%y · %H:%M")
                 try:
                     await self._log_bot.send_message(
                         log_cid,
                         (
-                            "🛠️ <b>ADMIN LOG</b>\n"
-                            f"👮 Admin: <code>{admin_id}</code>\n"
+                            f"{badge}\n"
+                            f"{actor_lbl}: <code>{admin_id}</code>\n"
                             f"⚡ Amal: <b>{escape(clean_action)}</b>"
-                            f"{tgt_line}{det_line}"
+                            f"{tgt_line}{det_line}\n"
+                            f"🕒 <i>{uz_now}</i>"
                         ),
                         parse_mode="HTML",
                     )
-                except Exception:
-                    pass
+                except Exception as exc:
+                    logger.warning("log_admin_action forward failed log_chat=%s: %s", log_cid, exc)
 
-    async def get_audit_logs(self, limit: int = 12) -> List[AuditEntry]:
+    def _audit_where_clause(self, category: str) -> str:
+        if category == "admin":
+            return "WHERE category IN ('admin', 'bot')"
+        if category == "group":
+            return "WHERE category = 'group'"
+        if category == "bot":
+            return "WHERE category = 'bot'"
+        return ""
+
+    async def count_audit_logs(self, *, category: str = "all") -> int:
+        where = self._audit_where_clause(category)
+        async with self._session() as s:
+            row = await s.fetchone(f"SELECT COUNT(*) AS cnt FROM admin_audit_logs {where}")
+        return int(row["cnt"]) if row else 0
+
+    async def get_audit_logs(
+        self,
+        limit: int = 12,
+        *,
+        category: str = "all",
+        offset: int = 0,
+    ) -> List[AuditEntry]:
+        where = self._audit_where_clause(category)
         async with self._session() as s:
             rows = await s.fetchall(
-                "SELECT id, admin_id, action, target, details, created_at FROM admin_audit_logs ORDER BY id DESC LIMIT ?",
-                limit,
+                f"""
+                SELECT id, admin_id, action, target, details, created_at,
+                       COALESCE(category, 'admin') AS category,
+                       COALESCE(chat_id, 0) AS chat_id
+                FROM admin_audit_logs
+                {where}
+                ORDER BY id DESC
+                LIMIT ? OFFSET ?
+                """,
+                max(1, int(limit)),
+                max(0, int(offset)),
             )
         return [
             AuditEntry(
@@ -2869,6 +2928,8 @@ class Database:
                 target=str(r["target"]),
                 details=str(r["details"]),
                 created_at=str(r["created_at"]),
+                category=str(r.get("category") or "admin"),
+                chat_id=int(r.get("chat_id") or 0),
             )
             for r in rows
         ]
@@ -5354,6 +5415,29 @@ class Database:
         self._cache_admin_log_chat = (True, chat_id)
         return chat_id
 
+    async def is_audit_mirror_enabled(self) -> bool:
+        if self._cache_audit_mirror is not None:
+            return self._cache_audit_mirror
+        async with self._session() as s:
+            row = await s.fetchone("SELECT value FROM bot_settings WHERE key = ?", "audit_mirror_groups")
+        val = True if row is None else (str(row["value"]).strip() != "0")
+        self._cache_audit_mirror = val
+        return val
+
+    async def set_audit_mirror_enabled(self, enabled: bool) -> bool:
+        raw = "1" if enabled else "0"
+        async with self._session(write=True) as s:
+            await s.execute(
+                """
+                INSERT INTO bot_settings (key, value) VALUES (?, ?)
+                ON CONFLICT(key) DO UPDATE SET value = EXCLUDED.value
+                """,
+                "audit_mirror_groups",
+                raw,
+            )
+        self._cache_audit_mirror = bool(enabled)
+        return self._cache_audit_mirror
+
     async def set_active_game_chats(self, chat_ids: List[int]) -> None:
         payload = json.dumps(sorted({int(c) for c in chat_ids}))
         async with self._session(write=True) as s:
@@ -5399,12 +5483,15 @@ class Database:
             )
         return sorted({int(r["chat_id"]) for r in rows})
 
-    async def get_audit_csv_rows(self, limit: int = 500) -> List[Dict[str, Any]]:
+    async def get_audit_csv_rows(self, limit: int = 500, *, category: str = "all") -> List[Dict[str, Any]]:
+        where = self._audit_where_clause(category)
         async with self._session() as s:
             rows = await s.fetchall(
-                """
-                SELECT id, admin_id, action, target, details, created_at
+                f"""
+                SELECT id, COALESCE(category, 'admin') AS category, COALESCE(chat_id, 0) AS chat_id,
+                       admin_id, action, target, details, created_at
                 FROM admin_audit_logs
+                {where}
                 ORDER BY id DESC
                 LIMIT ?
                 """,

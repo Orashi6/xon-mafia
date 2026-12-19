@@ -655,6 +655,14 @@ async def _execute_currency_transfer(
             f"Miqdor: <b>{amount:,} {label}</b>",
             parse_mode="HTML",
         )
+        await db.log_admin_action(
+            message.from_user.id,
+            f"transfer_{currency}",
+            target=str(receiver_id),
+            details=f"{amount:,} {label}",
+            category="bot",
+            chat_id=message.chat.id if message.chat.type != "private" else 0,
+        )
     else:
         await message.answer(f"❌ {result_msg}")
 

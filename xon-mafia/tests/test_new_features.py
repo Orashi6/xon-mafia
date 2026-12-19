@@ -1573,8 +1573,148 @@ def test_dual_log_system_admin_and_group(tmp_path):
             await on_chat_keeper_command(_mk_cmd("/dellog", reply_uid=None), cfg, db)
             assert (await db.get_group_settings(chat_id)).log_chat_id == 0
             sent_msgs.clear()
-            await on_left_chat_member(leave_msg, db)
+            leave_msg_2 = SimpleNamespace(
+                chat=SimpleNamespace(id=chat_id, type="supergroup", title="Test Mafia"),
+                from_user=SimpleNamespace(id=504, full_name="Zafar", username="zafar_u", is_bot=False),
+                left_chat_member=SimpleNamespace(id=504, full_name="Zafar", username="zafar_u", is_bot=False),
+                bot=fake_bot,
+            )
+            await on_left_chat_member(leave_msg_2, db)
             assert not any(cid == group_log_id for cid, _, _ in sent_msgs)
+        finally:
+            await db.close()
+
+    _run(scenario())
+
+
+def test_audit_center_mirror_and_tools_hub(tmp_path):
+    """Verify Audit Center mirrors group/setlog & bot events, filters categories, validates IDs, and /tools works."""
+    from types import SimpleNamespace
+    from bot.config import Config
+    from bot.database import Database
+    from bot.handlers.admin import _apply_audit_log_chat, _build_audit_text, cb_admin_audit_mirror
+    from bot.handlers.chat_keeper import _invalidate_admin_cache, mark_member_event_seen, on_chat_keeper_command
+    from bot.handlers.community import cmd_calc, cmd_textstats, cmd_tools_hub, generate_password, safe_eval_math
+    from bot.handlers.game_group import on_left_chat_member, on_new_chat_members
+    from bot.keyboards.builders import main_menu_kb
+
+    async def scenario():
+        cfg = Config(bot_token="test", database_path=str(tmp_path / "audit_tools.db"), admin_ids={1})
+        db = Database(cfg.database_path, cfg)
+        await db.init()
+
+        chat_id = -100111222
+        setlog_id = -100333444
+        audit_id = -100777999
+        _invalidate_admin_cache(chat_id)
+
+        delivered = []
+
+        class _FakeBot:
+            async def get_me(self):
+                return SimpleNamespace(id=999)
+
+            async def get_chat_administrators(self, cid):
+                return [
+                    SimpleNamespace(
+                        status="creator",
+                        user=SimpleNamespace(id=101, full_name="Owner", username="grp_owner"),
+                        custom_title="Boshliq",
+                    )
+                ]
+
+            async def restrict_chat_member(self, **kwargs):
+                return True
+
+            async def send_message(self, chat_id, text, parse_mode=None, reply_markup=None):
+                delivered.append((chat_id, text))
+
+        bot = _FakeBot()
+        db.set_log_bot(bot)
+
+        async def _noop(*args, **kwargs):
+            return None
+
+        async def _answer_noop(text, parse_mode=None, reply_markup=None):
+            return SimpleNamespace(edit_text=_noop)
+
+        try:
+            # 1. Audit chat validation rejects positive user-like ID (e.g. 5405574424) and accepts -100...
+            ok_bad, msg_bad = await _apply_audit_log_chat(bot, db, 1, "5405574424")
+            assert not ok_bad and "guruh ID si emas" in msg_bad
+
+            ok_good, msg_good = await _apply_audit_log_chat(bot, db, 1, str(audit_id))
+            assert ok_good and any(cid == audit_id and "AUDIT GURUH" in txt for cid, txt in delivered)
+
+            # 2. Group has its own /setlog -> events go to BOTH setlog_id AND audit_id (mirror ON by default!)
+            await db.set_group_log_chat(chat_id, setlog_id)
+            delivered.clear()
+            join_msg = SimpleNamespace(
+                chat=SimpleNamespace(id=chat_id, type="supergroup", title="Alpha Group"),
+                from_user=SimpleNamespace(id=601, full_name="Karim", username="karim_k", is_bot=False),
+                new_chat_members=[SimpleNamespace(id=601, full_name="Karim", username="karim_k", is_bot=False)],
+                bot=bot,
+                answer=_answer_noop,
+            )
+            await on_new_chat_members(join_msg, db)
+            assert any(cid == setlog_id and "Guruhga kirdi" in t for cid, t in delivered)
+            assert any(cid == audit_id and "Guruhga kirdi" in t for cid, t in delivered)
+
+            # Dedup check: same user join within 5s is ignored
+            assert mark_member_event_seen(chat_id, 601, "join") is True
+
+            # 3. Bot action logs with category='bot' go to Audit group & DB
+            delivered.clear()
+            await db.log_admin_action(601, "transfer_olmos", target="602", details="5 Olmos", category="bot")
+            assert any(cid == audit_id and "BOT O'ZGARISH LOGI" in t and "5 Olmos" in t for cid, t in delivered)
+
+            # 4. Audit Center filtering ('all', 'admin', 'group') & mirror toggle OFF stops forwarding to audit_id
+            all_txt, _, mirror_on = await _build_audit_text(db, category="all", page=0)
+            assert mirror_on and "AUDIT MARKAZI" in all_txt
+            grp_txt, _, _ = await _build_audit_text(db, category="group", page=0)
+            assert "Guruhga kirdi" in grp_txt and "transfer_olmos" not in grp_txt
+            adm_txt, _, _ = await _build_audit_text(db, category="admin", page=0)
+            assert "transfer_olmos" in adm_txt
+
+            cb_mirror = SimpleNamespace(
+                data="adm:audit_mirror:all:0",
+                from_user=SimpleNamespace(id=1, full_name="Boss"),
+                bot=bot,
+                message=SimpleNamespace(edit_text=_noop),
+                answer=_noop,
+            )
+            await cb_admin_audit_mirror(cb_mirror, db, cfg)
+            assert (await db.is_audit_mirror_enabled()) is False
+
+            delivered.clear()
+            leave_msg = SimpleNamespace(
+                chat=SimpleNamespace(id=chat_id, type="supergroup", title="Alpha Group"),
+                from_user=SimpleNamespace(id=601, full_name="Karim", username="karim_k", is_bot=False),
+                left_chat_member=SimpleNamespace(id=601, full_name="Karim", username="karim_k", is_bot=False),
+                bot=bot,
+            )
+            await on_left_chat_member(leave_msg, db)
+            assert any(cid == setlog_id and "Guruhdan chiqdi" in t for cid, t in delivered)
+            assert not any(cid == audit_id for cid, _ in delivered)
+
+            # 5. Reconnected /tools hub & main menu button
+            kb = main_menu_kb("xon_mafia_bot", is_admin=True)
+            cbs = [b.callback_data for row in kb.inline_keyboard for b in row if b.callback_data]
+            assert "menu:tools" in cbs
+
+            assert safe_eval_math("(250 + 50) * 3") == 900.0
+            assert len(generate_password(20)) == 20
+
+            tool_answers = []
+            async def _rec_tool(txt, parse_mode=None, reply_markup=None):
+                tool_answers.append(txt)
+
+            await cmd_tools_hub(SimpleNamespace(answer=_rec_tool))
+            await cmd_calc(SimpleNamespace(answer=_rec_tool), SimpleNamespace(args="1200/4"), db)
+            await cmd_textstats(SimpleNamespace(answer=_rec_tool, reply_to_message=None), SimpleNamespace(args="salom xon mafia"))
+            assert any("FOYDALI TOOLLAR" in a for a in tool_answers)
+            assert any("300" in a for a in tool_answers)
+            assert any("3" in a and "MATN STATISTIKASI" in a for a in tool_answers)
         finally:
             await db.close()
 
