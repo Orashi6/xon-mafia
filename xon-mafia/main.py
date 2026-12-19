@@ -18,6 +18,8 @@ ALLOWED_UPDATES = [
     "message",
     "edited_message",
     "callback_query",
+    "inline_query",
+    "chosen_inline_result",
     "pre_checkout_query",
     "my_chat_member",
     "chat_member",
@@ -79,7 +81,9 @@ async def set_bot_commands(bot: Bot, admin_ids: set[int]) -> None:
         BotCommand(command="unpara", description="Paradan ajralish"),
         BotCommand(command="info", description="Foydalanuvchi ma'lumotlari"),
         BotCommand(command="keeper", description="Chat Keeper buyruqlari"),
-        BotCommand(command="tools", description="Foydali toollar (Random, Parol, Kalkulyator, ID)"),
+        BotCommand(command="tools", description="Foydali toollar (Shaxsiy xabar, Obro', Random, Parol)"),
+        BotCommand(command="obro", description="Guruhda obro' ko'rish yoki berish"),
+        BotCommand(command="topobro", description="Guruh obro' reytingi (Top 10)"),
         BotCommand(command="setlog", description="Guruh log kanalini ulash"),
         BotCommand(command="setnight", description="Guruh tun rasmini o'rnatish"),
         BotCommand(command="setday", description="Guruh kun rasmini o'rnatish"),
@@ -208,11 +212,11 @@ async def run() -> None:
     dp.include_router(pairs_router)
     dp.include_router(extras_router)
     dp.include_router(characters_router)
-    dp.include_router(community_router)
     dp.include_router(private_router)
     dp.include_router(shop_router)
     dp.include_router(chat_keeper_router)
     dp.include_router(game_actions_router)
+    dp.include_router(community_router)
     dp.include_router(game_group_router)
 
     await set_bot_commands(bot, config.admin_ids)

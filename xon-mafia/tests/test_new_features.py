@@ -1721,6 +1721,103 @@ def test_audit_center_mirror_and_tools_hub(tmp_path):
     _run(scenario())
 
 
+def test_inline_whisper_and_antiflood_obro(tmp_path):
+    """Verify inline_query enabled, inline whisper save/access check, and silent anti-flood obro' cooldown."""
+    from types import SimpleNamespace
+    import main as main_mod
+    from bot.config import Config
+    from bot.database import Database
+    from bot.handlers.community import (
+        _obro_daily_cnt,
+        _obro_pair_cd,
+        _obro_user_cd,
+        cb_read_whisper,
+        on_group_obro_reply,
+        on_inline_whisper_query,
+        parse_whisper_query,
+    )
+
+    assert "inline_query" in main_mod.ALLOWED_UPDATES
+
+    async def scenario():
+        cfg = Config(bot_token="test", database_path=str(tmp_path / "whisper_obro.db"), admin_ids={1})
+        db = Database(cfg.database_path, cfg)
+        await db.init()
+        _obro_user_cd.clear()
+        _obro_pair_cd.clear()
+        _obro_daily_cnt.clear()
+
+        try:
+            # 1. Whisper parser works with @user at start OR end
+            p1 = parse_whisper_query("@ali Salomsir!")
+            p2 = parse_whisper_query("Salomsir! @ali")
+            assert p1 == (["ali"], ["@ali"], "Salomsir!")
+            assert p2 == (["ali"], ["@ali"], "Salomsir!")
+
+            # 2. Inline query saves whisper & callback restricts to sender + target
+            inline_results = []
+
+            async def _iq_answer(results, cache_time=1, is_personal=True):
+                inline_results.extend(results)
+
+            iq = SimpleNamespace(
+                query="@ali Bugun kechda uchrashamiz",
+                from_user=SimpleNamespace(id=101, full_name="Sender", username="sender_u"),
+                answer=_iq_answer,
+            )
+            await on_inline_whisper_query(iq, db)
+            assert len(inline_results) == 1
+            cb_data = inline_results[0].reply_markup.inline_keyboard[0][0].callback_data
+            assert cb_data.startswith("wh:")
+
+            alerts = []
+
+            async def _cb_ans(txt="", show_alert=False):
+                alerts.append((txt, show_alert))
+
+            # Stranger denied
+            await cb_read_whisper(
+                SimpleNamespace(data=cb_data, from_user=SimpleNamespace(id=999, username="stranger"), answer=_cb_ans),
+                db,
+            )
+            assert "siz uchun emas" in alerts[-1][0] and alerts[-1][1] is True
+
+            # Target @ali allowed
+            await cb_read_whisper(
+                SimpleNamespace(data=cb_data, from_user=SimpleNamespace(id=202, username="Ali"), answer=_cb_ans),
+                db,
+            )
+            assert "Bugun kechda uchrashamiz" in alerts[-1][0] and alerts[-1][1] is True
+
+            # 3. Anti-flood Obro': 1st reply succeeds, immediate 2nd reply is silently blocked (zero flood!)
+            obro_msgs = []
+
+            async def _ans_obro(txt, parse_mode=None):
+                obro_msgs.append(txt)
+                return None
+
+            rep_msg = SimpleNamespace(
+                chat=SimpleNamespace(id=-100444, type="supergroup"),
+                from_user=SimpleNamespace(id=101, full_name="Sender", is_bot=False),
+                reply_to_message=SimpleNamespace(
+                    from_user=SimpleNamespace(id=202, full_name="Ali", is_bot=False)
+                ),
+                text="+",
+                answer=_ans_obro,
+            )
+            await on_group_obro_reply(rep_msg, db)
+            assert len(obro_msgs) == 1 and "+1 obro'" in obro_msgs[0]
+
+            # Immediate spam click from same user is silently ignored -> no second message sent!
+            await on_group_obro_reply(rep_msg, db)
+            assert len(obro_msgs) == 1
+            assert await db.get_group_karma(-100444, 202) == 1
+        finally:
+            await db.close()
+
+    _run(scenario())
+
+
 
 
 
