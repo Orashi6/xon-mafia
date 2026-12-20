@@ -13,10 +13,10 @@ from typing import Deque, Dict, List, Optional, Set, Tuple
 from aiogram import F, Router
 from aiogram.exceptions import TelegramAPIError
 from aiogram.filters import Command, CommandObject
-from aiogram.types import CallbackQuery, InlineKeyboardButton, InlineKeyboardMarkup, Message
+from aiogram.types import CallbackQuery, ChatMemberUpdated, InlineKeyboardButton, InlineKeyboardMarkup, Message
 
 from bot.config import Config
-from bot.database import VALID_GAME_MODES, Database, GroupSettings
+from bot.database import GROUP_VIP_PRICE_OLMOS, VALID_GAME_MODES, Database, GroupSettings
 from bot.game.engine import GameManager
 from bot.game.state import GamePhase
 from bot.handlers.admin import extract_phase_media
@@ -27,6 +27,7 @@ from bot.handlers.chat_keeper import (
     mark_member_event_seen,
     send_group_log,
 )
+from bot.handlers.community import convert_or_calc_weight
 from bot.keyboards.builders import group_roles_kb, group_settings_kb, group_timers_kb, lobby_kb
 
 router = Router(name="game_group")
@@ -321,7 +322,8 @@ def _settings_text(gs: GroupSettings) -> str:
         f"🔗 Anti-link: <b>{'✅' if gs.anti_link else '❌'}</b>  ·  "
         f"🌊 Anti-flood: <b>{'✅' if gs.anti_flood else '❌'}</b>\n"
         f"👑 Faqat admin boshlaydi: <b>{'✅' if gs.admin_only_start else '❌'}</b>  ·  "
-        f"👥 Min. o'yinchi: <b>{gs.min_players}</b>"
+        f"👥 Min. o'yinchi: <b>{gs.min_players}</b>  ·  "
+        f"⚖️ Kg ↔ Gramm: <b>{'✅' if gs.weight_converter else '❌'}</b>"
         f"{timer_note}"
         f"{disabled_note}"
         "\n\n"
@@ -505,6 +507,30 @@ async def cmd_tep_player(
         await message.answer(msg, parse_mode="HTML")
 
 
+@router.message(Command("groupvip"))
+async def cmd_group_vip(message: Message, db: Database) -> None:
+    if not _is_group(message) or message.from_user is None:
+        await message.answer("👑 Bu buyruq guruh ichida ishlaydi.")
+        return
+    await db.ensure_user(message.from_user.id, message.from_user.full_name, message.from_user.username)
+    gs = await db.get_group_settings(message.chat.id)
+    if gs.is_vip:
+        await message.answer(
+            f"👑 Bu guruhda <b>Guruh VIP</b> allaqachon faol (2x Xon Coin mukofoti)!\n"
+            f"Muddat: <code>{(gs.vip_until or '')[:10]}</code>",
+            parse_mode="HTML",
+        )
+        return
+    ok, msg = await db.activate_group_vip(
+        message.chat.id,
+        message.from_user.id,
+        days=30,
+        olmos_cost=GROUP_VIP_PRICE_OLMOS,
+        chat_title=getattr(message.chat, "title", "") or "",
+    )
+    await message.answer(msg, parse_mode="HTML")
+
+
 @router.message(Command("settings", "setting"))
 async def cmd_group_settings(message: Message, db: Database, config: Config) -> None:
     if not _is_group(message) or message.from_user is None:
@@ -601,6 +627,8 @@ async def cb_group_settings(cb: CallbackQuery, db: Database, config: Config) -> 
     elif field == "minp":
         next_min = {4: 5, 5: 6, 6: 4}.get(gs.min_players, 4)
         gs = await db.update_group_settings(chat_id, min_players=next_min)
+    elif field == "weight":
+        gs = await db.update_group_settings(chat_id, weight_converter=not gs.weight_converter)
 
     if cb.message is not None:
         try:
@@ -611,7 +639,7 @@ async def cb_group_settings(cb: CallbackQuery, db: Database, config: Config) -> 
             )
         except TelegramAPIError:
             pass
-    if field in ("mode", "items", "heroes", "events", "night", "dead", "spec", "welc", "link", "flood", "adminstart", "minp") and cb.message is not None:
+    if field in ("mode", "items", "heroes", "events", "night", "dead", "spec", "welc", "link", "flood", "adminstart", "minp", "weight") and cb.message is not None:
         adm_tag = f'<a href="tg://user?id={cb.from_user.id}">{escape(cb.from_user.full_name)}</a> [<code>{cb.from_user.id}</code>]'
         await send_group_log(
             cb.bot,
@@ -1422,22 +1450,45 @@ async def on_group_game_chat_guard(
         return
 
     # 2. In-game anti-cheat silence
-    game = game_manager.get_game(message.chat.id)
-    if game is None or game.phase in (GamePhase.LOBBY, GamePhase.FINISHED):
-        return
-
-    player = game.players.get(message.from_user.id)
-
     should_delete = False
-    if game.phase == GamePhase.NIGHT and game.night_silence:
-        should_delete = True
-    elif game.dead_silence and player is not None and not player.alive:
-        should_delete = True
-    elif game.spectator_silence and player is None and not is_anon_admin:
-        should_delete = True
+    game = game_manager.get_game(message.chat.id)
+    if game is not None and game.phase not in (GamePhase.LOBBY, GamePhase.FINISHED):
+        player = game.players.get(message.from_user.id)
+        if game.phase == GamePhase.NIGHT and game.night_silence:
+            should_delete = True
+        elif game.dead_silence and player is not None and not player.alive:
+            should_delete = True
+        elif game.spectator_silence and player is None and not is_anon_admin:
+            should_delete = True
 
-    if should_delete:
-        try:
-            await message.delete()
-        except TelegramAPIError:
-            pass
+        if should_delete:
+            try:
+                await message.delete()
+            except TelegramAPIError:
+                pass
+            return
+
+    # 3. Group Kg <-> Gram auto-converter & calculator (toggleable in /settings)
+    if gs.weight_converter and text_body:
+        weight_reply = convert_or_calc_weight(text_body)
+        if weight_reply is not None:
+            try:
+                await message.reply(weight_reply, parse_mode="HTML")
+            except TelegramAPIError:
+                pass
+
+
+@router.my_chat_member()
+async def on_bot_added_to_group(event: ChatMemberUpdated, db: Database) -> None:
+    """Track who added the bot to a group so they receive the +10 Olmos bonus after the 1st match."""
+    if event.chat.type not in ("group", "supergroup") or event.from_user is None or event.from_user.is_bot:
+        return
+    old_s = getattr(event.old_chat_member, "status", "")
+    new_s = getattr(event.new_chat_member, "status", "")
+    if old_s in ("left", "kicked") and new_s in ("member", "administrator"):
+        await db.ensure_user(event.from_user.id, event.from_user.full_name, event.from_user.username)
+        await db.record_group_inviter(
+            event.chat.id,
+            event.from_user.id,
+            getattr(event.chat, "title", "") or str(event.chat.id),
+        )

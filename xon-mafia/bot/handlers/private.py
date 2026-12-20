@@ -8,7 +8,7 @@ from typing import List, Optional, Tuple
 from aiogram import F, Router
 from aiogram.exceptions import TelegramAPIError
 from aiogram.filters import Command, CommandObject, CommandStart
-from aiogram.types import CallbackQuery, Message
+from aiogram.types import CallbackQuery, InlineKeyboardButton, InlineKeyboardMarkup, Message, WebAppInfo
 
 from bot.config import Config
 from bot.database import VIP_BADGES, Database
@@ -51,6 +51,18 @@ async def _safe_edit(cb: CallbackQuery, text: str, reply_markup=None) -> None:
 
 def _user_profile_link(user_id: int, full_name: str) -> str:
     return f'<a href="tg://user?id={user_id}">{escape(full_name)}</a>'
+
+
+async def _active_miniapp_url(db: Database, bot_username: str | None = None) -> Optional[str]:
+    if not await db.is_miniapp_enabled():
+        return None
+    url = await db.get_miniapp_url()
+    if not url or not url.startswith("https://"):
+        return None
+    if bot_username and "bot=" not in url:
+        sep = "&" if "?" in url else "?"
+        url = f"{url}{sep}bot={bot_username}"
+    return url
 
 
 def _home_text(full_name: str, coin: int, olmos: int, welcome_banner: str = "") -> str:
@@ -327,6 +339,17 @@ async def cmd_start(
 
     # Handle deep link from group lobby or referral: /start join_<chat_id> | /start ref_<user_id>
     args = (command.args or "").strip()
+    if args == "app" and message.chat.type == "private":
+        app_url = await _active_miniapp_url(db, game_manager.bot_username)
+        if app_url:
+            await message.answer(
+                "📱 <b>Xon Mafia Mini App</b>\n\nProfil, Vazifalar, Sandiqlar va Do'kon bitta ilovada:",
+                parse_mode="HTML",
+                reply_markup=InlineKeyboardMarkup(
+                    inline_keyboard=[[InlineKeyboardButton(text="📱 Mini App ni ochish", web_app=WebAppInfo(url=app_url))]]
+                ),
+            )
+            return
     if args.startswith("ref_") and is_new:
         raw_ref = args[len("ref_"):]
         if raw_ref.isdigit():
@@ -357,12 +380,14 @@ async def cmd_start(
         return
 
     is_adm = (message.from_user.id in config.admin_ids) or await db.is_sub_admin(message.from_user.id)
+    mini_url = await _active_miniapp_url(db, game_manager.bot_username)
     await message.answer(
         _home_text(user.full_name, user.xon_coin, user.olmos, welcome_banner=welcome_note),
         parse_mode="HTML",
         reply_markup=main_menu_kb(
             game_manager.bot_username,
             is_admin=is_adm,
+            miniapp_url=mini_url,
         ),
     )
 
@@ -761,14 +786,74 @@ async def cb_menu_home(
 ) -> None:
     user = await db.ensure_user(cb.from_user.id, cb.from_user.full_name, cb.from_user.username)
     is_adm = (cb.from_user.id in config.admin_ids) or await db.is_sub_admin(cb.from_user.id)
+    mini_url = await _active_miniapp_url(db, game_manager.bot_username)
     await _safe_edit(
         cb,
         _home_text(user.full_name, user.xon_coin, user.olmos),
         reply_markup=main_menu_kb(
             game_manager.bot_username,
             is_admin=is_adm,
+            miniapp_url=mini_url,
         ),
     )
+    await cb.answer()
+
+
+@router.message(Command("app"))
+async def cmd_open_miniapp(message: Message, db: Database, game_manager: GameManager) -> None:
+    if message.chat.type != "private":
+        if game_manager.bot_username:
+            await message.answer(
+                "📱 Mini App ni shaxsiy chatda oching:",
+                reply_markup=InlineKeyboardMarkup(
+                    inline_keyboard=[[InlineKeyboardButton(text="📱 Mini App", url=f"https://t.me/{game_manager.bot_username}?start=app")]]
+                ),
+            )
+        return
+    if not await db.is_miniapp_enabled():
+        await message.answer("📴 Mini App hozircha admin tomonidan o'chirilgan.")
+        return
+    app_url = await _active_miniapp_url(db, game_manager.bot_username)
+    if not app_url:
+        await message.answer(
+            "🔗 Mini App URL hali sozlanmagan.\n"
+            "<i>Admin: <code>/miniapp https://sizning-domeningiz/app</code> orqali ulang.</i>",
+            parse_mode="HTML",
+        )
+        return
+    await message.answer(
+        "📱 <b>XON MAFIA MINI APP</b>\n\nQuyidagi tugma orqali oching:",
+        parse_mode="HTML",
+        reply_markup=InlineKeyboardMarkup(
+            inline_keyboard=[[InlineKeyboardButton(text="📱 Mini App ni ochish", web_app=WebAppInfo(url=app_url))]]
+        ),
+    )
+
+
+async def _build_top_groups_text(db: Database) -> str:
+    groups = await db.get_top_groups(limit=10)
+    lines = ["🏘️ <b>ENG FAOL TOP GURUHLAR</b>", ""]
+    if not groups:
+        lines.append("<i>Hozircha faol guruhlar reytingi bo'sh. Guruhda <code>/game</code> o'ynang!</i>")
+    else:
+        for idx, g in enumerate(groups, start=1):
+            medal = {1: "🥇", 2: "🥈", 3: "🥉"}.get(idx, f"{idx}.")
+            vip_tag = " 👑 VIP" if g["is_vip"] else ""
+            lines.append(
+                f"{medal} <b>{escape(g['title'])}</b>{vip_tag} — 🎮 <b>{g['games_count']}</b> o'yin · 👥 {g['members_count']}"
+            )
+    lines.append("\n<i>💡 Yangi guruhga botni qo'shib 1-o'yinni tugatsangiz +10 💎 Olmos olasiz!</i>")
+    return "\n".join(lines)
+
+
+@router.message(Command("topgroups"))
+async def cmd_top_groups(message: Message, db: Database) -> None:
+    await message.answer(await _build_top_groups_text(db), parse_mode="HTML")
+
+
+@router.callback_query(F.data == "menu:topgroups")
+async def cb_menu_top_groups(cb: CallbackQuery, db: Database) -> None:
+    await _safe_edit(cb, await _build_top_groups_text(db), reply_markup=back_home_kb())
     await cb.answer()
 
 

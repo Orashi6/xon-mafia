@@ -3,6 +3,7 @@ from __future__ import annotations
 import ast
 import asyncio
 import datetime as dt
+import math
 import operator
 import re
 import secrets
@@ -70,6 +71,10 @@ def tools_hub_kb() -> InlineKeyboardMarkup:
         InlineKeyboardButton(text="🌟 Obro' tizimi", callback_data="tools:obro"),
     )
     kb.row(
+        InlineKeyboardButton(text="⚖️ Kg ↔ Gramm", callback_data="tools:weight"),
+        InlineKeyboardButton(text="🧮 Kurs & Kalkulyator", callback_data="tools:calc"),
+    )
+    kb.row(
         InlineKeyboardButton(text="🎲 Random (1-100)", callback_data="tools:rand"),
         InlineKeyboardButton(text="🪙 Tanga tashlash", callback_data="tools:coin"),
     )
@@ -78,10 +83,7 @@ def tools_hub_kb() -> InlineKeyboardMarkup:
         InlineKeyboardButton(text="🆔 Mening ID & Chat", callback_data="tools:id"),
     )
     kb.row(
-        InlineKeyboardButton(text="🧮 Kurs & Kalkulyator", callback_data="tools:calc"),
         InlineKeyboardButton(text="⏱️ Tezkor Taymer", callback_data="tools:timer"),
-    )
-    kb.row(
         InlineKeyboardButton(text="⬅️ Asosiy menyu", callback_data="menu:home"),
     )
     return kb.as_markup()
@@ -144,6 +146,94 @@ def generate_password(length: int = 16) -> str:
     n = max(8, min(32, int(length)))
     alphabet = string.ascii_letters + string.digits + "!@#$%&*-_"
     return "".join(secrets.choice(alphabet) for _ in range(n))
+
+
+_WEIGHT_TOKEN_RE = re.compile(
+    r"(\d+(?:[.,]\d+)?)(\s*)(kilogramm?|kilo|kg|кг|gramm?|gr|гр|g|г)(?![a-zA-Zа-яА-ЯёЁўқғҳ0-9_])",
+    re.IGNORECASE,
+)
+
+
+def _fmt_weight_num(val: float) -> str:
+    if abs(val - round(val)) < 1e-9:
+        return f"{int(round(val)):,}"
+    return f"{val:,.4f}".rstrip("0").rstrip(".")
+
+
+def convert_or_calc_weight(raw_text: str, *, default_unit: str = "") -> Optional[str]:
+    """Convert or calculate weights in kg & grams (e.g. '1 kg', '500 g', '1 kg + 500 g', '1.5 kg * 2')."""
+    raw = (raw_text or "").strip()
+    if not raw or len(raw) > 100:
+        return None
+    clean_disp = raw.rstrip("=? \t").strip()
+    if not clean_disp:
+        return None
+
+    norm = clean_disp.replace("×", "*").replace("÷", "/")
+    has_kg = False
+    has_gram = False
+    token_count = 0
+
+    def _sub_weight(m: re.Match[str]) -> str:
+        nonlocal has_kg, has_gram, token_count
+        num_str = m.group(1).replace(",", ".")
+        ws = m.group(2)
+        unit = m.group(3).lower()
+        val = float(num_str)
+        # Skip mobile network terms like 4g / 5g when bare 'g' has no space and val < 10
+        if not ws and unit in ("g", "г") and val < 10:
+            return m.group(0)
+        token_count += 1
+        if unit in ("kg", "kilo", "kilogram", "kilogramm", "кг"):
+            has_kg = True
+            return f"({num_str}*1000)"
+        has_gram = True
+        return f"({num_str})"
+
+    replaced = _WEIGHT_TOKEN_RE.sub(_sub_weight, norm).replace(",", ".")
+    if not has_kg and not has_gram:
+        if default_unit == "kg" and re.fullmatch(r"[0-9.+\-*/() \t]+", replaced):
+            try:
+                base_val = safe_eval_math(replaced)
+            except Exception:
+                return None
+            if base_val is None or math.isnan(base_val) or math.isinf(base_val) or base_val < 0 or base_val > 1e9:
+                return None
+            grams = base_val * 1000.0
+            return f"⚖️ <b>{_fmt_weight_num(base_val)} kg</b> = <b>{_fmt_weight_num(grams)} g</b>"
+        if default_unit == "gram" and re.fullmatch(r"[0-9.+\-*/() \t]+", replaced):
+            try:
+                base_val = safe_eval_math(replaced)
+            except Exception:
+                return None
+            if base_val is None or math.isnan(base_val) or math.isinf(base_val) or base_val < 0 or base_val > 1e12:
+                return None
+            kg_v = base_val / 1000.0
+            return f"⚖️ <b>{_fmt_weight_num(base_val)} g</b> = <b>{_fmt_weight_num(kg_v)} kg</b>"
+        return None
+
+    joined = re.sub(r"\)\s*\(", ")+(", replaced)
+    if not re.fullmatch(r"[0-9.+\-*/() \t]+", joined):
+        return None
+
+    try:
+        total_grams = safe_eval_math(joined)
+    except Exception:
+        return None
+    if total_grams is None or math.isnan(total_grams) or math.isinf(total_grams) or total_grams < 0 or total_grams > 1e12:
+        return None
+
+    kg_val = total_grams / 1000.0
+    if token_count == 1 and not any(op in joined.replace("*1000", "") for op in ("+", "-", "*", "/")):
+        if has_kg and not has_gram:
+            return f"⚖️ <b>{_fmt_weight_num(kg_val)} kg</b> = <b>{_fmt_weight_num(total_grams)} g</b>"
+        if has_gram and not has_kg:
+            return f"⚖️ <b>{_fmt_weight_num(total_grams)} g</b> = <b>{_fmt_weight_num(kg_val)} kg</b>"
+
+    return (
+        f"⚖️ <b>{escape(clean_disp)}</b> = "
+        f"<b>{_fmt_weight_num(total_grams)} g</b> (<b>{_fmt_weight_num(kg_val)} kg</b>)"
+    )
 
 
 def parse_whisper_query(raw_query: str) -> Optional[Tuple[List[str], List[str], str]]:
@@ -225,6 +315,7 @@ def _tools_home_text() -> str:
         "• 🌟 <b>Obro' tizimi:</b> Guruhda reply qilib <code>+</code>, <code>rahmat</code> yoki <code>/obro</code> yozing · <code>/topobro</code>\n"
         "• 🎲 <code>/rand [min] [max]</code> — tasodifiy son / qur'a\n"
         "• 🔐 <code>/pass [uzunlik]</code> — kuchli parol yaratish\n"
+        "• ⚖️ <code>/kg</code> · <code>/gram</code> — kg ↔ gramm hisoblagich (guruhda <code>1 kg</code>, <code>500 g</code>, <code>1 kg + 500 g</code>)\n"
         "• 🧮 <code>/calc &lt;ifoda&gt;</code> — kalkulyator va kurs\n"
         "• ⏱️ <code>/timer &lt;vaqt&gt; [eslatma]</code> — tezkor eslatma\n"
         "• 📝 <code>/textstats [matn]</code> — matn statistikasi"
@@ -254,6 +345,45 @@ async def cmd_tools_hub(message: Message) -> None:
 async def cb_tools_hub(cb: CallbackQuery) -> None:
     await _safe_edit_tool(cb, _tools_home_text(), reply_markup=tools_hub_kb())
     await cb.answer()
+
+
+@router.callback_query(F.data == "tools:weight")
+async def cb_tools_weight(cb: CallbackQuery) -> None:
+    await _safe_edit_tool(
+        cb,
+        "⚖️ <b>KG ↔ GRAMM HISOBLAGICH</b>\n\n"
+        "Guruhda yoki shu yerda to'g'ridan-to'g'ri yozishingiz mumkin:\n"
+        "• <code>1 kg</code> → <b>1,000 g</b>\n"
+        "• <code>2.5 kg</code> → <b>2,500 g</b>\n"
+        "• <code>500 g</code> (yoki <code>500 gr</code>) → <b>0.5 kg</b>\n"
+        "• <code>1 kg + 500 g</code> → <b>1,500 g (1.5 kg)</b>\n"
+        "• <code>2 kg * 3</code> yoki <code>/kg 1.5</code> · <code>/gram 750</code>\n\n"
+        "<i>Guruh adminlari <code>/settings</code> orqali buni o'chirib/yoqib qo'yishi mumkin.</i>",
+        reply_markup=tools_hub_kb(),
+    )
+    await cb.answer()
+
+
+@router.message(Command("kg", "gram", "gr"))
+async def cmd_weight_convert(message: Message, command: CommandObject) -> None:
+    cmd_name = (command.command or "kg").lower()
+    default_unit = "kg" if cmd_name == "kg" else "gram"
+    expr = (command.args or "").strip()
+    if not expr:
+        await message.answer(
+            "⚖️ <b>Kg ↔ Gramm hisoblagich</b>\n\n"
+            "Misollar:\n"
+            "• <code>/kg 2.5</code> → <b>2,500 g</b>\n"
+            "• <code>/gram 750</code> → <b>0.75 kg</b>\n"
+            "• <code>/kg 1 kg + 500 g</code> → <b>1,500 g (1.5 kg)</b>",
+            parse_mode="HTML",
+        )
+        return
+    res = convert_or_calc_weight(expr, default_unit=default_unit)
+    if res is None:
+        await message.answer("❌ Noto'g'ri og'irlik ifodasi. Misol: <code>/kg 1.5</code> yoki <code>/kg 1 kg + 500 g</code>", parse_mode="HTML")
+        return
+    await message.answer(res, parse_mode="HTML")
 
 
 @router.callback_query(F.data == "tools:whisper")

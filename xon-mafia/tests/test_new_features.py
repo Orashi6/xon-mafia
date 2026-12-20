@@ -1964,6 +1964,277 @@ def test_deleted_message_audit_link_and_para_unpara_nikoh(tmp_path):
     _run(scenario())
 
 
+def test_kg_gram_converter_calc_and_group_settings_toggle(tmp_path):
+    """Verify kg <-> gram conversion, mixed gram calculations, no mobile 5g false positives, and /settings toggle."""
+    from types import SimpleNamespace
+    from bot.config import Config
+    from bot.database import Database
+    from bot.handlers.community import cmd_weight_convert, convert_or_calc_weight
+    from bot.handlers.game_group import cb_group_settings, on_group_game_chat_guard
+
+    # 1. Pure unit tests for conversion & calculations
+    assert "1,000 g" in (convert_or_calc_weight("1 kg") or "")
+    assert "2,500 g" in (convert_or_calc_weight("2,5 kg") or "")
+    assert "0.5 kg" in (convert_or_calc_weight("500 g") or "")
+    res_add = convert_or_calc_weight("1 kg + 500 g") or ""
+    assert "1,500 g" in res_add and "1.5 kg" in res_add
+    res_space = convert_or_calc_weight("1 kg 500 gr") or ""
+    assert "1,500 g" in res_space and "1.5 kg" in res_space
+    res_mul = convert_or_calc_weight("2 kg * 3") or ""
+    assert "6,000 g" in res_mul and "6 kg" in res_mul
+
+    # No false positives on mobile 5g or casual prose
+    assert convert_or_calc_weight("5g") is None
+    assert convert_or_calc_weight("bugun 2 kg olma oldim") is None
+
+    async def scenario():
+        cfg = Config(bot_token="test", database_path=str(tmp_path / "weight.db"), admin_ids={1})
+        db = Database(cfg.database_path, cfg)
+        await db.init()
+
+        chat_id = -100777111
+        cmd_replies = []
+
+        async def _ans(txt, parse_mode=None, reply_markup=None):
+            cmd_replies.append(txt)
+
+        try:
+            # 2. Explicit /kg and /gram commands
+            await cmd_weight_convert(SimpleNamespace(answer=_ans), SimpleNamespace(command="kg", args="1.5"))
+            assert "1,500 g" in cmd_replies[-1]
+            await cmd_weight_convert(SimpleNamespace(answer=_ans), SimpleNamespace(command="gram", args="750"))
+            assert "0.75 kg" in cmd_replies[-1]
+
+            # 3. Group auto-reply works when weight_converter=True (default)
+            gm_stub = SimpleNamespace(get_game=lambda cid: None)
+            grp_replies = []
+
+            async def _reply(txt, parse_mode=None):
+                grp_replies.append(txt)
+
+            class _FakeBot:
+                async def get_chat_administrators(self, cid):
+                    return [SimpleNamespace(status="creator", user=SimpleNamespace(id=1, full_name="Adm"))]
+
+                async def send_message(self, **kwargs):
+                    return None
+
+            bot = _FakeBot()
+            msg_1kg = SimpleNamespace(
+                chat=SimpleNamespace(id=chat_id, type="supergroup", title="Weight Group"),
+                from_user=SimpleNamespace(id=50, full_name="Ali", username="ali", is_bot=False),
+                sender_chat=None,
+                text="1 kg",
+                caption=None,
+                entities=None,
+                caption_entities=None,
+                bot=bot,
+                reply=_reply,
+            )
+            await on_group_game_chat_guard(msg_1kg, db, gm_stub, cfg)
+            assert len(grp_replies) == 1 and "1,000 g" in grp_replies[0]
+
+            # 4. Toggle OFF in /settings -> group auto-reply stops
+            async def _noop(*args, **kwargs):
+                return None
+
+            cb_off = SimpleNamespace(
+                data=f"gset:{chat_id}:weight",
+                from_user=SimpleNamespace(id=1, full_name="Adm"),
+                bot=bot,
+                message=SimpleNamespace(chat=SimpleNamespace(id=chat_id, title="Weight Group"), edit_text=_noop),
+                answer=_noop,
+            )
+            await cb_group_settings(cb_off, db, cfg)
+            assert (await db.get_group_settings(chat_id)).weight_converter is False
+
+            grp_replies.clear()
+            await on_group_game_chat_guard(msg_1kg, db, gm_stub, cfg)
+            assert grp_replies == []
+        finally:
+            await db.close()
+
+    _run(scenario())
+
+
+def test_viral_features_quests_topgroups_victory_card_and_miniapp_toggle(tmp_path):
+    """Verify Victory PNG card, Daily Quests, Top Groups, Group VIP, 2-game referral milestone, and Mini App ON/OFF + HMAC API."""
+    import hashlib
+    import hmac
+    import json
+    import time
+    from types import SimpleNamespace
+    from urllib.parse import urlencode
+    from aiohttp.test_utils import make_mocked_request
+    from bot.config import Config
+    from bot.database import Database, GROUP_REF_REWARD_OLMOS, GROUP_VIP_PRICE_OLMOS, REF_MILESTONE_OLMOS
+    from bot.handlers.admin import cb_admin_toggle_miniapp
+    from bot.handlers.extras import cb_claim_quest
+    from bot.handlers.game_group import cmd_group_vip, on_bot_added_to_group
+    from bot.handlers.private import _active_miniapp_url, _build_top_groups_text
+    from bot.keyboards.builders import main_menu_kb
+    from bot.utils.victory_card import render_victory_card_png
+    from bot.webapp.server import create_webapp_app, verify_telegram_init_data
+
+    # 1. Pure-stdlib Victory PNG Card
+    png = render_victory_card_png("Tinch aholi", mvp_name="Aziz", duration_text="2m 15s", alive_count=4, total_count=6)
+    assert png.startswith(b"\x89PNG\r\n\x1a\n") and len(png) > 500
+
+    def _sign_init_data(bot_token: str, user_id: int, name: str = "Aziz") -> str:
+        params = {
+            "auth_date": str(int(time.time())),
+            "query_id": "AAEAAAE",
+            "user": json.dumps({"id": user_id, "first_name": name, "username": "aziz_test"}, separators=(",", ":")),
+        }
+        check_str = "\n".join(f"{k}={v}" for k, v in sorted(params.items()))
+        secret = hmac.new(b"WebAppData", bot_token.encode(), hashlib.sha256).digest()
+        params["hash"] = hmac.new(secret, check_str.encode(), hashlib.sha256).hexdigest()
+        return urlencode(params)
+
+    async def scenario():
+        token = "123456:TEST_BOT_TOKEN"
+        cfg = Config(bot_token=token, database_path=str(tmp_path / "viral_miniapp.db"), admin_ids={1})
+        db = Database(cfg.database_path, cfg)
+        await db.init()
+
+        chat_id = -100999222
+        try:
+            await db.ensure_user(1, "Boss", "boss")
+            await db.ensure_user(201, "Inviter", "inviter")
+            await db.ensure_user(202, "Friend", "friend")
+            await db.set_referrer(202, 201)
+            await db.add_balance(201, olmos=50, coin=1000)
+
+            # 2. Bot added to group by 201 -> tracked for +10 Olmos bonus after 1st match
+            add_ev = SimpleNamespace(
+                chat=SimpleNamespace(id=chat_id, type="supergroup", title="Mega Mafia Chat"),
+                from_user=SimpleNamespace(id=201, full_name="Inviter", username="inviter", is_bot=False),
+                old_chat_member=SimpleNamespace(status="left"),
+                new_chat_member=SimpleNamespace(status="member"),
+            )
+            await on_bot_added_to_group(add_ev, db)
+            bonus = await db.record_group_match_and_bonus(chat_id, "Mega Mafia Chat", player_count=5)
+            assert bonus == (201, "Mega Mafia Chat", GROUP_REF_REWARD_OLMOS)
+            # One-time only
+            assert await db.record_group_match_and_bonus(chat_id, "Mega Mafia Chat", player_count=5) is None
+            assert (await db.get_user(201)).olmos == cfg.starting_olmos + 50 + GROUP_REF_REWARD_OLMOS
+
+            # 3. Top Groups & Group VIP
+            top_txt = await _build_top_groups_text(db)
+            assert "Mega Mafia Chat" in top_txt
+            vip_replies = []
+            async def _vip_ans(txt, parse_mode=None):
+                vip_replies.append(txt)
+            await cmd_group_vip(
+                SimpleNamespace(
+                    chat=SimpleNamespace(id=chat_id, type="supergroup", title="Mega Mafia Chat"),
+                    from_user=SimpleNamespace(id=201, full_name="Inviter", username="inviter"),
+                    answer=_vip_ans,
+                ),
+                db,
+            )
+            assert (await db.get_group_settings(chat_id)).is_vip is True
+            assert (await db.get_user(201)).olmos == cfg.starting_olmos + 50 + GROUP_REF_REWARD_OLMOS - GROUP_VIP_PRICE_OLMOS
+
+            # 4. Two matches complete -> Daily Quest (win_1, kill_1, play_2) & 2-game referral milestone!
+            for _m in range(2):
+                await db.finish_game_batch(
+                    chat_id,
+                    [
+                        {
+                            "user_id": 202,
+                            "full_name": "Friend",
+                            "won": True,
+                            "kills": 1,
+                            "damage_dealt": 100,
+                            "damage_blocked": 0,
+                            "reward_coin": 100,
+                            "reward_olmos": 1,
+                            "role_id": "commissar",
+                        }
+                    ],
+                )
+            u202_after = await db.get_user(202)
+            assert u202_after.games_played == 2
+            # starting_olmos + 2 matches (2 Olmos) + 2-game ref milestone + league promo bonus
+            from bot.database import get_league_for_rating
+            promo_olmos = get_league_for_rating(u202_after.rating).promo_olmos
+            assert u202_after.olmos == cfg.starting_olmos + 2 + REF_MILESTONE_OLMOS + promo_olmos
+            quests = await db.get_daily_quests(202)
+            assert all(q["completed"] for q in quests)
+
+            # Claim a daily quest via callback
+            cb_alerts = []
+            async def _noop(*a, **k):
+                return None
+            async def _rec_alert(txt="", show_alert=False):
+                cb_alerts.append(txt)
+            await cb_claim_quest(
+                SimpleNamespace(
+                    data="quest:claim:win_1",
+                    from_user=SimpleNamespace(id=202, full_name="Friend", username="friend"),
+                    message=SimpleNamespace(chat=SimpleNamespace(id=202), edit_text=_noop),
+                    answer=_rec_alert,
+                ),
+                db,
+            )
+            assert cb_alerts and "Vazifa bajarildi" in cb_alerts[0]
+
+            # 5. Mini App HMAC Verification, API, and ON/OFF Toggle
+            signed = _sign_init_data(token, 202, "Friend")
+            assert verify_telegram_init_data(signed, token)["id"] == 202
+            assert verify_telegram_init_data(signed + "tamper", token) is None
+
+            await db.set_miniapp_url("https://xon-mafia.onrender.com/app")
+            assert await _active_miniapp_url(db, "xon_bot") is not None
+            kb_on = main_menu_kb("xon_bot", is_admin=True, miniapp_url=await _active_miniapp_url(db, "xon_bot"))
+            assert any(btn.web_app is not None for row in kb_on.inline_keyboard for btn in row)
+
+            app = create_webapp_app(db, cfg)
+            async def _req(method: str, path: str, headers=None):
+                req = make_mocked_request(method, path, headers=headers or {}, app=app)
+                match = await app.router.resolve(req)
+                return await match.handler(req)
+
+            r_app = await _req("GET", "/app")
+            assert r_app.status == 200 and "Xon Mafia" in r_app.text
+
+            r_unauth = await _req("GET", "/api/me")
+            assert r_unauth.status == 401
+
+            r_me = await _req("GET", "/api/me", headers={"X-Telegram-Init-Data": signed})
+            assert r_me.status == 200
+            me_json = json.loads(r_me.text)
+            assert me_json["ok"] is True and me_json["user"]["user_id"] == 202
+
+            # Toggle Mini App OFF via admin callback -> hides button & returns 503 on API!
+            gm_stub = SimpleNamespace(games={})
+            await cb_admin_toggle_miniapp(
+                SimpleNamespace(
+                    data="adm:miniapp",
+                    from_user=SimpleNamespace(id=1, full_name="Boss"),
+                    message=SimpleNamespace(chat=SimpleNamespace(id=1), edit_text=_noop),
+                    answer=_noop,
+                ),
+                db,
+                gm_stub,
+                cfg,
+            )
+            assert await db.is_miniapp_enabled() is False
+            assert await _active_miniapp_url(db, "xon_bot") is None
+            kb_off = main_menu_kb("xon_bot", is_admin=True, miniapp_url=await _active_miniapp_url(db, "xon_bot"))
+            assert not any(btn.web_app is not None for row in kb_off.inline_keyboard for btn in row)
+
+            r_off_api = await _req("GET", "/api/me", headers={"X-Telegram-Init-Data": signed})
+            assert r_off_api.status == 503
+            r_off_html = await _req("GET", "/app")
+            assert "o'chirilgan" in r_off_html.text
+        finally:
+            await db.close()
+
+    _run(scenario())
+
+
 
 
 

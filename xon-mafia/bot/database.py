@@ -4,6 +4,7 @@ import asyncio
 import datetime as dt
 import json
 import logging
+import os
 import random
 import re
 import ssl
@@ -202,6 +203,33 @@ class GroupSettings:
     allow_heroes: bool = True
     random_events: bool = True
     log_chat_id: int = 0
+    weight_converter: bool = True
+    chat_title: str = ""
+    games_count: int = 0
+    vip_until: Optional[str] = None
+
+    @property
+    def is_vip(self) -> bool:
+        if not self.vip_until:
+            return False
+        try:
+            until_dt = dt.datetime.fromisoformat(self.vip_until)
+            if until_dt.tzinfo is None:
+                until_dt = until_dt.replace(tzinfo=dt.timezone.utc)
+            return until_dt > dt.datetime.now(dt.timezone.utc)
+        except ValueError:
+            return False
+
+
+DAILY_QUEST_DEFS: Tuple[Dict[str, Any], ...] = (
+    {"id": "play_2", "title": "Bugun 2 ta o'yin o'ynang", "target": 2, "coin": 150, "olmos": 1},
+    {"id": "win_1", "title": "Bugun 1 marta g'olib bo'ling", "target": 1, "coin": 250, "olmos": 2},
+    {"id": "kill_1", "title": "Bugun kamida 1 raqibni yo'qoting", "target": 1, "coin": 200, "olmos": 1},
+)
+GROUP_REF_REWARD_OLMOS = 10
+GROUP_VIP_PRICE_OLMOS = 25
+REF_MILESTONE_GAMES = 2
+REF_MILESTONE_OLMOS = 2
 
 
 @dataclass(frozen=True)
@@ -598,6 +626,7 @@ POSTGRES_SCHEMA_STATEMENTS = [
     "ALTER TABLE group_settings ADD COLUMN IF NOT EXISTS allow_items INTEGER NOT NULL DEFAULT 1",
     "ALTER TABLE group_settings ADD COLUMN IF NOT EXISTS allow_heroes INTEGER NOT NULL DEFAULT 1",
     "ALTER TABLE group_settings ADD COLUMN IF NOT EXISTS log_chat_id BIGINT NOT NULL DEFAULT 0",
+    "ALTER TABLE group_settings ADD COLUMN IF NOT EXISTS weight_converter INTEGER NOT NULL DEFAULT 1",
     "ALTER TABLE admin_audit_logs ADD COLUMN IF NOT EXISTS category TEXT NOT NULL DEFAULT 'admin'",
     "ALTER TABLE admin_audit_logs ADD COLUMN IF NOT EXISTS chat_id BIGINT NOT NULL DEFAULT 0",
     "ALTER TABLE clans ADD COLUMN IF NOT EXISTS level INTEGER NOT NULL DEFAULT 1",
@@ -675,6 +704,30 @@ POSTGRES_SCHEMA_STATEMENTS = [
     )
     """,
     "CREATE INDEX IF NOT EXISTS idx_clan_wars_status ON clan_wars (status, ends_at)",
+    "ALTER TABLE users ADD COLUMN IF NOT EXISTS referral_milestone INTEGER NOT NULL DEFAULT 0",
+    "ALTER TABLE group_settings ADD COLUMN IF NOT EXISTS chat_title TEXT NOT NULL DEFAULT ''",
+    "ALTER TABLE group_settings ADD COLUMN IF NOT EXISTS games_count INTEGER NOT NULL DEFAULT 0",
+    "ALTER TABLE group_settings ADD COLUMN IF NOT EXISTS vip_until TEXT",
+    """
+    CREATE TABLE IF NOT EXISTS user_quests (
+        user_id BIGINT NOT NULL,
+        day_key TEXT NOT NULL,
+        quest_id TEXT NOT NULL,
+        progress INTEGER NOT NULL DEFAULT 0,
+        target INTEGER NOT NULL DEFAULT 1,
+        claimed INTEGER NOT NULL DEFAULT 0,
+        PRIMARY KEY (user_id, day_key, quest_id)
+    )
+    """,
+    """
+    CREATE TABLE IF NOT EXISTS group_referrals (
+        chat_id BIGINT PRIMARY KEY,
+        inviter_id BIGINT NOT NULL,
+        chat_title TEXT NOT NULL DEFAULT '',
+        rewarded INTEGER NOT NULL DEFAULT 0,
+        created_at TEXT NOT NULL
+    )
+    """,
 ]
 
 SQLITE_SCHEMA_SCRIPT = """
@@ -975,6 +1028,24 @@ CREATE TABLE IF NOT EXISTS clan_wars (
 );
 
 CREATE INDEX IF NOT EXISTS idx_clan_wars_status ON clan_wars (status, ends_at);
+
+CREATE TABLE IF NOT EXISTS user_quests (
+    user_id INTEGER NOT NULL,
+    day_key TEXT NOT NULL,
+    quest_id TEXT NOT NULL,
+    progress INTEGER NOT NULL DEFAULT 0,
+    target INTEGER NOT NULL DEFAULT 1,
+    claimed INTEGER NOT NULL DEFAULT 0,
+    PRIMARY KEY (user_id, day_key, quest_id)
+);
+
+CREATE TABLE IF NOT EXISTS group_referrals (
+    chat_id INTEGER PRIMARY KEY,
+    inviter_id INTEGER NOT NULL,
+    chat_title TEXT NOT NULL DEFAULT '',
+    rewarded INTEGER NOT NULL DEFAULT 0,
+    created_at TEXT NOT NULL
+);
 """
 
 
@@ -999,6 +1070,8 @@ class Database:
         self._cache_sub_admins: Optional[Set[int]] = None
         self._cache_admin_log_chat: Optional[Tuple[bool, Optional[int]]] = None
         self._cache_audit_mirror: Optional[bool] = None
+        self._cache_miniapp_enabled: Optional[bool] = None
+        self._cache_miniapp_url: Optional[str] = None
         self._cache_welcome: Optional[Tuple[int, int]] = None
         self._cache_star_packages: Optional[List[StarPackage]] = None
         self._cache_vip_price: Optional[int] = None
@@ -1086,6 +1159,10 @@ class Database:
                 await self._sqlite_conn.execute(
                     "ALTER TABLE users ADD COLUMN highest_league TEXT NOT NULL DEFAULT 'bronze'"
                 )
+            if "referral_milestone" not in cols:
+                await self._sqlite_conn.execute(
+                    "ALTER TABLE users ADD COLUMN referral_milestone INTEGER NOT NULL DEFAULT 0"
+                )
             cur_gs = await self._sqlite_conn.execute("PRAGMA table_info(group_settings)")
             gs_cols = {r["name"] for r in await cur_gs.fetchall()}
             if "spectator_silence" not in gs_cols:
@@ -1121,6 +1198,10 @@ class Database:
                 ("allow_heroes", "INTEGER NOT NULL DEFAULT 1"),
                 ("random_events", "INTEGER NOT NULL DEFAULT 1"),
                 ("log_chat_id", "INTEGER NOT NULL DEFAULT 0"),
+                ("weight_converter", "INTEGER NOT NULL DEFAULT 1"),
+                ("chat_title", "TEXT NOT NULL DEFAULT ''"),
+                ("games_count", "INTEGER NOT NULL DEFAULT 0"),
+                ("vip_until", "TEXT"),
             ):
                 if col_name not in gs_cols:
                     await self._sqlite_conn.execute(
@@ -3092,7 +3173,7 @@ class Database:
                 SELECT chat_id, mode, night_silence, dead_silence, spectator_silence,
                        welcome_enabled, anti_link, anti_flood, admin_only_start, min_players, disabled_roles,
                        lobby_time, night_time, day_time, vote_time, allow_items, allow_heroes, random_events,
-                       log_chat_id
+                       log_chat_id, weight_converter, chat_title, games_count, vip_until
                 FROM group_settings WHERE chat_id = ?
                 """,
                 chat_id,
@@ -3127,6 +3208,10 @@ class Database:
                 allow_heroes=bool(int(row.get("allow_heroes", 1))),
                 random_events=bool(int(row.get("random_events", 1))),
                 log_chat_id=int(row.get("log_chat_id", 0) or 0),
+                weight_converter=bool(int(row.get("weight_converter", 1))),
+                chat_title=str(row.get("chat_title") or ""),
+                games_count=int(row.get("games_count", 0) or 0),
+                vip_until=row.get("vip_until"),
             )
         if len(self._cache_group_settings) > 500:
             self._cache_group_settings.clear()
@@ -3155,6 +3240,7 @@ class Database:
         allow_heroes: Optional[bool] = None,
         random_events: Optional[bool] = None,
         log_chat_id: Optional[int] = None,
+        weight_converter: Optional[bool] = None,
     ) -> GroupSettings:
         cur = await self.get_group_settings(chat_id)
         new_mode = mode if mode in VALID_GAME_MODES else cur.mode
@@ -3179,6 +3265,7 @@ class Database:
         new_allow_heroes = cur.allow_heroes if allow_heroes is None else bool(allow_heroes)
         new_rand_ev = cur.random_events if random_events is None else bool(random_events)
         new_log_cid = cur.log_chat_id if log_chat_id is None else int(log_chat_id)
+        new_weight = cur.weight_converter if weight_converter is None else bool(weight_converter)
 
         async with self._session(write=True) as s:
             await s.execute(
@@ -3187,9 +3274,9 @@ class Database:
                     chat_id, mode, night_silence, dead_silence, spectator_silence,
                     welcome_enabled, anti_link, anti_flood, admin_only_start, min_players, disabled_roles,
                     lobby_time, night_time, day_time, vote_time, allow_items, allow_heroes, random_events,
-                    log_chat_id
+                    log_chat_id, weight_converter
                 )
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT(chat_id) DO UPDATE SET
                     mode = EXCLUDED.mode,
                     night_silence = EXCLUDED.night_silence,
@@ -3208,7 +3295,8 @@ class Database:
                     allow_items = EXCLUDED.allow_items,
                     allow_heroes = EXCLUDED.allow_heroes,
                     random_events = EXCLUDED.random_events,
-                    log_chat_id = EXCLUDED.log_chat_id
+                    log_chat_id = EXCLUDED.log_chat_id,
+                    weight_converter = EXCLUDED.weight_converter
                 """,
                 chat_id,
                 new_mode,
@@ -3229,6 +3317,7 @@ class Database:
                 1 if new_allow_heroes else 0,
                 1 if new_rand_ev else 0,
                 new_log_cid,
+                1 if new_weight else 0,
             )
         gs = GroupSettings(
             chat_id=chat_id,
@@ -3250,6 +3339,10 @@ class Database:
             allow_heroes=new_allow_heroes,
             random_events=new_rand_ev,
             log_chat_id=new_log_cid,
+            weight_converter=new_weight,
+            chat_title=cur.chat_title,
+            games_count=cur.games_count,
+            vip_until=cur.vip_until,
         )
         self._cache_group_settings[chat_id] = gs
         return gs
@@ -4935,7 +5028,7 @@ class Database:
 
                 # 1b. Update ELO rating & League progression (1-time promotion bonus per league)
                 urow = await s.fetchone(
-                    "SELECT xon_coin, olmos, referred_by, referral_rewarded, rating, highest_league FROM users WHERE user_id = ?",
+                    "SELECT xon_coin, olmos, games_played, referred_by, referral_rewarded, referral_milestone, rating, highest_league FROM users WHERE user_id = ?",
                     uid,
                 )
                 if urow is not None:
@@ -5000,6 +5093,55 @@ class Database:
                             ref_notifications.append(
                                 (ref_id, REFERRAL_REWARD_COIN, REFERRAL_REWARD_OLMOS, full_name)
                             )
+                    if (
+                        urow["referred_by"] is not None
+                        and int(urow.get("games_played", 0) or 0) >= REF_MILESTONE_GAMES
+                        and int(urow.get("referral_milestone", 0) or 0) == 0
+                    ):
+                        ref_id = int(urow["referred_by"])
+                        ref_exists = await s.fetchone("SELECT user_id FROM users WHERE user_id = ?", ref_id)
+                        if ref_exists is not None:
+                            await s.execute(
+                                "UPDATE users SET referral_milestone = 1, olmos = olmos + ? WHERE user_id = ?",
+                                REF_MILESTONE_OLMOS,
+                                uid,
+                            )
+                            await s.execute(
+                                "UPDATE users SET olmos = olmos + ? WHERE user_id = ?",
+                                REF_MILESTONE_OLMOS,
+                                ref_id,
+                            )
+                            await self._log_tx(s, uid, "olmos", REF_MILESTONE_OLMOS, f"ref_milestone:{REF_MILESTONE_GAMES}g")
+                            await self._log_tx(s, ref_id, "olmos", REF_MILESTONE_OLMOS, f"ref_milestone:{uid}")
+                            balances[uid] = (balances[uid][0], balances[uid][1] + REF_MILESTONE_OLMOS)
+                            if ref_id in balances:
+                                balances[ref_id] = (balances[ref_id][0], balances[ref_id][1] + REF_MILESTONE_OLMOS)
+                            ref_notifications.append((ref_id, 0, REF_MILESTONE_OLMOS, f"{full_name} (2-o'yin!)"))
+
+                # 1c. Daily quests progress (play_2, win_1, kill_1)
+                q_today = self._today_uz_key()
+                q_deltas = [("play_2", 2, 1)]
+                if win_inc > 0:
+                    q_deltas.append(("win_1", 1, win_inc))
+                if kills > 0:
+                    q_deltas.append(("kill_1", 1, kills))
+                for q_id, q_target, q_inc in q_deltas:
+                    await s.execute(
+                        """
+                        INSERT INTO user_quests (user_id, day_key, quest_id, progress, target, claimed)
+                        VALUES (?, ?, ?, ?, ?, 0)
+                        ON CONFLICT(user_id, day_key, quest_id) DO UPDATE SET
+                            progress = CASE
+                                WHEN user_quests.progress + EXCLUDED.progress > user_quests.target THEN user_quests.target
+                                ELSE user_quests.progress + EXCLUDED.progress
+                            END
+                        """,
+                        uid,
+                        q_today,
+                        q_id,
+                        min(q_target, q_inc),
+                        q_target,
+                    )
 
                 # 2b. Record per-role personal stats
                 if role_id_val:
@@ -5954,3 +6096,258 @@ class Database:
                 clan_id,
             )
         return [self._row_to_clan_war(r) for r in rows]
+
+    # ---------------- MINI APP SETTINGS (ON/OFF + URL) ----------------
+
+    async def is_miniapp_enabled(self) -> bool:
+        if self._cache_miniapp_enabled is not None:
+            return self._cache_miniapp_enabled
+        async with self._session() as s:
+            row = await s.fetchone("SELECT value FROM bot_settings WHERE key = ?", "miniapp_enabled")
+        val = True if row is None else (str(row["value"]).strip() != "0")
+        self._cache_miniapp_enabled = val
+        return val
+
+    async def set_miniapp_enabled(self, enabled: bool) -> bool:
+        raw = "1" if enabled else "0"
+        async with self._session(write=True) as s:
+            await s.execute(
+                """
+                INSERT INTO bot_settings (key, value) VALUES (?, ?)
+                ON CONFLICT(key) DO UPDATE SET value = EXCLUDED.value
+                """,
+                "miniapp_enabled",
+                raw,
+            )
+        self._cache_miniapp_enabled = bool(enabled)
+        return self._cache_miniapp_enabled
+
+    async def get_miniapp_url(self) -> str:
+        if self._cache_miniapp_url is None:
+            async with self._session() as s:
+                row = await s.fetchone("SELECT value FROM bot_settings WHERE key = ?", "miniapp_url")
+            self._cache_miniapp_url = str(row["value"]).strip() if row and row["value"] else ""
+        if self._cache_miniapp_url:
+            return self._cache_miniapp_url
+        env_url = os.getenv("WEBAPP_URL", "").strip()
+        if env_url:
+            return env_url
+        render_base = os.getenv("RENDER_EXTERNAL_URL", "").strip().rstrip("/")
+        if render_base:
+            return f"{render_base}/app"
+        return ""
+
+    async def set_miniapp_url(self, url: str) -> str:
+        clean = (url or "").strip()
+        async with self._session(write=True) as s:
+            await s.execute(
+                """
+                INSERT INTO bot_settings (key, value) VALUES (?, ?)
+                ON CONFLICT(key) DO UPDATE SET value = EXCLUDED.value
+                """,
+                "miniapp_url",
+                clean,
+            )
+        self._cache_miniapp_url = clean
+        return clean
+
+    # ---------------- DAILY QUESTS, GROUP VIRAL REWARDS, TOP GROUPS & GROUP VIP ----------------
+
+    async def get_daily_quests(self, user_id: int) -> List[Dict[str, Any]]:
+        today = self._today_uz_key()
+        async with self._session() as s:
+            rows = await s.fetchall(
+                "SELECT quest_id, progress, claimed FROM user_quests WHERE user_id = ? AND day_key = ?",
+                user_id,
+                today,
+            )
+        by_id = {str(r["quest_id"]): (int(r["progress"] or 0), bool(int(r["claimed"] or 0))) for r in rows}
+        out: List[Dict[str, Any]] = []
+        for q in DAILY_QUEST_DEFS:
+            prog, claimed = by_id.get(q["id"], (0, False))
+            prog = min(q["target"], prog)
+            out.append(
+                {
+                    "id": q["id"],
+                    "title": q["title"],
+                    "target": q["target"],
+                    "progress": prog,
+                    "completed": prog >= q["target"],
+                    "claimed": claimed,
+                    "coin": q["coin"],
+                    "olmos": q["olmos"],
+                }
+            )
+        return out
+
+    async def claim_daily_quest(self, user_id: int, quest_id: str) -> Tuple[bool, str]:
+        q_def = next((q for q in DAILY_QUEST_DEFS if q["id"] == quest_id), None)
+        if q_def is None:
+            return False, "❌ Bunday vazifa topilmadi."
+        today = self._today_uz_key()
+        async with self._session(write=True) as s:
+            row = await s.fetchone(
+                "SELECT progress, claimed FROM user_quests WHERE user_id = ? AND day_key = ? AND quest_id = ?",
+                user_id,
+                today,
+                quest_id,
+            )
+            prog = int(row["progress"] or 0) if row else 0
+            claimed = bool(int(row["claimed"] or 0)) if row else False
+            if claimed:
+                return False, "✅ Bu vazifa mukofoti bugun allaqachon olingan."
+            if prog < q_def["target"]:
+                return False, f"⏳ Vazifa hali tugamagan ({prog}/{q_def['target']})."
+            await s.execute(
+                "UPDATE user_quests SET claimed = 1 WHERE user_id = ? AND day_key = ? AND quest_id = ?",
+                user_id,
+                today,
+                quest_id,
+            )
+            await s.execute(
+                "UPDATE users SET xon_coin = xon_coin + ?, olmos = olmos + ? WHERE user_id = ?",
+                q_def["coin"],
+                q_def["olmos"],
+                user_id,
+            )
+            await self._log_tx(s, user_id, "xon_coin", q_def["coin"], f"quest:{quest_id}")
+            await self._log_tx(s, user_id, "olmos", q_def["olmos"], f"quest:{quest_id}")
+        return True, f"🎉 Vazifa bajarildi: +{q_def['coin']:,} 💵 va +{q_def['olmos']} 💎!"
+
+    async def record_group_inviter(self, chat_id: int, inviter_id: int, chat_title: str = "") -> bool:
+        if chat_id >= 0 or inviter_id <= 0:
+            return False
+        clean_title = (chat_title or str(chat_id)).strip()[:80]
+        async with self._session(write=True) as s:
+            existing = await s.fetchone("SELECT chat_id FROM group_referrals WHERE chat_id = ?", chat_id)
+            if existing is not None:
+                return False
+            await s.execute(
+                """
+                INSERT INTO group_referrals (chat_id, inviter_id, chat_title, rewarded, created_at)
+                VALUES (?, ?, ?, 0, ?)
+                """,
+                chat_id,
+                inviter_id,
+                clean_title,
+                self._now_iso(),
+            )
+        return True
+
+    async def record_group_match_and_bonus(
+        self,
+        chat_id: int,
+        chat_title: str = "",
+        player_count: int = 0,
+    ) -> Optional[Tuple[int, str, int]]:
+        """Increment group games_count, save chat_title, and award 1-time Group Add bonus after 1st match (>=4 players)."""
+        clean_title = (chat_title or "").strip()[:80]
+        bonus_info: Optional[Tuple[int, str, int]] = None
+        async with self._session(write=True) as s:
+            await s.execute(
+                """
+                INSERT INTO group_settings (chat_id, chat_title, games_count)
+                VALUES (?, ?, 1)
+                ON CONFLICT(chat_id) DO UPDATE SET
+                    chat_title = CASE WHEN EXCLUDED.chat_title <> '' THEN EXCLUDED.chat_title ELSE group_settings.chat_title END,
+                    games_count = group_settings.games_count + 1
+                """,
+                chat_id,
+                clean_title,
+            )
+            if player_count >= 4:
+                gref = await s.fetchone(
+                    "SELECT inviter_id, chat_title, rewarded FROM group_referrals WHERE chat_id = ?",
+                    chat_id,
+                )
+                if gref is not None and int(gref["rewarded"] or 0) == 0:
+                    inv_id = int(gref["inviter_id"])
+                    u_ex = await s.fetchone("SELECT user_id FROM users WHERE user_id = ?", inv_id)
+                    if u_ex is not None:
+                        await s.execute("UPDATE group_referrals SET rewarded = 1 WHERE chat_id = ?", chat_id)
+                        await s.execute(
+                            "UPDATE users SET olmos = olmos + ? WHERE user_id = ?",
+                            GROUP_REF_REWARD_OLMOS,
+                            inv_id,
+                        )
+                        await self._log_tx(s, inv_id, "olmos", GROUP_REF_REWARD_OLMOS, f"group_add:{chat_id}")
+                        title_show = clean_title or str(gref["chat_title"] or chat_id)
+                        bonus_info = (inv_id, title_show, GROUP_REF_REWARD_OLMOS)
+        self._cache_group_settings.pop(chat_id, None)
+        return bonus_info
+
+    async def activate_group_vip(
+        self,
+        chat_id: int,
+        buyer_id: int,
+        *,
+        days: int = 30,
+        olmos_cost: int = GROUP_VIP_PRICE_OLMOS,
+        chat_title: str = "",
+    ) -> Tuple[bool, str]:
+        if chat_id >= 0:
+            return False, "❌ Bu buyruq guruhda ishlaydi."
+        now = dt.datetime.now(dt.timezone.utc)
+        clean_title = (chat_title or "").strip()[:80]
+        async with self._session(write=True) as s:
+            u = await s.fetchone("SELECT olmos FROM users WHERE user_id = ?", buyer_id)
+            if u is None:
+                return False, "❌ Avval botga /start bosing."
+            if int(u["olmos"]) < olmos_cost:
+                return False, f"❌ Guruh VIP narxi: <b>{olmos_cost} 💎 Olmos</b>. Sizda: <b>{int(u['olmos'])} 💎</b>."
+            gs_row = await s.fetchone("SELECT vip_until FROM group_settings WHERE chat_id = ?", chat_id)
+            base_dt = now
+            if gs_row and gs_row.get("vip_until"):
+                try:
+                    prev_dt = dt.datetime.fromisoformat(str(gs_row["vip_until"]))
+                    if prev_dt.tzinfo is None:
+                        prev_dt = prev_dt.replace(tzinfo=dt.timezone.utc)
+                    if prev_dt > now:
+                        base_dt = prev_dt
+                except ValueError:
+                    pass
+            new_until = (base_dt + dt.timedelta(days=days)).isoformat()
+            await s.execute("UPDATE users SET olmos = olmos - ? WHERE user_id = ?", olmos_cost, buyer_id)
+            await self._log_tx(s, buyer_id, "olmos", -olmos_cost, f"group_vip:{chat_id}")
+            await s.execute(
+                """
+                INSERT INTO group_settings (chat_id, chat_title, vip_until)
+                VALUES (?, ?, ?)
+                ON CONFLICT(chat_id) DO UPDATE SET
+                    chat_title = CASE WHEN EXCLUDED.chat_title <> '' THEN EXCLUDED.chat_title ELSE group_settings.chat_title END,
+                    vip_until = EXCLUDED.vip_until
+                """,
+                chat_id,
+                clean_title,
+                new_until,
+            )
+        self._cache_group_settings.pop(chat_id, None)
+        return True, f"👑 <b>GURUH VIP FAOLLASHTIRILDI!</b>\n30 kun davomida bu guruhda <b>2x Xon Coin</b> mukofoti ishlaydi! (Muddat: <code>{new_until[:10]}</code>)"
+
+    async def get_top_groups(self, limit: int = 10) -> List[Dict[str, Any]]:
+        now_iso = self._now_iso()
+        async with self._session() as s:
+            rows = await s.fetchall(
+                """
+                SELECT g.chat_id,
+                       COALESCE(NULLIF(g.chat_title, ''), 'Guruh ' || CAST(g.chat_id AS TEXT)) AS title,
+                       g.games_count,
+                       g.vip_until,
+                       (SELECT COUNT(*) FROM group_members m WHERE m.chat_id = g.chat_id) AS members_cnt
+                FROM group_settings g
+                WHERE g.chat_id < 0 AND g.games_count > 0
+                ORDER BY g.games_count DESC, members_cnt DESC
+                LIMIT ?
+                """,
+                limit,
+            )
+        return [
+            {
+                "chat_id": int(r["chat_id"]),
+                "title": str(r["title"]),
+                "games_count": int(r["games_count"] or 0),
+                "members_count": int(r["members_cnt"] or 0),
+                "is_vip": bool(r.get("vip_until") and str(r["vip_until"]) > now_iso),
+            }
+            for r in rows
+        ]

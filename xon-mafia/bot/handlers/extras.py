@@ -6,11 +6,14 @@ from urllib.parse import quote
 from aiogram import F, Router
 from aiogram.exceptions import TelegramAPIError
 from aiogram.filters import Command, CommandObject
-from aiogram.types import CallbackQuery, Message
+from aiogram.types import CallbackQuery, InlineKeyboardButton, InlineKeyboardMarkup, Message
 
 from bot.database import (
+    GROUP_REF_REWARD_OLMOS,
     NORMAL_CASE_PRICE_COIN,
     OLMOS_CASE_PRICE_OLMOS,
+    REF_MILESTONE_GAMES,
+    REF_MILESTONE_OLMOS,
     REFERRAL_REWARD_COIN,
     REFERRAL_REWARD_OLMOS,
     Database,
@@ -163,14 +166,59 @@ async def _referral_view(db: Database, user_id: int, bot_username: str | None):
         else None
     )
     text = (
-        "🤝 <b>DO'ST TAKLIF QILISH</b>\n\n"
-        "Har bir do'stingiz 1-o'yinini yakunlaganda:\n"
-        f"🎁 <b>+{REFERRAL_REWARD_COIN:,} 💵 Xon Coin</b>  ·  <b>+{REFERRAL_REWARD_OLMOS} 💎 Olmos</b>"
-        "\n\n"
+        "🤝 <b>DO'ST TAKLIF QILISH VA GURUH BONUSI</b>\n\n"
+        "• Do'stingiz 1-o'yinni yakunlasa: "
+        f"<b>+{REFERRAL_REWARD_COIN:,} 💵</b> · <b>+{REFERRAL_REWARD_OLMOS} 💎</b>\n"
+        f"• Do'stingiz {REF_MILESTONE_GAMES}-o'yinini yakunlasa: ikkalangizga <b>+{REF_MILESTONE_OLMOS} 💎 Olmos</b>!\n"
+        f"• Botni yangi guruhga qo'shib 1-o'yin yakunlansa: <b>+{GROUP_REF_REWARD_OLMOS} 💎 Olmos</b>!\n\n"
         f"👥 Taklif qilinganlar: <b>{total_inv}</b>  ·  ✅ Mukofotlanganlar: <b>{rewarded}</b>\n\n"
         f"🔗 Havolangiz:\n<code>{link}</code>"
     )
     return text, referral_kb(share_url)
+
+
+async def _quests_view(db: Database, user_id: int):
+    quests = await db.get_daily_quests(user_id)
+    lines = ["🎯 <b>KUNLIK VAZIFALAR</b>", ""]
+    rows_kb = []
+    for q in quests:
+        status = "✅ Olingan" if q["claimed"] else ("🎁 Tayyor!" if q["completed"] else f"⏳ {q['progress']}/{q['target']}")
+        lines.append(
+            f"• <b>{q['title']}</b> — {status}\n"
+            f"  <i>Mukofot: +{q['coin']:,} 💵 + +{q['olmos']} 💎</i>"
+        )
+        if q["completed"] and not q["claimed"]:
+            rows_kb.append([InlineKeyboardButton(text=f"🎁 Olish: {q['title'][:24]}", callback_data=f"quest:claim:{q['id']}")])
+    rows_kb.append([InlineKeyboardButton(text="⬅️ Asosiy menyu", callback_data="menu:home")])
+    return "\n".join(lines), InlineKeyboardMarkup(inline_keyboard=rows_kb)
+
+
+@router.message(Command("quests", "quest", "vazifa"))
+async def cmd_quests(message: Message, db: Database) -> None:
+    if message.from_user is None:
+        return
+    await db.ensure_user(message.from_user.id, message.from_user.full_name, message.from_user.username)
+    text, kb = await _quests_view(db, message.from_user.id)
+    await message.answer(text, parse_mode="HTML", reply_markup=kb)
+
+
+@router.callback_query(F.data == "menu:quests")
+async def cb_menu_quests(cb: CallbackQuery, db: Database) -> None:
+    await db.ensure_user(cb.from_user.id, cb.from_user.full_name, cb.from_user.username)
+    text, kb = await _quests_view(db, cb.from_user.id)
+    await _safe_edit(cb, text, reply_markup=kb)
+    await cb.answer()
+
+
+@router.callback_query(F.data.startswith("quest:claim:"))
+async def cb_claim_quest(cb: CallbackQuery, db: Database) -> None:
+    qid = (cb.data or "").split(":")[-1]
+    await db.ensure_user(cb.from_user.id, cb.from_user.full_name, cb.from_user.username)
+    ok, msg = await db.claim_daily_quest(cb.from_user.id, qid)
+    await cb.answer(msg.replace("<b>", "").replace("</b>", ""), show_alert=True)
+    if ok:
+        text, kb = await _quests_view(db, cb.from_user.id)
+        await _safe_edit(cb, text, reply_markup=kb)
 
 
 @router.message(Command("ref", "referral"))

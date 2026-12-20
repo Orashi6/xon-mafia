@@ -43,6 +43,7 @@ from bot.handlers import (
     shop_router,
 )
 from bot.middlewares import ForceSubscribeMiddleware, RateLimitMiddleware
+from bot.webapp import register_webapp_routes
 
 
 async def set_bot_commands(bot: Bot, admin_ids: set[int]) -> None:
@@ -74,6 +75,10 @@ async def set_bot_commands(bot: Bot, admin_ids: set[int]) -> None:
         BotCommand(command="characters", description="Barcha rollar va Buyuk Xon"),
         BotCommand(command="top", description="Eng kuchli o'yinchilar (Top 10)"),
         BotCommand(command="gtop", description="Guruh reytingi (Top 10)"),
+        BotCommand(command="topgroups", description="Eng faol TOP guruhlar"),
+        BotCommand(command="quests", description="Kunlik vazifalar va mukofotlar"),
+        BotCommand(command="groupvip", description="Guruhga 2x VIP yoqish"),
+        BotCommand(command="app", description="Xon Mafia Mini App ni ochish"),
         BotCommand(command="clan", description="Mening klanim / Klan yaratish"),
         BotCommand(command="clantop", description="Eng kuchli klanlar (Top 10)"),
         BotCommand(command="para", description="Para (juftlik) taklif qilish"),
@@ -82,6 +87,7 @@ async def set_bot_commands(bot: Bot, admin_ids: set[int]) -> None:
         BotCommand(command="info", description="Foydalanuvchi ma'lumotlari"),
         BotCommand(command="keeper", description="Chat Keeper buyruqlari"),
         BotCommand(command="tools", description="Foydali toollar (Shaxsiy xabar, Obro', Random, Parol)"),
+        BotCommand(command="kg", description="Kg ↔ Gramm konvertor va hisoblagich (/kg 2.5)"),
         BotCommand(command="obro", description="Guruhda obro' ko'rish yoki berish"),
         BotCommand(command="topobro", description="Guruh obro' reytingi (Top 10)"),
         BotCommand(command="setlog", description="Guruh log kanalini ulash"),
@@ -114,19 +120,15 @@ async def set_bot_commands(bot: Bot, admin_ids: set[int]) -> None:
             pass
 
 
-async def start_health_server(port: int) -> web.AppRunner:
-    """Start a lightweight HTTP server on 0.0.0.0:$PORT for Render Web Service health checks."""
-    async def health(_request: web.Request) -> web.Response:
-        return web.Response(text="OK - Xon Mafia Bot is running")
-
+async def start_health_server(port: int, state: dict) -> web.AppRunner:
+    """Start HTTP server on 0.0.0.0:$PORT serving Render health checks, Mini App /app, and /api/*."""
     app = web.Application()
-    app.router.add_get("/", health)
-    app.router.add_get("/health", health)
+    register_webapp_routes(app, state)
     runner = web.AppRunner(app)
     await runner.setup()
     site = web.TCPSite(runner, host="0.0.0.0", port=port)
     await site.start()
-    logging.info("Health-check HTTP server ishga tushdi: 0.0.0.0:%s", port)
+    logging.info("HTTP + Mini App server ishga tushdi: 0.0.0.0:%s", port)
     return runner
 
 
@@ -136,10 +138,11 @@ async def run() -> None:
         format="%(asctime)s | %(levelname)s | %(name)s | %(message)s",
     )
 
+    webapp_state: dict = {}
     health_runner: Optional[web.AppRunner] = None
     raw_port = os.getenv("PORT", "").strip()
     if raw_port.isdigit():
-        health_runner = await start_health_server(int(raw_port))
+        health_runner = await start_health_server(int(raw_port), webapp_state)
 
     config = load_config()
     if not config.bot_token or "YOUR_TELEGRAM_BOT_TOKEN" in config.bot_token:
@@ -167,6 +170,9 @@ async def run() -> None:
     db.set_log_bot(bot)
     game_manager = GameManager(bot=bot, db=db, config=config)
     await game_manager.init_bot_info()
+    webapp_state["db"] = db
+    webapp_state["config"] = config
+    webapp_state["gm"] = game_manager
 
     dp = Dispatcher()
     dp["config"] = config

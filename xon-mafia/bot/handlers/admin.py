@@ -103,8 +103,17 @@ async def _notify_log_chat(bot: Optional[Bot], db: Database, text: str) -> None:
 
 
 async def _admin_home_markup(db: Database, user_id: int, config: Config):
-    maint, ev2x = await asyncio.gather(db.is_maintenance(), db.is_double_event())
-    return admin_home_kb(maint, ev2x, is_owner=_is_owner_id(user_id, config))
+    maint, ev2x, mini_on = await asyncio.gather(
+        db.is_maintenance(),
+        db.is_double_event(),
+        db.is_miniapp_enabled(),
+    )
+    return admin_home_kb(
+        maint,
+        ev2x,
+        is_owner=_is_owner_id(user_id, config),
+        miniapp_enabled=mini_on,
+    )
 
 
 async def _safe_edit(cb: CallbackQuery, text: str, reply_markup=None) -> None:
@@ -155,11 +164,16 @@ async def _build_admin_home_text(db: Database, game_manager: GameManager) -> str
     w_coin, w_olmos = await db.get_welcome_bonus()
     maint = await db.is_maintenance()
     ev2x = await db.is_double_event()
+    mini_on = await db.is_miniapp_enabled()
+    mini_url = await db.get_miniapp_url()
     maint_str = "🔴 YONIQ" if maint else "🟢 O'chiq"
     ev_str = "🔥 2X YONIQ" if ev2x else "⚪ Oddiy"
+    mini_str = "🟢 ON" if mini_on else "🔴 OFF"
+    url_hint = f" · <code>{escape(mini_url[:36])}</code>" if mini_url else ""
     return (
         "🛠️ <b>ADMIN PANEL</b>\n\n"
         f"🗄️ Baza: <b>{db.backend_label}</b> · Holat: {maint_str} · Event: <b>{ev_str}</b>\n"
+        f"📱 Mini App: <b>{mini_str}</b>{url_hint}\n"
         f"👥 Userlar: <b>{stats['total_users']:,}</b> · 👑 VIP: <b>{stats['vip_users']}</b> · 🚫 {stats['banned_users']}\n"
         f"💵 Xon Coin: <b>{stats['total_coin']:,}</b> · 💎 Olmos: <b>{stats['total_olmos']:,}</b>\n"
         f"⭐ Stars: <b>{stats['total_stars_earned']:,} ⭐</b> ({stats['star_payments_count']} to'lov)\n"
@@ -1843,6 +1857,30 @@ async def on_admin_pending_input(message: Message, db: Database, config: Config)
         await message.answer(res_msg, parse_mode="HTML", reply_markup=kb)
         return
 
+    if action == "set_miniapp_url":
+        if not _is_owner_id(message.from_user.id, config):
+            await message.answer("❌ Faqat asosiy egasi sozlay oladi.")
+            return
+        if raw.lower() in ("off", "clear", "0", "del", "auto"):
+            await db.set_miniapp_url("")
+            await db.log_admin_action(message.from_user.id, "set_miniapp_url", details="auto/clear")
+            kb = await _admin_home_markup(db, message.from_user.id, config)
+            await message.answer("🔄 Mini App URL tozalandi (env dagi avtomatik URL ishlatiladi).", reply_markup=kb)
+            return
+        if not raw.startswith("https://"):
+            _pending_admin_action[message.from_user.id] = "set_miniapp_url"
+            await message.answer(
+                "❌ URL <code>https://</code> bilan boshlanishi shart (masalan: <code>https://xon-mafia.onrender.com/app</code>).",
+                parse_mode="HTML",
+                reply_markup=admin_cancel_input_kb(),
+            )
+            return
+        saved_url = await db.set_miniapp_url(raw)
+        await db.log_admin_action(message.from_user.id, "set_miniapp_url", details=saved_url[:100])
+        kb = await _admin_home_markup(db, message.from_user.id, config)
+        await message.answer(f"✅ Mini App URL saqlandi:\n<code>{escape(saved_url)}</code>", parse_mode="HTML", reply_markup=kb)
+        return
+
 
 # ---------------- MAINTENANCE, AUDIT LOG, PROMOS & BROADCAST CONFIRM ----------------
 
@@ -2076,6 +2114,79 @@ async def cb_admin_del_sub(cb: CallbackQuery, db: Database, config: Config) -> N
         await db.log_admin_action(cb.from_user.id, "del_subadmin", raw)
     await cb.answer("🗑️ Sub-Admin olib tashlandi.")
     await cb_admin_subadmins(cb, db, config)
+
+
+@router.callback_query(F.data == "adm:miniapp")
+async def cb_admin_toggle_miniapp(
+    cb: CallbackQuery,
+    db: Database,
+    game_manager: GameManager,
+    config: Config,
+) -> None:
+    if not _is_owner_id(cb.from_user.id, config):
+        await cb.answer("❌ Faqat asosiy bot egasi boshqara oladi!", show_alert=True)
+        return
+    cur = await db.is_miniapp_enabled()
+    new_val = await db.set_miniapp_enabled(not cur)
+    await db.log_admin_action(cb.from_user.id, "miniapp_toggle", details="ON" if new_val else "OFF")
+    await cb.answer("📱 Mini App YOQILDI" if new_val else "📴 Mini App O'CHIRILDI", show_alert=True)
+    kb = await _admin_home_markup(db, cb.from_user.id, config)
+    await _safe_edit(cb, await _build_admin_home_text(db, game_manager), reply_markup=kb)
+
+
+@router.callback_query(F.data == "adm:miniapp_url")
+async def cb_admin_miniapp_url(cb: CallbackQuery, db: Database, config: Config) -> None:
+    if not _is_owner_id(cb.from_user.id, config):
+        await cb.answer("❌ Faqat asosiy bot egasi sozlay oladi!", show_alert=True)
+        return
+    cur_url = await db.get_miniapp_url()
+    _pending_admin_action[cb.from_user.id] = "set_miniapp_url"
+    cur_str = f"<code>{escape(cur_url)}</code>" if cur_url else "<i>O'rnatilmagan</i>"
+    await _safe_edit(
+        cb,
+        "🔗 <b>MINI APP URL SOZLASH</b>\n\n"
+        f"Joriy URL: {cur_str}\n\n"
+        "Render yoki boshqa HTTPS manzilingizni yuboring:\n"
+        "<code>https://sizning-servis.onrender.com/app</code>\n\n"
+        "<i>Avtomatik env URL ga qaytarish uchun <code>auto</code> yozing.</i>",
+        reply_markup=admin_cancel_input_kb(),
+    )
+    await cb.answer()
+
+
+@router.message(Command("miniapp"))
+async def cmd_admin_miniapp(message: Message, command: CommandObject, db: Database, config: Config) -> None:
+    if not _is_admin(message, config) or message.from_user is None:
+        return
+    arg = (command.args or "").strip()
+    if not arg:
+        on = await db.is_miniapp_enabled()
+        url = await db.get_miniapp_url()
+        await message.answer(
+            f"📱 <b>Mini App holati:</b> {'🟢 ON' if on else '🔴 OFF'}\n"
+            f"🔗 URL: <code>{escape(url or 'ulanmagan')}</code>\n\n"
+            "• <code>/miniapp on</code> · <code>/miniapp off</code>\n"
+            "• <code>/miniapp https://.../app</code>",
+            parse_mode="HTML",
+        )
+        return
+    low = arg.lower()
+    if low in ("on", "1", "yoq"):
+        await db.set_miniapp_enabled(True)
+        await db.log_admin_action(message.from_user.id, "miniapp_toggle", details="ON")
+        await message.answer("📱 Mini App <b>YOQILDI</b>!", parse_mode="HTML")
+        return
+    if low in ("off", "0", "ochir"):
+        await db.set_miniapp_enabled(False)
+        await db.log_admin_action(message.from_user.id, "miniapp_toggle", details="OFF")
+        await message.answer("📴 Mini App <b>O'CHIRILDI</b>!", parse_mode="HTML")
+        return
+    if arg.startswith("https://"):
+        saved = await db.set_miniapp_url(arg)
+        await db.log_admin_action(message.from_user.id, "set_miniapp_url", details=saved[:100])
+        await message.answer(f"✅ Mini App URL saqlandi:\n<code>{escape(saved)}</code>", parse_mode="HTML")
+        return
+    await message.answer("❌ Noto'g'ri format. <code>/miniapp on</code>, <code>/miniapp off</code> yoki <code>https://...</code> yozing.", parse_mode="HTML")
 
 
 @router.callback_query(F.data == "adm:logchat")

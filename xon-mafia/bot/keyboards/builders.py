@@ -2,7 +2,7 @@ from __future__ import annotations
 
 from typing import Dict, List, Optional, Set, Tuple
 
-from aiogram.types import InlineKeyboardButton, InlineKeyboardMarkup
+from aiogram.types import InlineKeyboardButton, InlineKeyboardMarkup, WebAppInfo
 from aiogram.utils.keyboard import InlineKeyboardBuilder
 
 from bot.database import (
@@ -25,11 +25,23 @@ def main_menu_kb(
     bot_username: Optional[str] = None,
     *,
     is_admin: bool = False,
+    miniapp_url: Optional[str] = None,
 ) -> InlineKeyboardMarkup:
     kb = InlineKeyboardBuilder()
+    if miniapp_url and miniapp_url.startswith("https://"):
+        kb.row(
+            InlineKeyboardButton(
+                text="📱 Xon Mafia Mini App",
+                web_app=WebAppInfo(url=miniapp_url),
+            )
+        )
     kb.row(
         InlineKeyboardButton(text="👤 Profil", callback_data="menu:profile"),
         InlineKeyboardButton(text="🏆 Reyting", callback_data="menu:top:wins"),
+    )
+    kb.row(
+        InlineKeyboardButton(text="🎯 Vazifalar", callback_data="menu:quests"),
+        InlineKeyboardButton(text="🏘️ Top Guruhlar", callback_data="menu:topgroups"),
     )
     kb.row(
         InlineKeyboardButton(text="👑 Buyuk Xon", callback_data="menu:hero_shop"),
@@ -384,14 +396,43 @@ def lobby_kb(chat_id: int, bot_username: Optional[str] = None) -> InlineKeyboard
     return kb.as_markup()
 
 
-def play_again_kb(chat_id: int) -> InlineKeyboardMarkup:
+def play_again_kb(
+    chat_id: int,
+    *,
+    bot_username: Optional[str] = None,
+    share_text: Optional[str] = None,
+    miniapp_enabled: bool = False,
+) -> InlineKeyboardMarkup:
     kb = InlineKeyboardBuilder()
-    kb.row(
+    row1 = [
         InlineKeyboardButton(
             text="🔁 Yana o'ynash",
             callback_data=f"game:again:{chat_id}",
         )
-    )
+    ]
+    if share_text:
+        row1.append(
+            InlineKeyboardButton(
+                text="📤 Natijani ulashish",
+                switch_inline_query=share_text[:200],
+            )
+        )
+    kb.row(*row1)
+    if bot_username:
+        row2 = [
+            InlineKeyboardButton(
+                text="➕ Guruhga qo'shish",
+                url=f"https://t.me/{bot_username}?startgroup=true",
+            )
+        ]
+        if miniapp_enabled:
+            row2.append(
+                InlineKeyboardButton(
+                    text="📱 Mini App",
+                    url=f"https://t.me/{bot_username}?start=app",
+                )
+            )
+        kb.row(*row2)
     return kb.as_markup()
 
 
@@ -554,9 +595,11 @@ def admin_home_kb(
     double_event: bool = False,
     *,
     is_owner: bool = True,
+    miniapp_enabled: bool = True,
 ) -> InlineKeyboardMarkup:
     maint_label = "🔴 Texnik: ON" if maintenance else "🟢 Texnik: OFF"
     ev_label = "🔥 2x Event: ON" if double_event else "⚪ 2x Event: OFF"
+    app_label = "📱 Mini App: ON" if miniapp_enabled else "📴 Mini App: OFF"
     kb = InlineKeyboardBuilder()
     kb.row(
         InlineKeyboardButton(text="📊 Statistika", callback_data="adm:stats"),
@@ -587,6 +630,10 @@ def admin_home_kb(
         InlineKeyboardButton(text="🎮 Faol o'yinlar", callback_data="adm:games"),
     )
     if is_owner:
+        kb.row(
+            InlineKeyboardButton(text=app_label, callback_data="adm:miniapp"),
+            InlineKeyboardButton(text="🔗 Mini App URL", callback_data="adm:miniapp_url"),
+        )
         kb.row(
             InlineKeyboardButton(text="👮 Sub-Adminlar", callback_data="adm:subadmins"),
             InlineKeyboardButton(text="📋 Audit guruhi", callback_data="adm:logchat"),
@@ -997,6 +1044,10 @@ def group_settings_kb(gs: GroupSettings) -> InlineKeyboardMarkup:
         InlineKeyboardButton(
             text=f"👥 Min. o'yinchi: {gs.min_players}",
             callback_data=f"gset:{gs.chat_id}:minp",
+        ),
+        InlineKeyboardButton(
+            text="⚖️ Kg ↔ Gramm: ON" if gs.weight_converter else "⚖️ Kg ↔ Gramm: OFF",
+            callback_data=f"gset:{gs.chat_id}:weight",
         ),
     )
     return kb.as_markup()

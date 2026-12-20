@@ -10,10 +10,12 @@ from typing import Any, Dict, List, Optional, Set, Tuple
 
 from aiogram import Bot
 from aiogram.exceptions import TelegramAPIError, TelegramRetryAfter
+from aiogram.types import BufferedInputFile
 
 from bot.config import Config
 from bot.database import VALID_GAME_MODES, Database
 from bot.models.extras import League, get_league_for_rating
+from bot.utils.victory_card import render_victory_card_png
 from bot.game.combat import (
     CombatOutcome,
     calculate_attack_damage,
@@ -2468,6 +2470,8 @@ class GameManager:
         batch_payload: List[Dict[str, Any]] = []
         player_dm_meta: List[Tuple[PlayerState, bool, int, int]] = []
         is_double_event = game.double_event or await self.db.is_double_event()
+        gs_cur = await self.db.get_group_settings(game.chat_id)
+        is_group_vip = bool(getattr(gs_cur, "is_vip", False))
 
         for p in game.players.values():
             # Dead players CANNOT win (except Suicide whose solo win condition is being lynched)
@@ -2491,6 +2495,8 @@ class GameManager:
                 coin_reward += self.config.hero_block_coin_bonus
             if p.is_vip:
                 coin_reward = int(round(coin_reward * 1.5))
+            if is_group_vip:
+                coin_reward *= 2
             if is_double_event:
                 coin_reward *= 2
             if p.has_item("double_reward"):
@@ -2531,6 +2537,12 @@ class GameManager:
             rating_out=rating_map,
         )
         await self.db.finalize_expired_clan_wars()
+        group_bonus = await self.db.record_group_match_and_bonus(
+            game.chat_id,
+            getattr(gs_cur, "chat_title", ""),
+            len(batch_payload),
+        )
+        miniapp_on = await self.db.is_miniapp_enabled() and bool(await self.db.get_miniapp_url())
 
         dm_payloads: List[Tuple[int, str]] = []
         for p, won, coin_reward, olmos_reward in player_dm_meta:
@@ -2607,15 +2619,86 @@ class GameManager:
             group_lines.extend(losers_lines)
 
         elapsed_s = (time.monotonic() - game.started_at) if game.started_at is not None else 0.0
+        dur_str = format_game_duration(elapsed_s)
+
+        # Fun end-of-game viral nominations
+        awards: List[str] = []
+        players_all = list(game.players.values())
+        top_killer = max(players_all, key=lambda pl: (pl.kills, pl.damage_dealt), default=None)
+        if top_killer is not None and top_killer.kills > 0:
+            awards.append(f"⚔️ Eng xavfli hujumchi: <b>{escape(top_killer.full_name)}</b> ({top_killer.kills})")
+        top_saver = max(players_all, key=lambda pl: pl.damage_blocked, default=None)
+        if top_saver is not None and top_saver.damage_blocked > 0:
+            awards.append(f"🛡️ Shahar qutqaruvchisi: <b>{escape(top_saver.full_name)}</b>")
+        first_fallen = next((pl for pl in players_all if not pl.alive), None)
+        if first_fallen is not None and len(players_all) >= 4:
+            awards.append(f"💀 Ilk qurbon: <b>{escape(first_fallen.full_name)}</b>")
+
+        if awards:
+            group_lines.append("")
+            group_lines.append("🏅 <b>Nominatsiyalar:</b>")
+            group_lines.extend(f"    ▪ {a}" for a in awards)
+
+        if is_group_vip:
+            group_lines.append("")
+            group_lines.append("👑 <i>Guruh VIP faol — barcha Xon Coin mukofotlari 2x!</i>")
+
         group_lines.append("")
-        group_lines.append(f"⏱️ O'yin davomiyligi: <b>{format_game_duration(elapsed_s)}</b>")
+        group_lines.append(f"⏱️ O'yin davomiyligi: <b>{dur_str}</b>")
+
+        summary_text = "\n".join(group_lines)
+        mvp_name = top_killer.full_name if (top_killer and top_killer.kills > 0) else (
+            next((pl.full_name for pl in players_all if pl.alive), "")
+        )
+        share_txt = f"🏆 Xon Mafia o'yinida {winner_title or 'G`alaba'} g'olib bo'ldi! ({dur_str})"
+        end_kb = play_again_kb(
+            game.chat_id,
+            bot_username=self.bot_username,
+            share_text=share_txt,
+            miniapp_enabled=miniapp_on,
+        )
 
         await self._unpin_message(game.chat_id, game.lobby_message_id)
-        await self._send_group(
-            game.chat_id,
-            "\n".join(group_lines),
-            reply_markup=play_again_kb(game.chat_id),
-        )
+        sent_photo_ok = False
+        if self.bot is not None and hasattr(self.bot, "send_photo") and len(summary_text) <= 1020:
+            try:
+                png_bytes = render_victory_card_png(
+                    winner_title or "O'YIN TUGADI",
+                    mvp_name=mvp_name,
+                    duration_text=dur_str,
+                    alive_count=len(game.alive_players()),
+                    total_count=len(players_all),
+                    mode_label=game.mode.upper(),
+                )
+                await self.bot.send_photo(
+                    chat_id=game.chat_id,
+                    photo=BufferedInputFile(png_bytes, filename="xon_victory.png"),
+                    caption=summary_text,
+                    parse_mode="HTML",
+                    reply_markup=end_kb,
+                )
+                sent_photo_ok = True
+            except TelegramAPIError:
+                sent_photo_ok = False
+
+        if not sent_photo_ok:
+            await self._send_group(
+                game.chat_id,
+                summary_text,
+                reply_markup=end_kb,
+            )
+
+        extra_dms = []
+        if group_bonus is not None:
+            inv_id, g_title, g_olmos = group_bonus
+            extra_dms.append(
+                self._send_dm(
+                    inv_id,
+                    "🎉 <b>GURUH QO'SHISH MUKOFOTI!</b>\n\n"
+                    f"Siz qo'shgan <b>{escape(g_title)}</b> guruhida ilk o'yin yakunlandi!\n"
+                    f"💎 <b>+{g_olmos} Olmos</b> hisobingizga o'tkazildi.",
+                )
+            )
 
         await asyncio.gather(
             *(self._send_dm(uid, dm_text) for uid, dm_text in dm_payloads),
@@ -2623,11 +2706,13 @@ class GameManager:
                 self._send_dm(
                     ref_uid,
                     "🤝 <b>REFERAL MUKOFOTI!</b>\n\n"
-                    f"Do'stingiz <b>{escape(friend_name)}</b> ilk o'yinini yakunladi!\n"
-                    f"💵 <b>+{r_coin:,} Xon Coin</b>  ·  💎 <b>+{r_olmos:,} Olmos</b>",
+                    f"Do'stingiz <b>{escape(friend_name)}</b> navbatdagi o'yinini yakunladi!\n"
+                    + (f"💵 <b>+{r_coin:,} Xon Coin</b>  ·  " if r_coin > 0 else "")
+                    + f"💎 <b>+{r_olmos:,} Olmos</b>",
                 )
                 for ref_uid, r_coin, r_olmos, friend_name in ref_notifications
             ),
+            *extra_dms,
         )
 
         self.games.pop(game.chat_id, None)
