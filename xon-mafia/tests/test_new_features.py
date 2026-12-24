@@ -2235,6 +2235,191 @@ def test_viral_features_quests_topgroups_victory_card_and_miniapp_toggle(tmp_pat
     _run(scenario())
 
 
+def test_dual_db_sync_replication_and_failover(tmp_path):
+    """Verify Supabase DSN parsing, real-time replication, bidirectional snapshot sync, and quota failover."""
+    from types import SimpleNamespace
+    from bot.config import Config, load_config
+    from bot.database import Database, prepare_neon_dsn
+    from bot.handlers.admin import cb_admin_db_home, cb_admin_db_sync
+
+    clean, ssl_opt = prepare_neon_dsn(
+        "postgres://postgres.ref:secret@aws-0-eu.pooler.supabase.com:6543/postgres?pgbouncer=true&channel_binding=require"
+    )
+    assert clean.startswith("postgresql://postgres.ref:secret@")
+    assert "pgbouncer" not in clean and "channel_binding" not in clean
+    assert ssl_opt == "require"
+
+    async def scenario():
+        p_path = str(tmp_path / "primary_neon.db")
+        b_path = str(tmp_path / "backup_supabase.db")
+        cfg = Config(bot_token="123:TEST", database_path=p_path, backup_database_url=b_path, admin_ids={1})
+
+        # 1. Seed Primary before backup exists
+        db_seed = Database(p_path, cfg, backup_dsn_or_path="")
+        await db_seed.init()
+        await db_seed.ensure_user(101, "Alpha", "alpha")
+        await db_seed.add_balance(101, coin=777, olmos=12, reason="seed")
+        await db_seed.close()
+
+        # 2. Boot with Primary + Backup -> initial empty Backup auto-syncs from Primary!
+        db = Database(p_path, cfg)
+        await db.init()
+        try:
+            assert db.has_backup is True
+            assert db.active_role == "primary"
+            st0 = await db.get_db_status()
+            assert st0["primary"]["users"] == 1 and st0["backup"]["users"] == 1
+
+            # 3. Real-time async replication copies subsequent writes to Backup
+            await db.ensure_user(102, "Bravo", "bravo")
+            await db.add_balance(102, coin=333, olmos=7, reason="rt")
+            await db.flush_replication(timeout=3.0)
+
+            b_check = Database(b_path, cfg, backup_dsn_or_path="")
+            await b_check.init()
+            u102_b = await b_check.get_user(102)
+            await b_check.close()
+            assert u102_b is not None
+            assert u102_b.xon_coin == cfg.starting_xon_coin + 333
+            assert u102_b.olmos == cfg.starting_olmos + 7
+
+            # 4. Simulate runtime Primary failure (e.g. Neon quota exceeded) -> automatic Failover to Backup!
+            await db._close_endpoint(db._primary)
+            db._primary.last_error = "Your account or project has exceeded the quota."
+            await db.ensure_user(103, "Charlie", "charlie")
+            assert db.active_role == "backup"
+            assert db._failover_count >= 1
+            assert (await db.get_user(103)) is not None
+
+            # 5. Primary recovers later -> sync Backup -> Primary and switch back to Primary!
+            await db._init_endpoint(db._primary)
+            ok_b2p, _msg = await db.sync_databases("backup_to_primary")
+            assert ok_b2p is True
+            ok_sw, _ = await db.switch_active_db("primary")
+            assert ok_sw is True and db.active_role == "primary"
+            assert (await db.get_user(103)) is not None
+
+            # 6. Admin DB panel callbacks
+            edits = []
+            async def _rec_edit(text="", reply_markup=None, parse_mode=None):
+                edits.append(text)
+            async def _noop(*args, **kwargs):
+                pass
+            cb_stub = SimpleNamespace(
+                data="adm:db",
+                from_user=SimpleNamespace(id=1, full_name="Admin"),
+                message=SimpleNamespace(chat=SimpleNamespace(id=1), edit_text=_rec_edit),
+                answer=_noop,
+            )
+            await cb_admin_db_home(cb_stub, db, cfg)
+            assert edits and "SUPABASE ZAXIRA" in edits[-1]
+            cb_stub.data = "adm:db_sync_p2b"
+            await cb_admin_db_sync(cb_stub, db, cfg)
+            assert "sinxronlandi" in edits[-1]
+        finally:
+            await db.close()
+
+        # 7. Startup failover when Primary fails at init()!
+        orig_init_ep = Database._init_endpoint
+        db_fail = Database(p_path, cfg)
+        async def _broken_primary(self, ep):
+            if ep.role == "primary":
+                raise RuntimeError("Your account or project has exceeded the quota.")
+            return await orig_init_ep(self, ep)
+        db_fail._init_endpoint = _broken_primary.__get__(db_fail, Database)
+        await db_fail.init()
+        try:
+            assert db_fail.active_role == "backup"
+            assert (await db_fail.get_user(103)) is not None
+        finally:
+            await db_fail.close()
+
+    _run(scenario())
+
+
+def test_neon_monitor_5h_threshold_sync_and_db_caching(tmp_path):
+    """Verify 5h Neon compute monitor (>=97h auto-sync + switch + admin alert) and DB read/batch caching."""
+    import types
+    from bot.config import Config
+    from bot.database import Database
+    import bot.utils.neon_monitor as nm
+
+    cfg_defaults = Config(bot_token="123:TEST")
+    assert cfg_defaults.neon_check_interval_seconds == 18000
+    assert cfg_defaults.neon_compute_threshold_hours == 97.0
+
+    async def scenario():
+        p_path = str(tmp_path / "mon_primary.db")
+        b_path = str(tmp_path / "mon_backup.db")
+        cfg = Config(
+            bot_token="123:TEST",
+            database_path=p_path,
+            backup_database_url=b_path,
+            neon_api_key="neon_secret_test",
+            neon_project_id="proj_123",
+            admin_ids={1},
+        )
+        db = Database(p_path, cfg)
+        await db.init()
+
+        sent_msgs = []
+        async def _fake_send(chat_id, text, parse_mode=None):
+            sent_msgs.append((chat_id, text))
+        bot_stub = types.SimpleNamespace(send_message=_fake_send)
+
+        try:
+            await db.ensure_user(501, "Econom", "econom")
+            # 1. Verify _cache_users hits cache on repeat get_user, and invalidates on write!
+            u1 = await db.get_user(501)
+            assert u1 is not None and 501 in db._cache_users
+            orig_coin = u1.xon_coin
+            await db.add_balance(501, coin=250, reason="cache_test")
+            assert 501 not in db._cache_users
+            u2 = await db.get_user(501)
+            assert u2 is not None and u2.xon_coin == orig_coin + 250
+
+            # 2. Simulate Neon API returning 42.5h (< 97h) -> stays on Primary, no alert
+            fake_hours = {"val": 42.5}
+            orig_fetch = nm.fetch_neon_compute_hours
+            async def _mock_fetch(api_key, project_id="", *, session=None):
+                return {
+                    "ok": True,
+                    "source": "neon_api",
+                    "project_id": "proj_123",
+                    "project_name": "XonNeon",
+                    "compute_hours": fake_hours["val"],
+                    "active_hours": 12.0,
+                }
+            nm.fetch_neon_compute_hours = _mock_fetch
+            st = nm.NeonMonitorState()
+            try:
+                r1 = await nm.check_neon_and_protect(bot_stub, db, cfg, state=st)
+                assert r1["ok"] is True and r1["triggered"] is False
+                assert db.active_role == "primary"
+                assert sent_msgs == []
+
+                # 3. Simulate Neon API hitting 97.4h (>= 97h) -> syncs to Backup, switches DB, notifies admin!
+                fake_hours["val"] = 97.4
+                r2 = await nm.check_neon_and_protect(bot_stub, db, cfg, state=st)
+                assert r2["triggered"] is True
+                assert db.active_role == "backup"
+                assert st.auto_switched is True
+                assert len(sent_msgs) == 1
+                assert sent_msgs[0][0] == 1 and "97.40 / 100" in sent_msgs[0][1]
+
+                # 4. Subsequent check same month -> no duplicate alert spam
+                r3 = await nm.check_neon_and_protect(bot_stub, db, cfg, state=st)
+                assert r3["triggered"] is True and len(sent_msgs) == 1
+            finally:
+                nm.fetch_neon_compute_hours = orig_fetch
+        finally:
+            await db.close()
+
+    _run(scenario())
+
+
+
+
 
 
 

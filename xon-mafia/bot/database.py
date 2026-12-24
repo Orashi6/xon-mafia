@@ -57,10 +57,10 @@ def convert_placeholders(sql: str) -> str:
 
 
 def prepare_neon_dsn(raw_dsn: str) -> Tuple[str, Union[str, ssl.SSLContext, bool]]:
-    """Normalize a Neon PostgreSQL URL for asyncpg.
+    """Normalize a Neon / Supabase PostgreSQL URL for asyncpg.
 
     - Converts postgres:// -> postgresql://
-    - Strips query parameters unsupported by asyncpg (e.g. channel_binding)
+    - Strips query parameters unsupported by asyncpg (e.g. channel_binding, pgbouncer)
     - Extracts sslmode and returns the matching asyncpg ssl argument
     """
     dsn = raw_dsn.strip()
@@ -76,8 +76,8 @@ def prepare_neon_dsn(raw_dsn: str) -> Tuple[str, Union[str, ssl.SSLContext, bool
         lk = k.lower()
         if lk == "sslmode":
             sslmode = v.lower()
-        elif lk == "channel_binding":
-            # Neon URLs include channel_binding=require, which asyncpg rejects in DSN
+        elif lk in ("channel_binding", "pgbouncer"):
+            # Neon/Supabase URLs often include channel_binding or pgbouncer=true, which asyncpg rejects
             continue
         else:
             filtered_pairs.append((k, v))
@@ -97,10 +97,13 @@ def prepare_neon_dsn(raw_dsn: str) -> Tuple[str, Union[str, ssl.SSLContext, bool
     elif sslmode in ("verify-ca", "verify-full"):
         ssl_opt = ssl.create_default_context()
     else:
-        # Default for Neon (sslmode=require or omitted): TLS encryption enabled
+        # Default for Neon & Supabase (sslmode=require or omitted): TLS encryption enabled
         ssl_opt = "require"
 
     return clean_dsn, ssl_opt
+
+
+prepare_postgres_dsn = prepare_neon_dsn
 
 
 @dataclass
@@ -329,18 +332,149 @@ class OwnedHero:
         return self.hero.defense_pct(self.level, active=active)
 
 
+SYNC_TABLE_ORDER: Tuple[str, ...] = (
+    "bot_settings",
+    "required_channels",
+    "group_settings",
+    "group_rules",
+    "user_afk",
+    "whispers",
+    "sub_admins",
+    "group_referrals",
+    "users",
+    "promo_codes",
+    "clans",
+    "user_heroes",
+    "user_items",
+    "transactions",
+    "star_payments",
+    "promo_redemptions",
+    "admin_audit_logs",
+    "group_members",
+    "group_warns",
+    "group_stats",
+    "group_moderators",
+    "group_member_tags",
+    "group_activity",
+    "group_notes",
+    "clan_members",
+    "user_pairs",
+    "clan_requests",
+    "activity_logs",
+    "user_gifts",
+    "user_role_stats",
+    "clan_wars",
+    "user_quests",
+)
+SERIAL_ID_TABLES: Tuple[str, ...] = (
+    "transactions",
+    "star_payments",
+    "admin_audit_logs",
+    "clans",
+    "activity_logs",
+    "user_gifts",
+    "clan_wars",
+)
+
+
+@dataclass
+class _DbEndpoint:
+    role: str  # "primary" | "backup"
+    target: str
+    backend: str  # "postgres" | "sqlite"
+    pool: Any = None
+    sqlite_conn: Any = None
+    sqlite_write_lock: Optional[asyncio.Lock] = None
+    online: bool = False
+    last_error: str = ""
+
+
+def _mask_dsn(target: str) -> str:
+    t = (target or "").strip()
+    if not is_postgres_dsn(t):
+        return t or "sqlite"
+    try:
+        p = urlsplit(t)
+        host = p.hostname or "postgres"
+        port = f":{p.port}" if p.port else ""
+        return f"postgres://{host}{port}{p.path}"
+    except Exception:
+        return "postgres://***"
+
+
+def _is_failover_exception(exc: BaseException) -> bool:
+    if isinstance(exc, (OSError, TimeoutError, asyncio.TimeoutError)):
+        return True
+    cls_name = type(exc).__name__
+    if cls_name in (
+        "InsufficientResourcesError",
+        "PostgresConnectionError",
+        "CannotConnectNowError",
+        "TooManyConnectionsError",
+        "ConnectionDoesNotExistError",
+        "ConnectionRejectionError",
+        "InterfaceError",
+        "InternalClientError",
+    ):
+        return True
+    msg = str(exc).lower()
+    return any(
+        tok in msg
+        for tok in (
+            "exceeded the quota",
+            "insufficient",
+            "connection is closed",
+            "connection reset",
+            "too many connections",
+            "cannot connect",
+            "timed out",
+            "timeout",
+            "connection refused",
+        )
+    )
+
+
 class _Session:
     """Uniform async query wrapper for both PostgreSQL (asyncpg) and SQLite (aiosqlite)."""
 
-    def __init__(self, backend: str, conn: Any) -> None:
+    def __init__(
+        self,
+        backend: str,
+        conn: Any,
+        recorded_writes: Optional[List[Tuple[str, Tuple[Any, ...]]]] = None,
+        cache_flags: Optional[Set[str]] = None,
+    ) -> None:
         self.backend = backend
         self.conn = conn
+        self._recorded_writes = recorded_writes
+        self._cache_flags = cache_flags
 
     async def execute(self, sql: str, *params: Any) -> None:
         if self.backend == "postgres":
             await self.conn.execute(convert_placeholders(sql), *params)
         else:
             await self.conn.execute(sql, params)
+        if self._recorded_writes is not None:
+            self._recorded_writes.append((sql, params))
+        if self._cache_flags is not None:
+            sl = sql.lower()
+            if "users" in sl:
+                self._cache_flags.add("users")
+            if any(t in sl for t in ("user_heroes", "user_items", "transactions", "star_payments", "required_channels")):
+                self._cache_flags.add("stats")
+            if "group_settings" in sl or "group_members" in sl:
+                self._cache_flags.add("groups")
+
+    async def executemany(self, sql: str, seq_of_params: List[Tuple[Any, ...]]) -> None:
+        if not seq_of_params:
+            return
+        if self.backend == "postgres":
+            await self.conn.executemany(convert_placeholders(sql), seq_of_params)
+        else:
+            await self.conn.executemany(sql, seq_of_params)
+        if self._recorded_writes is not None:
+            for params in seq_of_params:
+                self._recorded_writes.append((sql, tuple(params)))
 
     async def fetchone(self, sql: str, *params: Any) -> Optional[Mapping[str, Any]]:
         if self.backend == "postgres":
@@ -1050,20 +1184,70 @@ CREATE TABLE IF NOT EXISTS group_referrals (
 
 
 class Database:
-    """Async database supporting Neon PostgreSQL (asyncpg) and local SQLite (aiosqlite).
+    """Async database supporting Neon PostgreSQL (asyncpg), Supabase failover/sync, and SQLite (aiosqlite).
 
-    Pass either a Neon PostgreSQL DSN (`postgresql://...`) or a SQLite file path.
+    Pass a primary DSN/path plus an optional backup DSN/path (e.g. Supabase PostgreSQL).
+    When backup is configured:
+    - Real-time committed writes replicate asynchronously to backup.
+    - If primary fails at startup or runtime (e.g. Neon quota exceeded), operations failover to backup.
+    - Bidirectional full-table snapshot sync (`sync_databases`) keeps both endpoints aligned.
     """
 
-    def __init__(self, dsn_or_path: str, config: Config) -> None:
-        self.target = (dsn_or_path or "").strip()
+    def __init__(
+        self,
+        dsn_or_path: str,
+        config: Config,
+        backup_dsn_or_path: Optional[str] = None,
+    ) -> None:
         self.config = config
-        self.backend: str = "postgres" if is_postgres_dsn(self.target) else "sqlite"
+        primary_target = (dsn_or_path or "").strip()
+        raw_backup = (
+            getattr(config, "backup_database_url", "")
+            if backup_dsn_or_path is None
+            else (backup_dsn_or_path or "")
+        ).strip()
+        if raw_backup == primary_target:
+            raw_backup = ""
+
+        self._primary = _DbEndpoint(
+            role="primary",
+            target=primary_target,
+            backend="postgres" if is_postgres_dsn(primary_target) else "sqlite",
+        )
+        self._backup: Optional[_DbEndpoint] = (
+            _DbEndpoint(
+                role="backup",
+                target=raw_backup,
+                backend="postgres" if is_postgres_dsn(raw_backup) else "sqlite",
+            )
+            if raw_backup
+            else None
+        )
+        self._active_role: str = "primary"
+        self._failover_count: int = 0
+        self._last_failover_reason: str = ""
+        self._last_sync_at: str = ""
+        self._last_sync_info: str = ""
+        self._replicated_batches: int = 0
+        self._replication_errors: int = 0
+        self._needs_resync: bool = False
+        self._rep_queue: Optional[asyncio.Queue] = None
+        self._rep_task: Optional[asyncio.Task] = None
+        self._sync_lock: Optional[asyncio.Lock] = None
+        self._failover_lock: Optional[asyncio.Lock] = None
+
+        # Compat attributes mirrored to currently active endpoint
+        self.target: str = primary_target
+        self.backend: str = self._primary.backend
         self._pool: Any = None
         self._sqlite_conn: Any = None
 
-        # Lightweight in-memory read caches (invalidated on writes) to eliminate Neon round-trips
+        # Lightweight in-memory read caches (invalidated on writes) to eliminate round-trips
         self._known_users: Dict[int, Tuple[str, Optional[str]]] = {}
+        self._cache_users: Dict[int, Tuple[float, UserProfile]] = {}
+        self._cache_bot_stats: Optional[Tuple[float, Dict[str, Any]]] = None
+        self._cache_leaderboards: Dict[Tuple[str, int], Tuple[float, List[UserProfile]]] = {}
+        self._cache_top_groups: Dict[int, Tuple[float, List[Dict[str, Any]]]] = {}
         self._cache_channels: Optional[List[RequiredChannel]] = None
         self._cache_maintenance: Optional[bool] = None
         self._cache_double_event: Optional[bool] = None
@@ -1093,211 +1277,632 @@ class Database:
     def set_log_bot(self, bot: Any) -> None:
         self._log_bot = bot
 
+    def _active_endpoint(self) -> _DbEndpoint:
+        if self._active_role == "backup" and self._backup is not None:
+            return self._backup
+        return self._primary
+
+    def _sync_compat_attrs(self) -> None:
+        ep = self._active_endpoint()
+        self.target = ep.target
+        self.backend = ep.backend
+        self._pool = ep.pool
+        self._sqlite_conn = ep.sqlite_conn
+
+    def _clear_read_caches(self) -> None:
+        self._known_users.clear()
+        self._cache_users.clear()
+        self._cache_bot_stats = None
+        self._cache_leaderboards.clear()
+        self._cache_top_groups.clear()
+        self._cache_channels = None
+        self._cache_maintenance = None
+        self._cache_double_event = None
+        self._cache_sub_admins = None
+        self._cache_admin_log_chat = None
+        self._cache_audit_mirror = None
+        self._cache_miniapp_enabled = None
+        self._cache_miniapp_url = None
+        self._cache_welcome = None
+        self._cache_star_packages = None
+        self._cache_vip_price = None
+        self._cache_exchange_rates = None
+        self._cache_exchange_limit = None
+        self._cache_olmos_sell_enabled = None
+        self._cache_transfer_limits = None
+        self._cache_custom_prices = None
+        self._cache_phase_media = None
+        self._cache_group_phase_media.clear()
+        self._cache_group_settings.clear()
+        self._cache_group_moders.clear()
+        self._seen_group_members.clear()
+
+    @property
+    def has_backup(self) -> bool:
+        return self._backup is not None
+
+    @property
+    def active_role(self) -> str:
+        return self._active_role
+
     @property
     def backend_label(self) -> str:
-        return "Neon PostgreSQL (asyncpg)" if self.backend == "postgres" else f"SQLite ({self.target})"
+        ep = self._active_endpoint()
+        if ep.backend == "postgres":
+            base = "PostgreSQL (asyncpg)"
+        else:
+            base = f"SQLite ({ep.target})"
+        if self._backup is None:
+            return "Neon PostgreSQL (asyncpg)" if ep.backend == "postgres" else base
+        if self._active_role == "backup":
+            return f"Zaxira DB ({base}) [FAILOVER]"
+        b_lbl = "Supabase/PG" if self._backup.backend == "postgres" else "SQLite"
+        state = "Online" if self._backup.online else "Offline"
+        return f"Primary ({base}) + Zaxira {b_lbl} ({state})"
+
+    @staticmethod
+    async def _migrate_sqlite_schema(conn: Any) -> None:
+        await conn.execute("PRAGMA foreign_keys = ON;")
+        await conn.execute("PRAGMA journal_mode = WAL;")
+        await conn.executescript(SQLITE_SCHEMA_SCRIPT)
+        cur = await conn.execute("PRAGMA table_info(users)")
+        cols = {r["name"] for r in await cur.fetchall()}
+        for col_name, col_def in (
+            ("is_banned", "INTEGER NOT NULL DEFAULT 0"),
+            ("vip_until", "TEXT"),
+            ("referred_by", "INTEGER"),
+            ("referral_rewarded", "INTEGER NOT NULL DEFAULT 0"),
+            ("queued_role", "TEXT"),
+            ("vip_badge", "TEXT NOT NULL DEFAULT '👑'"),
+            ("last_words", "TEXT NOT NULL DEFAULT ''"),
+            ("rating", "INTEGER NOT NULL DEFAULT 1000"),
+            ("highest_league", "TEXT NOT NULL DEFAULT 'bronze'"),
+            ("referral_milestone", "INTEGER NOT NULL DEFAULT 0"),
+        ):
+            if col_name not in cols:
+                await conn.execute(f"ALTER TABLE users ADD COLUMN {col_name} {col_def}")
+        cur_gs = await conn.execute("PRAGMA table_info(group_settings)")
+        gs_cols = {r["name"] for r in await cur_gs.fetchall()}
+        for col_name, col_def in (
+            ("spectator_silence", "INTEGER NOT NULL DEFAULT 1"),
+            ("welcome_enabled", "INTEGER NOT NULL DEFAULT 1"),
+            ("anti_link", "INTEGER NOT NULL DEFAULT 0"),
+            ("anti_flood", "INTEGER NOT NULL DEFAULT 0"),
+            ("disabled_roles", "TEXT NOT NULL DEFAULT '[]'"),
+            ("admin_only_start", "INTEGER NOT NULL DEFAULT 0"),
+            ("lobby_time", "INTEGER NOT NULL DEFAULT 0"),
+            ("night_time", "INTEGER NOT NULL DEFAULT 0"),
+            ("day_time", "INTEGER NOT NULL DEFAULT 0"),
+            ("vote_time", "INTEGER NOT NULL DEFAULT 0"),
+            ("allow_items", "INTEGER NOT NULL DEFAULT 1"),
+            ("allow_heroes", "INTEGER NOT NULL DEFAULT 1"),
+            ("random_events", "INTEGER NOT NULL DEFAULT 1"),
+            ("log_chat_id", "INTEGER NOT NULL DEFAULT 0"),
+            ("weight_converter", "INTEGER NOT NULL DEFAULT 1"),
+            ("chat_title", "TEXT NOT NULL DEFAULT ''"),
+            ("games_count", "INTEGER NOT NULL DEFAULT 0"),
+            ("vip_until", "TEXT"),
+        ):
+            if col_name not in gs_cols:
+                await conn.execute(f"ALTER TABLE group_settings ADD COLUMN {col_name} {col_def}")
+        cur_cl = await conn.execute("PRAGMA table_info(clans)")
+        cl_cols = {r["name"] for r in await cur_cl.fetchall()}
+        for col_name, col_def in (
+            ("level", "INTEGER NOT NULL DEFAULT 1"),
+            ("xp", "INTEGER NOT NULL DEFAULT 0"),
+            ("treasury_coin", "INTEGER NOT NULL DEFAULT 0"),
+            ("treasury_olmos", "INTEGER NOT NULL DEFAULT 0"),
+            ("is_open", "INTEGER NOT NULL DEFAULT 1"),
+        ):
+            if col_name not in cl_cols:
+                await conn.execute(f"ALTER TABLE clans ADD COLUMN {col_name} {col_def}")
+        cur_gm = await conn.execute("PRAGMA table_info(group_members)")
+        gm_cols = {r["name"] for r in await cur_gm.fetchall()}
+        if "first_seen_at" not in gm_cols:
+            await conn.execute("ALTER TABLE group_members ADD COLUMN first_seen_at TEXT NOT NULL DEFAULT ''")
+        cur_uh = await conn.execute("PRAGMA table_info(user_heroes)")
+        uh_cols = {r["name"] for r in await cur_uh.fetchall()}
+        if "xp" not in uh_cols:
+            await conn.execute("ALTER TABLE user_heroes ADD COLUMN xp INTEGER NOT NULL DEFAULT 0")
+        cur_au = await conn.execute("PRAGMA table_info(admin_audit_logs)")
+        au_cols = {r["name"] for r in await cur_au.fetchall()}
+        if "category" not in au_cols:
+            await conn.execute("ALTER TABLE admin_audit_logs ADD COLUMN category TEXT NOT NULL DEFAULT 'admin'")
+        if "chat_id" not in au_cols:
+            await conn.execute("ALTER TABLE admin_audit_logs ADD COLUMN chat_id INTEGER NOT NULL DEFAULT 0")
+        await conn.commit()
+
+    async def _init_endpoint(self, ep: _DbEndpoint) -> None:
+        if ep.online and ((ep.backend == "postgres" and ep.pool is not None) or (ep.backend == "sqlite" and ep.sqlite_conn is not None)):
+            return
+        try:
+            if ep.backend == "postgres":
+                import asyncpg
+
+                clean_dsn, ssl_opt = prepare_neon_dsn(ep.target)
+                ep.pool = await asyncpg.create_pool(
+                    dsn=clean_dsn,
+                    ssl=ssl_opt,
+                    min_size=0,
+                    max_size=8,
+                    command_timeout=30,
+                    max_inactive_connection_lifetime=45,
+                    statement_cache_size=0,  # Required for Neon & Supabase PgBouncer poolers
+                )
+                async with ep.pool.acquire() as conn:
+                    for stmt in POSTGRES_SCHEMA_STATEMENTS:
+                        await conn.execute(stmt)
+            else:
+                import aiosqlite
+
+                ep.sqlite_conn = await aiosqlite.connect(ep.target)
+                ep.sqlite_conn.row_factory = aiosqlite.Row
+                if ep.sqlite_write_lock is None:
+                    ep.sqlite_write_lock = asyncio.Lock()
+                await self._migrate_sqlite_schema(ep.sqlite_conn)
+            ep.online = True
+            ep.last_error = ""
+        except Exception as exc:
+            await self._close_endpoint(ep)
+            ep.last_error = str(exc)[:220]
+            raise
+
+    @staticmethod
+    async def _close_endpoint(ep: _DbEndpoint) -> None:
+        ep.online = False
+        if ep.pool is not None:
+            try:
+                await ep.pool.close()
+            except Exception:
+                pass
+            ep.pool = None
+        if ep.sqlite_conn is not None:
+            try:
+                await ep.sqlite_conn.close()
+            except Exception:
+                pass
+            ep.sqlite_conn = None
 
     async def init(self) -> None:
-        if self.backend == "postgres":
-            import asyncpg
-
-            clean_dsn, ssl_opt = prepare_neon_dsn(self.target)
-            self._pool = await asyncpg.create_pool(
-                dsn=clean_dsn,
-                ssl=ssl_opt,
-                min_size=2,
-                max_size=15,
-                command_timeout=30,
-                max_inactive_connection_lifetime=240,
-                statement_cache_size=0,  # Required for Neon PgBouncer (-pooler)
+        primary_exc: Optional[BaseException] = None
+        try:
+            await self._init_endpoint(self._primary)
+            self._active_role = "primary"
+            logger.info("Asosiy DB ulandi (%s): %s", self._primary.backend, _mask_dsn(self._primary.target))
+        except Exception as exc:
+            primary_exc = exc
+            if self._backup is None:
+                raise
+            logger.warning(
+                "Asosiy DB ulanmadi (%s). Zaxira DB ga o'tilmoqda...",
+                str(exc)[:180],
             )
-            async with self._pool.acquire() as conn:
-                for stmt in POSTGRES_SCHEMA_STATEMENTS:
-                    await conn.execute(stmt)
-            logger.info("Connected to Neon PostgreSQL database.")
-        else:
-            import aiosqlite
+            await self._init_endpoint(self._backup)
+            self._active_role = "backup"
+            self._failover_count += 1
+            self._last_failover_reason = str(exc)[:180]
+            logger.warning("Zaxira DB faol (Failover): %s", _mask_dsn(self._backup.target))
 
-            self._sqlite_conn = await aiosqlite.connect(self.target)
-            self._sqlite_conn.row_factory = aiosqlite.Row
-            await self._sqlite_conn.execute("PRAGMA foreign_keys = ON;")
-            await self._sqlite_conn.execute("PRAGMA journal_mode = WAL;")
-            await self._sqlite_conn.executescript(SQLITE_SCHEMA_SCRIPT)
-            cur = await self._sqlite_conn.execute("PRAGMA table_info(users)")
-            cols = {r["name"] for r in await cur.fetchall()}
-            if "is_banned" not in cols:
-                await self._sqlite_conn.execute(
-                    "ALTER TABLE users ADD COLUMN is_banned INTEGER NOT NULL DEFAULT 0"
-                )
-            if "vip_until" not in cols:
-                await self._sqlite_conn.execute(
-                    "ALTER TABLE users ADD COLUMN vip_until TEXT"
-                )
-            if "referred_by" not in cols:
-                await self._sqlite_conn.execute(
-                    "ALTER TABLE users ADD COLUMN referred_by INTEGER"
-                )
-            if "referral_rewarded" not in cols:
-                await self._sqlite_conn.execute(
-                    "ALTER TABLE users ADD COLUMN referral_rewarded INTEGER NOT NULL DEFAULT 0"
-                )
-            if "queued_role" not in cols:
-                await self._sqlite_conn.execute("ALTER TABLE users ADD COLUMN queued_role TEXT")
-            if "vip_badge" not in cols:
-                await self._sqlite_conn.execute(
-                    "ALTER TABLE users ADD COLUMN vip_badge TEXT NOT NULL DEFAULT '👑'"
-                )
-            if "last_words" not in cols:
-                await self._sqlite_conn.execute(
-                    "ALTER TABLE users ADD COLUMN last_words TEXT NOT NULL DEFAULT ''"
-                )
-            if "rating" not in cols:
-                await self._sqlite_conn.execute(
-                    "ALTER TABLE users ADD COLUMN rating INTEGER NOT NULL DEFAULT 1000"
-                )
-            if "highest_league" not in cols:
-                await self._sqlite_conn.execute(
-                    "ALTER TABLE users ADD COLUMN highest_league TEXT NOT NULL DEFAULT 'bronze'"
-                )
-            if "referral_milestone" not in cols:
-                await self._sqlite_conn.execute(
-                    "ALTER TABLE users ADD COLUMN referral_milestone INTEGER NOT NULL DEFAULT 0"
-                )
-            cur_gs = await self._sqlite_conn.execute("PRAGMA table_info(group_settings)")
-            gs_cols = {r["name"] for r in await cur_gs.fetchall()}
-            if "spectator_silence" not in gs_cols:
-                await self._sqlite_conn.execute(
-                    "ALTER TABLE group_settings ADD COLUMN spectator_silence INTEGER NOT NULL DEFAULT 1"
-                )
-            if "welcome_enabled" not in gs_cols:
-                await self._sqlite_conn.execute(
-                    "ALTER TABLE group_settings ADD COLUMN welcome_enabled INTEGER NOT NULL DEFAULT 1"
-                )
-            if "anti_link" not in gs_cols:
-                await self._sqlite_conn.execute(
-                    "ALTER TABLE group_settings ADD COLUMN anti_link INTEGER NOT NULL DEFAULT 0"
-                )
-            if "anti_flood" not in gs_cols:
-                await self._sqlite_conn.execute(
-                    "ALTER TABLE group_settings ADD COLUMN anti_flood INTEGER NOT NULL DEFAULT 0"
-                )
-            if "disabled_roles" not in gs_cols:
-                await self._sqlite_conn.execute(
-                    "ALTER TABLE group_settings ADD COLUMN disabled_roles TEXT NOT NULL DEFAULT '[]'"
-                )
-            if "admin_only_start" not in gs_cols:
-                await self._sqlite_conn.execute(
-                    "ALTER TABLE group_settings ADD COLUMN admin_only_start INTEGER NOT NULL DEFAULT 0"
-                )
-            for col_name, col_def in (
-                ("lobby_time", "INTEGER NOT NULL DEFAULT 0"),
-                ("night_time", "INTEGER NOT NULL DEFAULT 0"),
-                ("day_time", "INTEGER NOT NULL DEFAULT 0"),
-                ("vote_time", "INTEGER NOT NULL DEFAULT 0"),
-                ("allow_items", "INTEGER NOT NULL DEFAULT 1"),
-                ("allow_heroes", "INTEGER NOT NULL DEFAULT 1"),
-                ("random_events", "INTEGER NOT NULL DEFAULT 1"),
-                ("log_chat_id", "INTEGER NOT NULL DEFAULT 0"),
-                ("weight_converter", "INTEGER NOT NULL DEFAULT 1"),
-                ("chat_title", "TEXT NOT NULL DEFAULT ''"),
-                ("games_count", "INTEGER NOT NULL DEFAULT 0"),
-                ("vip_until", "TEXT"),
-            ):
-                if col_name not in gs_cols:
-                    await self._sqlite_conn.execute(
-                        f"ALTER TABLE group_settings ADD COLUMN {col_name} {col_def}"
-                    )
-            cur_cl = await self._sqlite_conn.execute("PRAGMA table_info(clans)")
-            cl_cols = {r["name"] for r in await cur_cl.fetchall()}
-            for col_name, col_def in (
-                ("level", "INTEGER NOT NULL DEFAULT 1"),
-                ("xp", "INTEGER NOT NULL DEFAULT 0"),
-                ("treasury_coin", "INTEGER NOT NULL DEFAULT 0"),
-                ("treasury_olmos", "INTEGER NOT NULL DEFAULT 0"),
-                ("is_open", "INTEGER NOT NULL DEFAULT 1"),
-            ):
-                if col_name not in cl_cols:
-                    await self._sqlite_conn.execute(
-                        f"ALTER TABLE clans ADD COLUMN {col_name} {col_def}"
-                    )
-            cur_gm = await self._sqlite_conn.execute("PRAGMA table_info(group_members)")
-            gm_cols = {r["name"] for r in await cur_gm.fetchall()}
-            if "first_seen_at" not in gm_cols:
-                await self._sqlite_conn.execute(
-                    "ALTER TABLE group_members ADD COLUMN first_seen_at TEXT NOT NULL DEFAULT ''"
-                )
-            cur_uh = await self._sqlite_conn.execute("PRAGMA table_info(user_heroes)")
-            uh_cols = {r["name"] for r in await cur_uh.fetchall()}
-            if "xp" not in uh_cols:
-                await self._sqlite_conn.execute(
-                    "ALTER TABLE user_heroes ADD COLUMN xp INTEGER NOT NULL DEFAULT 0"
-                )
-            cur_au = await self._sqlite_conn.execute("PRAGMA table_info(admin_audit_logs)")
-            au_cols = {r["name"] for r in await cur_au.fetchall()}
-            if "category" not in au_cols:
-                await self._sqlite_conn.execute(
-                    "ALTER TABLE admin_audit_logs ADD COLUMN category TEXT NOT NULL DEFAULT 'admin'"
-                )
-            if "chat_id" not in au_cols:
-                await self._sqlite_conn.execute(
-                    "ALTER TABLE admin_audit_logs ADD COLUMN chat_id INTEGER NOT NULL DEFAULT 0"
-                )
-            await self._sqlite_conn.commit()
-            logger.info("Connected to local SQLite database: %s", self.target)
+        if self._active_role == "primary" and self._backup is not None:
+            try:
+                await self._init_endpoint(self._backup)
+                logger.info("Zaxira DB ulandi (%s): %s", self._backup.backend, _mask_dsn(self._backup.target))
+                p_users = await self._count_endpoint_users(self._primary)
+                b_users = await self._count_endpoint_users(self._backup)
+                if b_users == 0 and p_users > 0:
+                    ok, info = await self.sync_databases("primary_to_backup")
+                    logger.info("Dastlabki Zaxira DB sinxronizatsiyasi (%s): %s", ok, info)
+                elif p_users == 0 and b_users > 0:
+                    ok, info = await self.sync_databases("backup_to_primary")
+                    logger.info("Zaxira DB dan asosiy DB tiklandi (%s): %s", ok, info)
+                self._ensure_replication_worker()
+            except Exception as exc:
+                logger.warning("Zaxira DB tayyorlashda xato (bot asosiy DB bilan ishlayveradi): %s", exc)
+
+        self._sync_compat_attrs()
+        if primary_exc is not None and self._active_role == "primary":
+            raise primary_exc
+
+    async def _count_endpoint_users(self, ep: _DbEndpoint) -> int:
+        async with self._endpoint_session(ep, write=False) as s:
+            row = await s.fetchone("SELECT COUNT(*) AS c FROM users")
+            return int(row["c"]) if row else 0
+
+    def _ensure_replication_worker(self) -> None:
+        if self._backup is None:
+            return
+        if self._rep_queue is None:
+            self._rep_queue = asyncio.Queue(maxsize=250)
+        if self._rep_task is None or self._rep_task.done():
+            self._rep_task = asyncio.create_task(self._replication_loop(), name="db-backup-replication")
+
+    async def _replication_loop(self) -> None:
+        assert self._rep_queue is not None
+        while True:
+            item = await self._rep_queue.get()
+            try:
+                if item is None:
+                    return
+                if self._backup is None or not self._backup.online or self._active_role != "primary":
+                    continue
+                await self._replay_writes_on_endpoint(self._backup, item)
+            finally:
+                self._rep_queue.task_done()
+
+    async def _replay_writes_on_endpoint(
+        self,
+        ep: _DbEndpoint,
+        writes: List[Tuple[str, Tuple[Any, ...]]],
+    ) -> None:
+        if not writes:
+            return
+        for attempt in range(2):
+            try:
+                async with self._endpoint_session(ep, write=True) as s:
+                    for sql, params in writes:
+                        await s.execute(sql, *params)
+                self._replicated_batches += 1
+                return
+            except Exception as exc:
+                if attempt == 0 and _is_failover_exception(exc):
+                    await asyncio.sleep(0.35)
+                    continue
+                self._replication_errors += 1
+                self._needs_resync = True
+                ep.last_error = str(exc)[:220]
+                logger.warning("Zaxira DB ga yozishni replikatsiya qilishda xato: %s", exc)
+                return
+
+    async def flush_replication(self, timeout: float = 5.0) -> None:
+        if self._rep_queue is None or self._rep_task is None or self._rep_task.done():
+            return
+        try:
+            await asyncio.wait_for(self._rep_queue.join(), timeout=timeout)
+        except Exception as exc:
+            logger.debug("Replication flush timeout/error: %s", exc)
+
+    async def _failover_to_backup(self, reason: str) -> bool:
+        if self._backup is None:
+            return False
+        if self._failover_lock is None:
+            self._failover_lock = asyncio.Lock()
+        async with self._failover_lock:
+            if self._active_role == "backup" and self._backup.online:
+                return True
+            try:
+                if not self._backup.online:
+                    await self._init_endpoint(self._backup)
+                self._active_role = "backup"
+                self._primary.online = False
+                self._primary.last_error = reason[:220]
+                self._failover_count += 1
+                self._last_failover_reason = reason[:180]
+                self._clear_read_caches()
+                self._sync_compat_attrs()
+                logger.warning("Avtomatik FAILOVER -> Zaxira DB faollashdi: %s", reason[:180])
+                return True
+            except Exception as bexc:
+                self._backup.last_error = str(bexc)[:220]
+                logger.error("Zaxira DB ga o'tib bo'lmadi: %s", bexc)
+                return False
 
     async def close(self) -> None:
         try:
             await self.flush_group_activity(force=True)
         except Exception:
             pass
-        if self._pool is not None:
-            await self._pool.close()
-            self._pool = None
-        if self._sqlite_conn is not None:
-            await self._sqlite_conn.close()
-            self._sqlite_conn = None
+        await self.flush_replication(timeout=3.0)
+        if self._rep_task is not None and not self._rep_task.done() and self._rep_queue is not None:
+            try:
+                self._rep_queue.put_nowait(None)
+                await asyncio.wait_for(self._rep_task, timeout=2.0)
+            except Exception:
+                self._rep_task.cancel()
+        self._rep_task = None
+        await self._close_endpoint(self._primary)
+        if self._backup is not None:
+            await self._close_endpoint(self._backup)
+        self._sync_compat_attrs()
+
+    def _invalidate_ttl_caches(self, flags: Set[str]) -> None:
+        if "users" in flags:
+            self._cache_users.clear()
+            self._cache_leaderboards.clear()
+            self._cache_bot_stats = None
+        if "stats" in flags:
+            self._cache_bot_stats = None
+        if "groups" in flags:
+            self._cache_top_groups.clear()
 
     @asynccontextmanager
-    async def _session(self, write: bool = False) -> AsyncIterator[_Session]:
-        if self.backend == "postgres":
-            if self._pool is None:
-                raise RuntimeError("Database is not initialized. Call await db.init() first.")
-            acq_ctx = self._pool.acquire()
+    async def _endpoint_session(
+        self,
+        ep: _DbEndpoint,
+        write: bool = False,
+        record_writes: Optional[List[Tuple[str, Tuple[Any, ...]]]] = None,
+        cache_flags: Optional[Set[str]] = None,
+    ) -> AsyncIterator[_Session]:
+        if ep.backend == "postgres":
+            if ep.pool is None:
+                raise RuntimeError(f"{ep.role} database is not initialized.")
+            acq_ctx = ep.pool.acquire()
             try:
                 conn = await acq_ctx.__aenter__()
             except Exception:
-                # Neon cold-start / auto-suspend reconnect guard: retry once on stale connection
-                acq_ctx = self._pool.acquire()
+                # Auto-suspend / cold-start guard: retry acquire once
+                acq_ctx = ep.pool.acquire()
                 conn = await acq_ctx.__aenter__()
             exc_info: Tuple[Any, Any, Any] = (None, None, None)
             try:
                 if write:
                     async with conn.transaction():
-                        yield _Session("postgres", conn)
+                        yield _Session("postgres", conn, recorded_writes=record_writes, cache_flags=cache_flags)
                 else:
-                    yield _Session("postgres", conn)
+                    yield _Session("postgres", conn, recorded_writes=None)
             except BaseException as exc:
                 exc_info = (type(exc), exc, exc.__traceback__)
                 raise
             finally:
                 await acq_ctx.__aexit__(*exc_info)
         else:
-            if self._sqlite_conn is None:
-                raise RuntimeError("Database is not initialized. Call await db.init() first.")
+            if ep.sqlite_conn is None:
+                raise RuntimeError(f"{ep.role} SQLite database is not initialized.")
             if write:
-                if self._sqlite_write_lock is None:
-                    self._sqlite_write_lock = asyncio.Lock()
-                async with self._sqlite_write_lock:
-                    session = _Session("sqlite", self._sqlite_conn)
+                if ep.sqlite_write_lock is None:
+                    ep.sqlite_write_lock = asyncio.Lock()
+                async with ep.sqlite_write_lock:
+                    session = _Session("sqlite", ep.sqlite_conn, recorded_writes=record_writes, cache_flags=cache_flags)
                     try:
                         yield session
-                        await self._sqlite_conn.commit()
+                        await ep.sqlite_conn.commit()
                     except Exception:
-                        await self._sqlite_conn.rollback()
+                        await ep.sqlite_conn.rollback()
                         raise
             else:
-                session = _Session("sqlite", self._sqlite_conn)
-                yield session
+                yield _Session("sqlite", ep.sqlite_conn, recorded_writes=None)
+
+    @asynccontextmanager
+    async def _session(self, write: bool = False) -> AsyncIterator[_Session]:
+        ep = self._active_endpoint()
+        if not ep.online and ep.role == "primary" and self._backup is not None:
+            if await self._failover_to_backup(ep.last_error or "Primary offline"):
+                ep = self._active_endpoint()
+
+        if ep.backend == "postgres":
+            if ep.pool is None:
+                if ep.role == "primary" and self._backup is not None and await self._failover_to_backup("Primary pool None"):
+                    ep = self._active_endpoint()
+                else:
+                    raise RuntimeError("Database is not initialized. Call await db.init() first.")
+
+        record_buf: Optional[List[Tuple[str, Tuple[Any, ...]]]] = (
+            [] if (write and ep.role == "primary" and self._backup is not None and self._backup.online) else None
+        )
+        cache_flags: Optional[Set[str]] = set() if write else None
+
+        # Acquire connection with transparent primary->backup failover before yielding
+        if ep.backend == "postgres":
+            acq_ctx = ep.pool.acquire()
+            conn = None
+            try:
+                conn = await acq_ctx.__aenter__()
+            except Exception as exc:
+                if _is_failover_exception(exc):
+                    try:
+                        acq_ctx = ep.pool.acquire()
+                        conn = await acq_ctx.__aenter__()
+                    except Exception as exc2:
+                        if ep.role == "primary" and self._backup is not None and _is_failover_exception(exc2):
+                            if await self._failover_to_backup(str(exc2)):
+                                backup_ep = self._active_endpoint()
+                                async with self._endpoint_session(backup_ep, write=write, cache_flags=cache_flags) as bs:
+                                    yield bs
+                                if cache_flags:
+                                    self._invalidate_ttl_caches(cache_flags)
+                                return
+                        raise exc2
+                else:
+                    raise
+
+            exc_info: Tuple[Any, Any, Any] = (None, None, None)
+            try:
+                if write:
+                    async with conn.transaction():
+                        yield _Session("postgres", conn, recorded_writes=record_buf, cache_flags=cache_flags)
+                else:
+                    yield _Session("postgres", conn, recorded_writes=None)
+            except BaseException as exc:
+                exc_info = (type(exc), exc, exc.__traceback__)
+                if ep.role == "primary" and self._backup is not None and _is_failover_exception(exc):
+                    await self._failover_to_backup(str(exc))
+                raise
+            finally:
+                await acq_ctx.__aexit__(*exc_info)
+        else:
+            if ep.sqlite_conn is None:
+                raise RuntimeError("Database is not initialized. Call await db.init() first.")
+            try:
+                async with self._endpoint_session(
+                    ep, write=write, record_writes=record_buf, cache_flags=cache_flags
+                ) as s:
+                    yield s
+            except BaseException as exc:
+                if ep.role == "primary" and self._backup is not None and _is_failover_exception(exc):
+                    await self._failover_to_backup(str(exc))
+                raise
+
+        if cache_flags:
+            self._invalidate_ttl_caches(cache_flags)
+
+        # Committed successfully on primary -> enqueue async replication to backup
+        if record_buf and self._active_role == "primary" and self._backup is not None and self._backup.online:
+            self._ensure_replication_worker()
+            assert self._rep_queue is not None
+            try:
+                self._rep_queue.put_nowait(record_buf)
+            except asyncio.QueueFull:
+                self._needs_resync = True
+                self._replication_errors += 1
+
+    @staticmethod
+    async def _get_table_columns(s: _Session, table: str) -> List[str]:
+        if s.backend == "postgres":
+            rows = await s.fetchall(
+                """
+                SELECT column_name
+                FROM information_schema.columns
+                WHERE table_schema = 'public' AND table_name = ?
+                ORDER BY ordinal_position
+                """,
+                table,
+            )
+            return [str(r["column_name"]) for r in rows]
+        rows = await s.fetchall(f"PRAGMA table_info({table})")
+        return [str(r["name"]) for r in rows]
+
+    async def sync_databases(self, direction: str = "primary_to_backup") -> Tuple[bool, str]:
+        """Full atomic snapshot synchronization between Primary and Backup (Supabase)."""
+        if self._backup is None:
+            return False, "❌ Zaxira DB (SUPABASE_DATABASE_URL / BACKUP_DATABASE_URL) ulanmagan."
+        if direction not in ("primary_to_backup", "backup_to_primary"):
+            return False, "❌ Noto'g'ri sinxronlash yo'nalishi."
+
+        if self._sync_lock is None:
+            self._sync_lock = asyncio.Lock()
+
+        async with self._sync_lock:
+            await self.flush_replication(timeout=5.0)
+            src = self._primary if direction == "primary_to_backup" else self._backup
+            dst = self._backup if direction == "primary_to_backup" else self._primary
+
+            for ep in (src, dst):
+                if not ep.online:
+                    try:
+                        await self._init_endpoint(ep)
+                    except Exception as exc:
+                        return False, f"❌ {ep.role.upper()} DB ulanmadi: {str(exc)[:140]}"
+
+            snapshot: Dict[str, Tuple[List[str], List[Dict[str, Any]]]] = {}
+            async with self._endpoint_session(src, write=False) as ss:
+                for tbl in SYNC_TABLE_ORDER:
+                    src_cols = await self._get_table_columns(ss, tbl)
+                    rows = await ss.fetchall(f"SELECT {', '.join(src_cols)} FROM {tbl}") if src_cols else []
+                    snapshot[tbl] = (src_cols, [dict(r) for r in rows])
+
+            total_rows = 0
+            try:
+                async with self._endpoint_session(dst, write=True) as ds:
+                    for tbl in reversed(SYNC_TABLE_ORDER):
+                        await ds.execute(f"DELETE FROM {tbl}")
+                    for tbl in SYNC_TABLE_ORDER:
+                        src_cols, rows = snapshot[tbl]
+                        if not rows:
+                            continue
+                        dst_cols = set(await self._get_table_columns(ds, tbl))
+                        cols = [c for c in src_cols if c in dst_cols]
+                        if not cols:
+                            continue
+                        placeholders = ", ".join(["?"] * len(cols))
+                        ins_sql = f"INSERT INTO {tbl} ({', '.join(cols)}) VALUES ({placeholders})"
+                        tuples = [tuple(r.get(c) for c in cols) for r in rows]
+                        if ds.backend == "postgres":
+                            await ds.conn.executemany(convert_placeholders(ins_sql), tuples)
+                        else:
+                            await ds.conn.executemany(ins_sql, tuples)
+                        total_rows += len(tuples)
+
+                    if ds.backend == "postgres":
+                        for stbl in SERIAL_ID_TABLES:
+                            await ds.execute(
+                                f"""
+                                SELECT setval(
+                                    pg_get_serial_sequence(?, 'id'),
+                                    COALESCE((SELECT MAX(id) FROM {stbl}), 1),
+                                    EXISTS (SELECT 1 FROM {stbl})
+                                )
+                                """,
+                                stbl,
+                            )
+            except Exception as exc:
+                dst.last_error = str(exc)[:220]
+                return False, f"❌ Sinxronlashda xato: {str(exc)[:160]}"
+
+            self._needs_resync = False
+            self._last_sync_at = self._now_iso()
+            arrow = "Primary → Zaxira" if direction == "primary_to_backup" else "Zaxira → Primary"
+            self._last_sync_info = f"{arrow}: {total_rows:,} qator"
+            if dst.role == self._active_role:
+                self._clear_read_caches()
+            self._sync_compat_attrs()
+            return True, f"✅ {arrow} sinxronlandi! ({len(SYNC_TABLE_ORDER)} jadval, <b>{total_rows:,}</b> qator)"
+
+    async def switch_active_db(self, target_role: str) -> Tuple[bool, str]:
+        """Manually switch active DB between 'primary' and 'backup' after verifying connectivity."""
+        if target_role not in ("primary", "backup"):
+            return False, "❌ Noto'g'ri DB turi."
+        if target_role == "backup" and self._backup is None:
+            return False, "❌ Zaxira DB ulanmagan."
+        ep = self._primary if target_role == "primary" else self._backup
+        assert ep is not None
+        try:
+            if not ep.online:
+                await self._init_endpoint(ep)
+            async with self._endpoint_session(ep, write=False) as s:
+                await s.fetchone("SELECT 1 AS ok")
+        except Exception as exc:
+            ep.online = False
+            ep.last_error = str(exc)[:220]
+            return False, f"❌ {target_role.upper()} DB ga ulanib bo'lmadi: {str(exc)[:140]}"
+
+        self._active_role = target_role
+        self._clear_read_caches()
+        self._sync_compat_attrs()
+        if target_role == "primary" and self._backup is not None and self._backup.online:
+            self._ensure_replication_worker()
+        lbl = "Asosiy DB (Primary)" if target_role == "primary" else "Zaxira DB (Supabase)"
+        return True, f"✅ Faol baza almashtirildi: <b>{lbl}</b>"
+
+    async def get_db_status(self) -> Dict[str, Any]:
+        async def _probe(ep: Optional[_DbEndpoint]) -> Dict[str, Any]:
+            if ep is None:
+                return {"configured": False, "online": False, "users": 0, "masked": "", "backend": "-", "error": ""}
+            users_cnt = 0
+            online = ep.online
+            err = ep.last_error
+            try:
+                if not ep.online:
+                    await self._init_endpoint(ep)
+                    online = True
+                users_cnt = await self._count_endpoint_users(ep)
+                err = ""
+            except Exception as exc:
+                online = False
+                err = str(exc)[:160]
+                ep.online = False
+                ep.last_error = err
+            return {
+                "configured": True,
+                "online": online,
+                "users": users_cnt,
+                "masked": _mask_dsn(ep.target),
+                "backend": ep.backend,
+                "error": err,
+            }
+
+        p_info = await _probe(self._primary)
+        b_info = await _probe(self._backup)
+        return {
+            "active_role": self._active_role,
+            "primary": p_info,
+            "backup": b_info,
+            "replicated_batches": self._replicated_batches,
+            "replication_errors": self._replication_errors,
+            "needs_resync": self._needs_resync,
+            "failover_count": self._failover_count,
+            "last_failover_reason": self._last_failover_reason,
+            "last_sync_at": self._last_sync_at,
+            "last_sync_info": self._last_sync_info,
+        }
 
     @staticmethod
     def _now_iso() -> str:
@@ -1470,9 +2075,18 @@ class Database:
         return profile
 
     async def get_user(self, user_id: int) -> Optional[UserProfile]:
+        now = time.monotonic()
+        cached = self._cache_users.get(user_id)
+        if cached is not None and cached[0] > now:
+            return cached[1]
         async with self._session() as s:
             row = await s.fetchone("SELECT * FROM users WHERE user_id = ?", user_id)
-            return self._row_to_profile(row) if row else None
+            prof = self._row_to_profile(row) if row else None
+        if prof is not None:
+            if len(self._cache_users) > 5000:
+                self._cache_users.clear()
+            self._cache_users[user_id] = (now + 60.0, prof)
+        return prof
 
     async def find_user_by_username(self, username: str) -> Optional[UserProfile]:
         clean = username.lstrip("@").lower()
@@ -2330,6 +2944,11 @@ class Database:
         return ref_payout
 
     async def get_leaderboard(self, metric: str = "wins", limit: int = 10) -> List[UserProfile]:
+        now = time.monotonic()
+        ck = (metric, limit)
+        cached = self._cache_leaderboards.get(ck)
+        if cached is not None and cached[0] > now:
+            return list(cached[1])
         allowed = {
             "wins": "wins DESC, games_played DESC",
             "xon_coin": "xon_coin DESC",
@@ -2343,9 +2962,16 @@ class Database:
                 f"SELECT * FROM users ORDER BY {order_by} LIMIT ?",
                 limit,
             )
-        return [self._row_to_profile(r) for r in rows]
+        res = [self._row_to_profile(r) for r in rows]
+        if len(self._cache_leaderboards) > 40:
+            self._cache_leaderboards.clear()
+        self._cache_leaderboards[ck] = (now + 60.0, res)
+        return list(res)
 
     async def get_bot_stats(self) -> Dict[str, Any]:
+        now = time.monotonic()
+        if self._cache_bot_stats is not None and self._cache_bot_stats[0] > now:
+            return dict(self._cache_bot_stats[1])
         async with self._session() as s:
             row = await s.fetchone(
                 """
@@ -2385,7 +3011,7 @@ class Database:
             and row_s is not None
             and row_c is not None
         )
-        return {
+        res_stats = {
             "total_users": int(row["total_users"]),
             "banned_users": int(row["banned_users"]),
             "vip_users": vip_count,
@@ -2402,6 +3028,8 @@ class Database:
             "total_stars_earned": int(row_s["total_stars"]),
             "required_channels_count": int(row_c["channels_cnt"]),
         }
+        self._cache_bot_stats = (time.monotonic() + 45.0, res_stats)
+        return dict(res_stats)
 
     # ---------------- ADMIN USER MANAGEMENT ----------------
 
@@ -3931,36 +4559,31 @@ class Database:
         if not self._pending_activity:
             return
         now = time.monotonic()
-        if not force and len(self._pending_activity) < 40 and (now - self._activity_last_flush) < 15.0:
+        if not force and len(self._pending_activity) < 100 and (now - self._activity_last_flush) < 120.0:
             return
         batch = self._pending_activity
         self._pending_activity = {}
         self._activity_last_flush = now
         now_iso = self._now_iso()
+        upsert_sql = """
+            INSERT INTO group_activity (chat_id, user_id, full_name, total_messages, day_key, day_messages, karma, last_msg_at)
+            VALUES (?, ?, ?, ?, ?, ?, 0, ?)
+            ON CONFLICT(chat_id, user_id) DO UPDATE SET
+                full_name = EXCLUDED.full_name,
+                total_messages = group_activity.total_messages + EXCLUDED.total_messages,
+                day_messages = CASE
+                    WHEN group_activity.day_key = EXCLUDED.day_key THEN group_activity.day_messages + EXCLUDED.day_messages
+                    ELSE EXCLUDED.day_messages
+                END,
+                day_key = EXCLUDED.day_key,
+                last_msg_at = EXCLUDED.last_msg_at
+        """
         async with self._session(write=True) as s:
-            for (chat_id, user_id), (clean_name, today, delta) in batch.items():
-                await s.execute(
-                    """
-                    INSERT INTO group_activity (chat_id, user_id, full_name, total_messages, day_key, day_messages, karma, last_msg_at)
-                    VALUES (?, ?, ?, ?, ?, ?, 0, ?)
-                    ON CONFLICT(chat_id, user_id) DO UPDATE SET
-                        full_name = EXCLUDED.full_name,
-                        total_messages = group_activity.total_messages + EXCLUDED.total_messages,
-                        day_messages = CASE
-                            WHEN group_activity.day_key = EXCLUDED.day_key THEN group_activity.day_messages + EXCLUDED.day_messages
-                            ELSE EXCLUDED.day_messages
-                        END,
-                        day_key = EXCLUDED.day_key,
-                        last_msg_at = EXCLUDED.last_msg_at
-                    """,
-                    chat_id,
-                    user_id,
-                    clean_name,
-                    delta,
-                    today,
-                    delta,
-                    now_iso,
-                )
+            rows_args = [
+                (chat_id, user_id, clean_name, delta, today, delta, now_iso)
+                for (chat_id, user_id), (clean_name, today, delta) in batch.items()
+            ]
+            await s.executemany(upsert_sql, rows_args)
 
     async def record_group_activity(self, chat_id: int, user_id: int, full_name: str) -> None:
         self.queue_group_activity(chat_id, user_id, full_name)
@@ -6325,6 +6948,10 @@ class Database:
         return True, f"👑 <b>GURUH VIP FAOLLASHTIRILDI!</b>\n30 kun davomida bu guruhda <b>2x Xon Coin</b> mukofoti ishlaydi! (Muddat: <code>{new_until[:10]}</code>)"
 
     async def get_top_groups(self, limit: int = 10) -> List[Dict[str, Any]]:
+        now_m = time.monotonic()
+        cached = self._cache_top_groups.get(limit)
+        if cached is not None and cached[0] > now_m:
+            return [dict(x) for x in cached[1]]
         now_iso = self._now_iso()
         async with self._session() as s:
             rows = await s.fetchall(
@@ -6341,7 +6968,7 @@ class Database:
                 """,
                 limit,
             )
-        return [
+        res = [
             {
                 "chat_id": int(r["chat_id"]),
                 "title": str(r["title"]),
@@ -6351,3 +6978,5 @@ class Database:
             }
             for r in rows
         ]
+        self._cache_top_groups[limit] = (now_m + 60.0, res)
+        return [dict(x) for x in res]

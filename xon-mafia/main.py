@@ -43,6 +43,7 @@ from bot.handlers import (
     shop_router,
 )
 from bot.middlewares import ForceSubscribeMiddleware, RateLimitMiddleware
+from bot.utils.neon_monitor import run_neon_watch_loop
 from bot.webapp import register_webapp_routes
 
 
@@ -111,6 +112,7 @@ async def set_bot_commands(bot: Bot, admin_ids: set[int]) -> None:
         BotCommand(command="set_vip_price", description="VIP narxini sozlash"),
         BotCommand(command="set_night_media", description="Global tun rasmini o'rnatish"),
         BotCommand(command="set_day_media", description="Global kun rasmini o'rnatish"),
+        BotCommand(command="syncdb", description="DB va Supabase zaxira holati"),
         BotCommand(command="add_channel", description="Majburiy kanal qo'shish"),
     ] + commands
     for admin_id in admin_ids:
@@ -159,7 +161,11 @@ async def run() -> None:
         )
         sys.exit(1)
 
-    db = Database(db_target, config)
+    db = Database(
+        db_target,
+        config,
+        backup_dsn_or_path=config.backup_database_url,
+    )
     await db.init()
     logging.info("Ma'lumotlar bazasi ulandi: %s", db.backend_label)
 
@@ -238,12 +244,21 @@ async def run() -> None:
         logging.warning("delete_webhook failed: %s", exc)
     logging.info("Allowed updates: %s", ALLOWED_UPDATES)
 
+    neon_watch_task = asyncio.create_task(
+        run_neon_watch_loop(bot, db, config),
+        name="neon-5h-monitor",
+    )
     try:
         await dp.start_polling(
             bot,
             allowed_updates=ALLOWED_UPDATES,
         )
     finally:
+        neon_watch_task.cancel()
+        try:
+            await neon_watch_task
+        except asyncio.CancelledError:
+            pass
         for chat_id in list(game_manager.games.keys()):
             await game_manager.stop_game(chat_id)
         await db.close()

@@ -638,9 +638,35 @@ def admin_home_kb(
             InlineKeyboardButton(text="👮 Sub-Adminlar", callback_data="adm:subadmins"),
             InlineKeyboardButton(text="📋 Audit guruhi", callback_data="adm:logchat"),
         )
+        kb.row(
+            InlineKeyboardButton(text="🗄️ DB & Zaxira", callback_data="adm:db"),
+        )
     kb.row(
         InlineKeyboardButton(text="🔄 Yangilash", callback_data="adm:home"),
         InlineKeyboardButton(text="🏠 Menyu", callback_data="menu:home"),
+    )
+    return kb.as_markup()
+
+
+def admin_db_kb(active_role: str, has_backup: bool) -> InlineKeyboardMarkup:
+    kb = InlineKeyboardBuilder()
+    if has_backup:
+        kb.row(
+            InlineKeyboardButton(text="⬆️ Primary → Zaxira", callback_data="adm:db_sync_p2b"),
+            InlineKeyboardButton(text="⬇️ Zaxira → Primary", callback_data="adm:db_sync_b2p"),
+        )
+        p_txt = "• Primary faol" if active_role == "primary" else "🔵 Primary ga o'tish"
+        b_txt = "• Zaxira faol" if active_role == "backup" else "🟢 Zaxira ga o'tish"
+        kb.row(
+            InlineKeyboardButton(text=p_txt, callback_data="adm:db_use_primary"),
+            InlineKeyboardButton(text=b_txt, callback_data="adm:db_use_backup"),
+        )
+    kb.row(
+        InlineKeyboardButton(text="🔍 Neon tekshirish", callback_data="adm:db_check_neon"),
+        InlineKeyboardButton(text="🔄 Yangilash", callback_data="adm:db"),
+    )
+    kb.row(
+        InlineKeyboardButton(text="⬅️ Admin panel", callback_data="adm:home"),
     )
     return kb.as_markup()
 

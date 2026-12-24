@@ -19,7 +19,12 @@ class Config:
     bot_token: str
     admin_ids: Set[int] = field(default_factory=set)
     database_url: str = ""
+    backup_database_url: str = ""
     database_path: str = "xon_mafia.db"
+    neon_api_key: str = ""
+    neon_project_id: str = ""
+    neon_compute_threshold_hours: float = 97.0
+    neon_check_interval_seconds: int = 18000  # 5 hours
 
     # Game timers (seconds)
     lobby_duration: int = 90
@@ -60,6 +65,13 @@ def load_config() -> Config:
         os.getenv("DATABASE_URL", "").strip()
         or os.getenv("NEON_DATABASE_URL", "").strip()
     )
+    backup_db_url = (
+        os.getenv("SUPABASE_DATABASE_URL", "").strip()
+        or os.getenv("BACKUP_DATABASE_URL", "").strip()
+        or os.getenv("BACKUP_DATABASE_PATH", "").strip()
+    )
+    if backup_db_url and backup_db_url == db_url:
+        backup_db_url = ""
     raw_admins = ",".join(
         filter(None, [os.getenv("ADMIN_IDS", ""), os.getenv("ADMIN_ID", "")])
     )
@@ -67,7 +79,12 @@ def load_config() -> Config:
         bot_token=os.getenv("BOT_TOKEN", "").strip(),
         admin_ids=_parse_admin_ids(raw_admins),
         database_url=db_url,
+        backup_database_url=backup_db_url,
         database_path=os.getenv("DATABASE_PATH", "xon_mafia.db").strip() or "xon_mafia.db",
+        neon_api_key=os.getenv("NEON_API_KEY", "").strip(),
+        neon_project_id=os.getenv("NEON_PROJECT_ID", "").strip(),
+        neon_compute_threshold_hours=float(os.getenv("NEON_COMPUTE_THRESHOLD_HOURS", "97") or "97"),
+        neon_check_interval_seconds=max(60, int(os.getenv("NEON_CHECK_INTERVAL_SECONDS", "18000") or "18000")),
         lobby_duration=int(os.getenv("LOBBY_DURATION", "90")),
         night_duration=int(os.getenv("NIGHT_DURATION", "40")),
         day_duration=int(os.getenv("DAY_DURATION", "45")),

@@ -27,6 +27,7 @@ from bot.keyboards.builders import (
     admin_broadcast_scope_kb,
     admin_cancel_input_kb,
     admin_channels_kb,
+    admin_db_kb,
     admin_gift_prices_kb,
     admin_grant_hero_kb,
     admin_hero_prices_kb,
@@ -50,6 +51,7 @@ from bot.models.extras import get_gift
 from bot.models.heroes import get_hero, list_heroes
 from bot.models.items import get_item
 from bot.models.roles import ROLE_SHOP_CATALOG, ROLES, RoleId
+from bot.utils.neon_monitor import check_neon_and_protect, get_neon_monitor_state
 
 router = Router(name="admin")
 
@@ -2864,3 +2866,121 @@ async def cmd_admin_del_phase_media(message: Message, db: Database, config: Conf
         f"🗑️ Global <b>{label}</b> rasmi o'chirildi." if removed else f"⚪ {label} rasmi o'rnatilmagan edi.",
         parse_mode="HTML",
     )
+
+
+async def _build_db_status_text(db: Database, config: Optional[Config] = None) -> Tuple[str, str, bool]:
+    st = await db.get_db_status()
+    p = st["primary"]
+    b = st["backup"]
+    ns = get_neon_monitor_state()
+    thr = float(getattr(config, "neon_compute_threshold_hours", 97.0) or 97.0) if config else 97.0
+    interval_h = max(1, round((getattr(config, "neon_check_interval_seconds", 18000) or 18000) / 3600)) if config else 5
+    active_lbl = "🔵 Primary" if st["active_role"] == "primary" else "🟢 Zaxira (Failover)"
+    p_state = "🟢 Online" if p["online"] else "🔴 Offline"
+    b_state = ("🟢 Online" if b["online"] else "🔴 Offline") if b["configured"] else "⚪ Ulanmagan"
+
+    lines = [
+        "🗄️ <b>MA'LUMOTLAR BAZASI VA SUPABASE ZAXIRA</b>\n",
+        f"⚡ Faol baza: <b>{active_lbl}</b>",
+        f"🔵 <b>Primary:</b> {p_state} · <code>{escape(p['masked'])}</code> · User: <b>{p['users']:,}</b>",
+    ]
+    if p["error"]:
+        lines.append(f"   ⚠️ <i>{escape(p['error'][:120])}</i>")
+
+    if b["configured"]:
+        lines.append(
+            f"🟢 <b>Zaxira (Supabase):</b> {b_state} · <code>{escape(b['masked'])}</code> · User: <b>{b['users']:,}</b>"
+        )
+        if b["error"]:
+            lines.append(f"   ⚠️ <i>{escape(b['error'][:120])}</i>")
+        resync_note = " ⚠️ <i>(Qayta sinxronlash tavsiya etiladi)</i>" if st["needs_resync"] else ""
+        lines.append(
+            f"\n🔄 Replikatsiya paketlari: <b>{st['replicated_batches']:,}</b> · Xatolar: <b>{st['replication_errors']}</b>{resync_note}"
+        )
+        if st["last_sync_info"]:
+            lines.append(f"🕒 Oxirgi sinxronlash: <b>{escape(st['last_sync_info'])}</b> ({st['last_sync_at'][:19]} UTC)")
+        if st["failover_count"]:
+            lines.append(f"🛡️ Failover soni: <b>{st['failover_count']}</b> ({escape(st['last_failover_reason'][:90])})")
+    else:
+        lines.append(
+            "\nℹ️ Zaxira ulanmagan. Render Environment Variables ga <code>SUPABASE_DATABASE_URL</code> kiriting."
+        )
+
+    cu_txt = f"<b>{ns.last_compute_hours:.2f} / 100 soat</b>" if ns.last_compute_hours is not None else "<i>o'lchanmagan</i>"
+    last_chk = ns.last_check_at or "hali yo'q"
+    lines.append(
+        f"\n⏱️ <b>Neon Monitor (har {interval_h} soat):</b> Compute: {cu_txt} · Chegara: <b>{thr:.0f}h</b>\n"
+        f"🔎 Oxirgi tekshiruv: <code>{escape(last_chk)}</code>"
+    )
+    if ns.last_message:
+        lines.append(f"   📌 <i>{escape(ns.last_message[:140])}</i>")
+    return "\n".join(lines), st["active_role"], bool(b["configured"])
+
+
+@router.callback_query(F.data == "adm:db")
+async def cb_admin_db_home(cb: CallbackQuery, db: Database, config: Config) -> None:
+    if not _is_owner_id(cb.from_user.id, config):
+        await cb.answer("❌ Faqat asosiy admin uchun!", show_alert=True)
+        return
+    txt, role, has_b = await _build_db_status_text(db, config)
+    await _safe_edit(cb, txt, reply_markup=admin_db_kb(role, has_b))
+    await cb.answer()
+
+
+@router.callback_query(F.data == "adm:db_check_neon")
+async def cb_admin_db_check_neon(cb: CallbackQuery, db: Database, config: Config) -> None:
+    if not _is_owner_id(cb.from_user.id, config):
+        await cb.answer("❌ Faqat asosiy admin uchun!", show_alert=True)
+        return
+    await cb.answer("🔍 Neon tekshirilmoqda...", show_alert=False)
+    res = await check_neon_and_protect(cb.bot, db, config, force_notify=True)
+    txt, role, has_b = await _build_db_status_text(db, config)
+    status_line = res.get("message") or "Tekshiruv tugadi."
+    await _safe_edit(cb, f"🔍 <b>{escape(str(status_line))}</b>\n\n{txt}", reply_markup=admin_db_kb(role, has_b))
+
+
+@router.callback_query(F.data.in_({"adm:db_sync_p2b", "adm:db_sync_b2p"}))
+async def cb_admin_db_sync(cb: CallbackQuery, db: Database, config: Config) -> None:
+    if not _is_owner_id(cb.from_user.id, config):
+        await cb.answer("❌ Faqat asosiy admin uchun!", show_alert=True)
+        return
+    direction = "primary_to_backup" if cb.data == "adm:db_sync_p2b" else "backup_to_primary"
+    await cb.answer("🔄 Sinxronlanmoqda...", show_alert=False)
+    ok, msg = await db.sync_databases(direction)
+    await db.log_admin_action(cb.from_user.id, f"db_sync_{direction}", details=msg[:120])
+    txt, role, has_b = await _build_db_status_text(db, config)
+    await _safe_edit(cb, f"{msg}\n\n{txt}", reply_markup=admin_db_kb(role, has_b))
+
+
+@router.callback_query(F.data.in_({"adm:db_use_primary", "adm:db_use_backup"}))
+async def cb_admin_db_switch(cb: CallbackQuery, db: Database, config: Config) -> None:
+    if not _is_owner_id(cb.from_user.id, config):
+        await cb.answer("❌ Faqat asosiy admin uchun!", show_alert=True)
+        return
+    target = "primary" if cb.data == "adm:db_use_primary" else "backup"
+    ok, msg = await db.switch_active_db(target)
+    await db.log_admin_action(cb.from_user.id, f"db_switch_{target}", details=msg[:120])
+    await cb.answer(msg.replace("<b>", "").replace("</b>", ""), show_alert=not ok)
+    txt, role, has_b = await _build_db_status_text(db, config)
+    await _safe_edit(cb, f"{msg}\n\n{txt}", reply_markup=admin_db_kb(role, has_b))
+
+
+@router.message(Command("syncdb"), F.chat.type == "private")
+async def cmd_sync_db(message: Message, command: CommandObject, db: Database, config: Config) -> None:
+    if not _is_admin(message, config):
+        return
+    arg = (command.args or "").strip().lower()
+    if arg in ("backup", "b2p", "restore"):
+        ok, msg = await db.sync_databases("backup_to_primary")
+        await message.answer(msg, parse_mode="HTML")
+        return
+    if arg in ("sync", "p2b", "push"):
+        ok, msg = await db.sync_databases("primary_to_backup")
+        await message.answer(msg, parse_mode="HTML")
+        return
+    if arg in ("check", "neon"):
+        res = await check_neon_and_protect(message.bot, db, config, force_notify=True)
+        await message.answer(f"🔍 <b>Neon tekshiruvi:</b> {escape(str(res.get('message', '')))}", parse_mode="HTML")
+        return
+    txt, role, has_b = await _build_db_status_text(db, config)
+    await message.answer(txt, reply_markup=admin_db_kb(role, has_b), parse_mode="HTML")
