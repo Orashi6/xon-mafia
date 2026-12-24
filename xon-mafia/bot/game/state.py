@@ -293,9 +293,6 @@ class GameState:
             return None
 
         # -------- CLASSIC / FAST MODES --------
-        if self.suicide_winner_id is not None:
-            return "suicide"
-
         mafia_alive = [p for p in alive if p.role.faction == Faction.MAFIA]
         maniac_alive = [p for p in alive if p.role_id == RoleId.MANIAC]
         peaceful_alive = [p for p in alive if p.role.faction == Faction.PEACEFUL]

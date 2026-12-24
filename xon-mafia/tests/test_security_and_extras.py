@@ -185,9 +185,12 @@ def test_new_roles_bodyguard_wizard_suicide_mafia_chat_and_single_game_per_playe
             await gm.resolve_night(game)
             assert game.players[5].alive is False
 
-            # Suicide lynch wins solo!
+            # Suicide lynch marks suicide_winner_id & removes Suicide, while game continues for remaining teams!
+            game.players[6].alive = False
+            game.players[6].hp = 0
             game.suicide_winner_id = 6
-            assert game.check_winner() == "suicide"
+            # Don(1)+Mafia2(2)+Wizard(3) alive vs nobody else -> Mafia wins now
+            assert game.check_winner() == "mafia"
         finally:
             await db.close()
 
@@ -669,12 +672,9 @@ def test_journalist_dublyor_role_toggles_play_again_and_clans(tmp_path: Path):
             clan1 = await db.get_user_clan(1)
             assert clan1 is not None and clan1.tag == "XON" and clan1.member_count == 3
 
-            # Finish game -> attaches Play Again button AND credits Clan score automatically!
+            # Finish game -> sends clean end-of-game post with NO buttons AND credits Clan score automatically!
             await gm._finish_game(game, "mafia")
-            assert any(
-                rm is not None and rm.inline_keyboard[0][0].callback_data == "game:again:-10066"
-                for _, _, rm in group_sent
-            )
+            assert group_sent and all(rm is None for _, _, rm in group_sent)
 
             top_clans = await db.get_clan_leaderboard(limit=5)
             assert len(top_clans) == 1 and top_clans[0].tag == "XON"

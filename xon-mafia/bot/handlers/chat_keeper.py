@@ -128,7 +128,7 @@ ACTION_TOKEN_MAP: Dict[str, Tuple[str, ...]] = {
 }
 
 DOT_CMD_RE = re.compile(
-    r"^[./](mute|unmute|ban|multiban|mban|unban|kick|del|delete|delwarn|dwarn|dw|dm|delmute|dmute|db|delban|dban|dk|delkick|dkick|wm|warnmute|dwm|delwarnmute|dwb|delwarnban|warn|unwarn|warns|lock|unlock|moder|unmoder|moders|pin|unpin|tag|untag|admin|promote|unadmin|demote|info|id|admins|ping|grules|qoida|rules|setrules|setqoida|delrules|setlog|dellog|logchat|report|stats|keeper|khelp)(?:@[a-zA-Z0-9_]+)?(?:\s+(.*))?$",
+    r"^[./](mute|unmute|ban|multiban|mban|unban|kick|del|delete|delwarn|dwarn|dw|dm|delmute|dmute|db|delban|dban|dk|delkick|dkick|wm|warnmute|dwm|delwarnmute|dwb|delwarnban|warn|unwarn|warns|lock|unlock|moder|unmoder|moders|pin|unpin|tag|untag|admin|promote|unadmin|demote|info|id|admins|staff|reload|ping|grules|qoida|rules|setrules|setqoida|delrules|setlog|dellog|logchat|report|stats|keeper|khelp)(?:@[a-zA-Z0-9_]+)?(?:\s+(.*))?$",
     re.IGNORECASE | re.DOTALL,
 )
 USERNAME_TOKEN_RE = re.compile(r"^@[a-zA-Z0-9_]{3,32}$")
@@ -1374,11 +1374,11 @@ async def on_chat_keeper_command(message: Message, config: Config, db: Database)
                 pass
         return
 
-    # -------- .admins / /admins (available to any group member, no ping spam) --------
-    if cmd == "admins":
+    # -------- .admins / .staff / /admins / /staff (available to any group member, no ping spam) --------
+    if cmd in ("admins", "staff"):
         admins_map = await _get_chat_admins_map(message.bot, message.chat.id)
         moders = await db.list_group_moders(message.chat.id)
-        lines = ["👮 <b>Guruh ma'muriyati</b>"]
+        lines = ["👮 <b>Guruh rahbariyati (.staff)</b>"]
         owners = [(uid, r) for uid, r in admins_map.items() if r.is_owner]
         regular_admins = [(uid, r) for uid, r in admins_map.items() if not r.is_owner]
         for uid, r in owners:
@@ -1397,6 +1397,19 @@ async def on_chat_keeper_command(message: Message, config: Config, db: Database)
         if len(lines) == 1:
             lines.append("<i>Ro'yxatni olish imkoni bo'lmadi.</i>")
         await message.answer("\n".join(lines), parse_mode="HTML")
+        return
+
+    # -------- .reload / /reload (refresh cached group admins & moderators) --------
+    if cmd == "reload":
+        _invalidate_admin_cache(message.chat.id)
+        db._cache_group_moders.pop(message.chat.id, None)
+        admins_map = await _get_chat_admins_map(message.bot, message.chat.id)
+        moders = await db.list_group_moders(message.chat.id)
+        await message.answer(
+            "🔄 <b>Guruh adminlari ro'yxati yangilandi!</b>\n"
+            f"👮 Adminlar: <b>{len(admins_map)}</b> · 🛡️ Moderatorlar: <b>{len(moders)}</b>",
+            parse_mode="HTML",
+        )
         return
 
     # -------- .grules / /grules / .qoida / /qoida / .rules (available to any group member) --------

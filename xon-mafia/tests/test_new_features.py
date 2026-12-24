@@ -2418,6 +2418,192 @@ def test_neon_monitor_5h_threshold_sync_and_db_caching(tmp_path):
     _run(scenario())
 
 
+def test_reload_staff_direct_night_suicide_continue_vote_btn_and_game_repin(tmp_path):
+    """Verify .reload, .staff, Night-1 without town list, Suicide continuing & sharing victory, vote button, and /game repin."""
+    from types import SimpleNamespace
+    from bot.config import Config
+    from bot.database import Database
+    from bot.game.engine import GameManager
+    from bot.game.state import GamePhase, GameState, PlayerState
+    from bot.handlers.chat_keeper import DOT_CMD_RE, on_chat_keeper_command
+    from bot.handlers.game_group import cmd_game
+    from bot.models.roles import RoleId
+
+    assert DOT_CMD_RE.match(".reload") is not None
+    assert DOT_CMD_RE.match(".staff") is not None
+
+    async def scenario():
+        cfg = Config(bot_token="123:TEST", database_path=str(tmp_path / "ux5.db"), admin_ids={1})
+        db = Database(cfg.database_path, cfg)
+        await db.init()
+        try:
+            chat_id = -100777888
+            sent = []
+            deleted = []
+            pinned = []
+            unpinned = []
+            next_mid = {"n": 100}
+
+            class FakeBot:
+                async def send_message(self, chat_id, text, parse_mode=None, reply_markup=None):
+                    next_mid["n"] += 1
+                    mid = next_mid["n"]
+                    sent.append((chat_id, mid, text, reply_markup))
+                    return SimpleNamespace(message_id=mid, edit_text=lambda *a, **k: None)
+
+                async def delete_message(self, chat_id, message_id):
+                    deleted.append((chat_id, message_id))
+
+                async def pin_chat_message(self, chat_id, message_id, disable_notification=True):
+                    pinned.append((chat_id, message_id))
+
+                async def unpin_chat_message(self, chat_id, message_id):
+                    unpinned.append((chat_id, message_id))
+
+                async def edit_message_reply_markup(self, chat_id, message_id, reply_markup=None):
+                    pass
+
+                async def get_chat_administrators(self, chat_id):
+                    return [
+                        SimpleNamespace(
+                            status="creator",
+                            user=SimpleNamespace(id=1, full_name="Owner", username="owner"),
+                            custom_title="Xon",
+                        ),
+                        SimpleNamespace(
+                            status="administrator",
+                            user=SimpleNamespace(id=2, full_name="Admin2", username="adm2"),
+                            custom_title=None,
+                            can_delete_messages=True,
+                            can_restrict_members=True,
+                            can_pin_messages=True,
+                            can_promote_members=False,
+                            can_change_info=False,
+                            can_manage_tags=True,
+                        ),
+                    ]
+
+            bot = FakeBot()
+
+            # 1. .staff and .reload in chat_keeper
+            replies = []
+            async def _answer(text, parse_mode=None, reply_markup=None):
+                replies.append(text)
+                return SimpleNamespace(edit_text=lambda *a, **k: None)
+
+            staff_msg = SimpleNamespace(
+                chat=SimpleNamespace(id=chat_id, type="supergroup"),
+                from_user=SimpleNamespace(id=1, full_name="Owner", username="owner", is_bot=False),
+                text=".staff",
+                bot=bot,
+                sender_chat=None,
+                reply_to_message=None,
+                answer=_answer,
+            )
+            await on_chat_keeper_command(staff_msg, cfg, db)
+            assert any("Owner" in r and ".staff" in r for r in replies)
+
+            reload_msg = SimpleNamespace(
+                chat=SimpleNamespace(id=chat_id, type="supergroup"),
+                from_user=SimpleNamespace(id=1, full_name="Owner", username="owner", is_bot=False),
+                text=".reload",
+                bot=bot,
+                sender_chat=None,
+                reply_to_message=None,
+                answer=_answer,
+            )
+            await on_chat_keeper_command(reload_msg, cfg, db)
+            assert any("yangilandi" in r and "Adminlar: <b>2</b>" in r for r in replies)
+
+            # 2. Active lobby + second /game unpins & deletes old, posts & pins new!
+            gm = GameManager(bot=bot, db=db, config=cfg)
+            gm.bot_username = "xon_test_bot"
+            ok, _ = await gm.create_lobby(chat_id, 1, "Owner", "owner")
+            assert ok is True
+            game = gm.get_game(chat_id)
+            assert game is not None
+            first_mid = game.lobby_message_id
+            assert (chat_id, first_mid) in pinned
+
+            game_cmd_msg = SimpleNamespace(
+                chat=SimpleNamespace(id=chat_id, type="supergroup", username=None),
+                from_user=SimpleNamespace(id=2, full_name="Admin2", username="adm2"),
+                sender_chat=None,
+                bot=bot,
+                answer=_answer,
+            )
+            await cmd_game(game_cmd_msg, SimpleNamespace(args=""), db, gm, cfg)
+            assert (chat_id, first_mid) in unpinned
+            assert (chat_id, first_mid) in deleted
+            second_mid = game.lobby_message_id
+            assert second_mid is not None and second_mid != first_mid
+            assert (chat_id, second_mid) in pinned
+            await gm.stop_game(chat_id)
+
+            # 3. Day voting message includes "🗳️ Ovoz berish" button to bot
+            sent.clear()
+            g_vote = GameState(chat_id=chat_id, creator_id=1, phase=GamePhase.DAY, day_number=1, vote_time=1)
+            g_vote.players = {
+                10: PlayerState(user_id=10, full_name="Maf", role_id=RoleId.DON),
+                11: PlayerState(user_id=11, full_name="Civ1", role_id=RoleId.CIVILIAN),
+                12: PlayerState(user_id=12, full_name="Civ2", role_id=RoleId.CIVILIAN),
+                13: PlayerState(user_id=13, full_name="Suic", role_id=RoleId.SUICIDE),
+            }
+            for uid, p in g_vote.players.items():
+                await db.ensure_user(uid, p.full_name)
+            g_vote.lynch_time = 1
+            await gm._run_day_voting(g_vote)
+            vote_msgs = [(txt, kb) for _, _, txt, kb in sent if "OVOZ BERISH BOSHLANDI" in txt]
+            assert vote_msgs and vote_msgs[0][1] is not None
+            assert vote_msgs[0][1].inline_keyboard[0][0].text == "🗳️ Ovoz berish"
+            assert "t.me/xon_test_bot" in vote_msgs[0][1].inline_keyboard[0][0].url
+
+            # 4. Suicide lynched -> game continues (winner is None), then when Peaceful wins, Suicide wins too!
+            g_vote.players[13].alive = False
+            g_vote.players[13].hp = 0
+            g_vote.suicide_winner_id = 13
+            assert g_vote.check_winner() is None  # Don(10) vs Civ1(11), Civ2(12) -> game continues!
+
+            # Mafia eliminated -> Peaceful wins, and lynched Suicide(13) ALSO gets won=True & wins!
+            g_vote.players[10].alive = False
+            g_vote.players[10].hp = 0
+            winner = g_vote.check_winner()
+            assert winner == "peaceful"
+            sent.clear()
+            await gm._finish_game(g_vote, winner)
+            fin_texts = [txt for _, _, txt, _ in sent if "O'YIN YAKUNLANDI" in txt or "G'oliblar" in txt]
+            assert fin_texts and "Suic" in fin_texts[0]
+            # Verify end-of-game post has NO inline buttons
+            assert all(kb is None for _, _, txt, kb in sent if "O'yin tugadi" in txt or "G'oliblar" in txt)
+            suic_prof = await db.get_user(13)
+            assert suic_prof is not None and suic_prof.wins == 1
+
+            # 5. Don is main killer while Mafias only recommend/vote!
+            g_maf = GameState(chat_id=chat_id, creator_id=1, phase=GamePhase.NIGHT, day_number=1)
+            g_maf.players = {
+                20: PlayerState(user_id=20, full_name="DonBoss", role_id=RoleId.DON),
+                21: PlayerState(user_id=21, full_name="MafOne", role_id=RoleId.MAFIA),
+                22: PlayerState(user_id=22, full_name="MafTwo", role_id=RoleId.MAFIA),
+                23: PlayerState(user_id=23, full_name="TargetA", role_id=RoleId.CIVILIAN),
+                24: PlayerState(user_id=24, full_name="TargetB", role_id=RoleId.CIVILIAN),
+            }
+            gm.games[chat_id] = g_maf
+            ok_m1, msg_m1 = gm.submit_night_action(chat_id, 21, "mafia", 23)
+            ok_m2, msg_m2 = gm.submit_night_action(chat_id, 22, "mafia", 23)
+            assert ok_m1 and "Tavsiya" in msg_m1
+            assert ok_m2 and "Tavsiya" in msg_m2
+            ok_don, msg_don = gm.submit_night_action(chat_id, 20, "mafia", 24)
+            assert ok_don and "Don qarori" in msg_don
+            striker, chosen_target = gm._select_mafia_strike(g_maf)
+            assert striker is not None and striker.user_id == 20
+            assert chosen_target is not None and chosen_target.user_id == 24
+        finally:
+            await db.close()
+
+    _run(scenario())
+
+
+
 
 
 

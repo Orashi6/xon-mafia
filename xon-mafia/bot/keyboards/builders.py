@@ -436,13 +436,16 @@ def play_again_kb(
     return kb.as_markup()
 
 
-def go_to_bot_kb(bot_username: Optional[str]) -> Optional[InlineKeyboardMarkup]:
+def go_to_bot_kb(
+    bot_username: Optional[str],
+    text: str = "🤖 Botga o'tish",
+) -> Optional[InlineKeyboardMarkup]:
     if not bot_username:
         return None
     kb = InlineKeyboardBuilder()
     kb.row(
         InlineKeyboardButton(
-            text="🤖 Botga o'tish",
+            text=text,
             url=f"https://t.me/{bot_username.lstrip('@')}",
         )
     )

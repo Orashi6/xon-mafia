@@ -309,6 +309,47 @@ class GameManager:
         except TelegramAPIError:
             pass
 
+    async def _delete_message(self, chat_id: int, message_id: Optional[int]) -> bool:
+        if self.bot is None or message_id is None:
+            return False
+        try:
+            await self.bot.delete_message(chat_id=chat_id, message_id=message_id)
+            return True
+        except TelegramAPIError:
+            return False
+
+    async def repost_lobby_message(self, chat_id: int) -> Tuple[bool, str]:
+        """When /game is invoked during an active game: repost & re-pin lobby list (deleting/unpinning old)."""
+        async with self._chat_lock(chat_id):
+            game = self.games.get(chat_id)
+            if game is None or game.phase == GamePhase.FINISHED:
+                return False, "❌ Bu guruhda faol o'yin yo'q."
+
+            if game.phase == GamePhase.LOBBY:
+                old_mid = game.lobby_message_id
+                await self._unpin_message(chat_id, old_mid)
+                deleted = await self._delete_message(chat_id, old_mid)
+                if not deleted:
+                    await self._clear_reply_markup(chat_id, old_mid)
+
+                msg = await self._send_group(
+                    chat_id,
+                    self.format_lobby_text(game),
+                    reply_markup=lobby_kb(chat_id, self.bot_username),
+                )
+                if msg is not None:
+                    game.lobby_message_id = msg.message_id
+                    game.last_group_message_id = msg.message_id
+                    await self._pin_message(chat_id, msg.message_id)
+                    await self._persist_active_games()
+                return True, "🔄 O'yinchilar ro'yxati qayta chiqarildi."
+
+            await self._send_group(
+                chat_id,
+                self.format_alive_list(game, include_roles=True),
+            )
+            return True, "👥 O'yindagi o'yinchilar ro'yxati."
+
     async def _edit_lobby_message(self, game: GameState) -> None:
         if self.bot is None or game.lobby_message_id is None:
             return
@@ -769,6 +810,18 @@ class GameManager:
                 return False, "❌ O'z mafiya sherigingizga hujum qila olmaysiz."
             game.night.mafia_votes[user_id] = target_id
             self._finish_primary_damage_action(game, user_id, target_id)
+            has_alive_don = bool(game.alive_by_role(RoleId.DON))
+            if self.bot is not None:
+                try:
+                    asyncio.get_running_loop().create_task(
+                        self._notify_mafia_family_vote(game, player, target, has_alive_don=has_alive_don)
+                    )
+                except RuntimeError:
+                    pass
+            if eff_role == RoleId.DON:
+                return True, f"🤵🏼‍♂️ Don qarori (asosiy): <b>{target.full_name}</b>"
+            if has_alive_don:
+                return True, f"🤝 Tavsiya (ovoz) yuborildi: <b>{target.full_name}</b> <i>(yakuniy qaror Donda)</i>"
             return True, f"🔫 Nishon tanlandi: <b>{target.full_name}</b>"
 
         if action == "maniac" and eff_role == RoleId.MANIAC:
@@ -890,6 +943,34 @@ class GameManager:
             return True, f"📰 Solishtiriladi: <b>{first_name}</b> va <b>{target.full_name}</b>"
 
         return False, "❌ Bu harakat sizning rolingizga mos emas."
+
+    async def _notify_mafia_family_vote(
+        self,
+        game: GameState,
+        actor: PlayerState,
+        target: PlayerState,
+        *,
+        has_alive_don: bool,
+    ) -> None:
+        teammates = [p for p in game.alive_by_faction(Faction.MAFIA) if p.user_id != actor.user_id]
+        if not teammates:
+            return
+        if actor.effective_role_id == RoleId.DON:
+            note = (
+                f"🤵🏼‍♂️ <b>Don qarori:</b> {escape(actor.full_name)} yakuniy nishonni tanladi — "
+                f"🎯 <b>{escape(target.full_name)}</b>"
+            )
+        elif has_alive_don:
+            note = (
+                f"🤝 <b>Mafiya tavsiyasi:</b> {escape(actor.full_name)} ovoz berdi — "
+                f"🎯 <b>{escape(target.full_name)}</b> <i>(yakuniy qarorni Don beradi)</i>"
+            )
+        else:
+            note = (
+                f"🔫 <b>Mafiya ovozi:</b> {escape(actor.full_name)} — "
+                f"🎯 <b>{escape(target.full_name)}</b>"
+            )
+        await asyncio.gather(*(self._send_dm(tm.user_id, note) for tm in teammates))
 
     async def relay_mafia_chat(self, user_id: int, text: str) -> bool:
         """Relay a private DM from an alive Mafia member to all other alive Mafia teammates during Night."""
@@ -1442,11 +1523,27 @@ class GameManager:
                     targets = [t for t in alive if t.user_id != p.user_id and (t.is_zombie or t.role.faction != Faction.MAFIA)]
                 else:
                     targets = [t for t in alive if t.role.faction != Faction.MAFIA]
+                has_don = bool(game.alive_by_role(RoleId.DON))
+                if eff_role == RoleId.DON:
+                    mafia_prompt = (
+                        f"{dub_note}🤵🏼‍♂️ <b>{game.day_number}-TUN · DON QARORI (Asosiy)</b>\n\n"
+                        "<i>Mafiya oilasida yakuniy zarbani siz tanlaysiz. Bu kecha kim yo'q qilinadi?</i>"
+                    )
+                elif has_don:
+                    mafia_prompt = (
+                        f"{dub_note}🤵🏼 <b>{game.day_number}-TUN · TAVSIYA (OVOZ)</b>\n\n"
+                        "<i>Kimni o'ldirishni tavsiya qilasiz?\n"
+                        "💡 Yakuniy qarorni <b>🤵🏼‍♂️ Don</b> qabul qiladi.</i>"
+                    )
+                else:
+                    mafia_prompt = (
+                        f"{dub_note}🌑 <b>{game.day_number}-TUN · BUYRUQ</b>\n\n"
+                        "<i>Shahar jim. Kimning nomi qora ro'yxatga tushadi?</i>"
+                    )
                 tasks.append(
                     self._send_dm(
                         p.user_id,
-                        f"{dub_note}🌑 <b>{game.day_number}-TUN · BUYRUQ</b>\n\n"
-                        "<i>Shahar jim. Kimning nomi qora ro'yxatga tushadi?</i>",
+                        mafia_prompt,
                         reply_markup=night_targets_kb(game.chat_id, "mafia", targets),
                     )
                 )
@@ -2288,6 +2385,7 @@ class GameManager:
             "🗳️ <b>OVOZ BERISH BOSHLANDI</b>\n\n"
             f"<i>Shubhalini bot lichkasida belgilang. Har bir ovoz hal qiluvchi.</i>{blackout_note}\n\n"
             f"⏳ <b>Vaqt: {vote_dur}s</b>",
+            reply_markup=go_to_bot_kb(self.bot_username, text="🗳️ Ovoz berish"),
         )
 
         await asyncio.gather(
@@ -2409,10 +2507,13 @@ class GameManager:
                 f"🎭 Roli: <b>{candidate.role.label}</b> · <i>{candidate.role.faction_label}</i>"
             )
 
-            # Suicide (Joker) wins solo immediately when lynched!
+            # Suicide (Joker) exits the game when lynched, and shares victory at the end!
             if candidate.role_id == RoleId.SUICIDE:
                 game.suicide_winner_id = candidate.user_id
-                msg += "\n\n🃏 <b>Suidsid o'z maqsadiga erishdi!</b>"
+                msg += (
+                    "\n\n🃏 <b>Suidsid o'z maqsadiga erishdi!</b> "
+                    "O'yindan chiqdi va o'yin oxirida g'oliblar orasida bo'ladi."
+                )
 
             if candidate.role_id == RoleId.KAMIKAZE and yes_voters:
                 alive_yes = [
@@ -2474,19 +2575,25 @@ class GameManager:
         is_group_vip = bool(getattr(gs_cur, "is_vip", False))
 
         for p in game.players.values():
-            # Dead players CANNOT win (except Suicide whose solo win condition is being lynched)
+            # Dead players CANNOT win (except lynched Suicide who joins the winners at the end)
+            is_lynched_suicide = (
+                game.suicide_winner_id is not None and p.user_id == game.suicide_winner_id
+            )
             if winner_side == "suicide":
-                won = p.user_id == game.suicide_winner_id
+                won = is_lynched_suicide
             else:
-                won = p.alive and (
-                    (winner_side == "peaceful" and p.role.faction == Faction.PEACEFUL)
-                    or (winner_side == "mafia" and p.role.faction == Faction.MAFIA)
-                    or (winner_side == "maniac" and p.role_id == RoleId.MANIAC)
-                    or (winner_side == "zombies" and p.is_zombie)
-                    or (winner_side == "humans" and not p.is_zombie)
-                    or (winner_side == "pair" and p.alive)
-                    or (winner_side == "clan_red" and p.team == "red")
-                    or (winner_side == "clan_blue" and p.team == "blue")
+                won = is_lynched_suicide or (
+                    p.alive
+                    and (
+                        (winner_side == "peaceful" and p.role.faction == Faction.PEACEFUL)
+                        or (winner_side == "mafia" and p.role.faction == Faction.MAFIA)
+                        or (winner_side == "maniac" and p.role_id == RoleId.MANIAC)
+                        or (winner_side == "zombies" and p.is_zombie)
+                        or (winner_side == "humans" and not p.is_zombie)
+                        or (winner_side == "pair" and p.alive)
+                        or (winner_side == "clan_red" and p.team == "red")
+                        or (winner_side == "clan_blue" and p.team == "blue")
+                    )
                 )
             coin_reward = self.config.win_coin_reward if won else self.config.participation_coin_reward
             olmos_reward = self.config.win_olmos_reward if won else 0
@@ -2542,7 +2649,6 @@ class GameManager:
             getattr(gs_cur, "chat_title", ""),
             len(batch_payload),
         )
-        miniapp_on = await self.db.is_miniapp_enabled() and bool(await self.db.get_miniapp_url())
 
         dm_payloads: List[Tuple[int, str]] = []
         for p, won, coin_reward, olmos_reward in player_dm_meta:
@@ -2650,13 +2756,6 @@ class GameManager:
         mvp_name = top_killer.full_name if (top_killer and top_killer.kills > 0) else (
             next((pl.full_name for pl in players_all if pl.alive), "")
         )
-        share_txt = f"🏆 Xon Mafia o'yinida {winner_title or 'G`alaba'} g'olib bo'ldi! ({dur_str})"
-        end_kb = play_again_kb(
-            game.chat_id,
-            bot_username=self.bot_username,
-            share_text=share_txt,
-            miniapp_enabled=miniapp_on,
-        )
 
         await self._unpin_message(game.chat_id, game.lobby_message_id)
         sent_photo_ok = False
@@ -2675,7 +2774,6 @@ class GameManager:
                     photo=BufferedInputFile(png_bytes, filename="xon_victory.png"),
                     caption=summary_text,
                     parse_mode="HTML",
-                    reply_markup=end_kb,
                 )
                 sent_photo_ok = True
             except TelegramAPIError:
@@ -2685,7 +2783,6 @@ class GameManager:
             await self._send_group(
                 game.chat_id,
                 summary_text,
-                reply_markup=end_kb,
             )
 
         extra_dms = []
@@ -2775,13 +2872,6 @@ class GameManager:
             await self.assign_roles(game)
             await self._send_role_briefings(game)
 
-            await self._send_group(
-                game.chat_id,
-                "🌑 <b>O'YIN BOSHLANDI</b>\n\n"
-                "<i>Maxfiy rollar bot lichkasida tarqatildi.\n"
-                "Shahar uzra qorong'ilik tushmoqda — hech kimga ishonmang.</i>",
-            )
-
             while game.phase != GamePhase.FINISHED:
                 game.day_number += 1
                 night_dur, day_dur, _, _ = self._phase_durations(game)
@@ -2793,12 +2883,17 @@ class GameManager:
 
                 night_text = (
                     f"🌑 <b>{game.day_number}-TUN KIRIB KELDI</b>\n\n"
-                    "<i>Shahar chiroqlari so'ndi. Soyalar harakatga keltirildi.\n"
+                    "<i>Maxfiy rollar bot lichkasida tarqatildi. Soyalar harakatga keltirildi.\n"
                     "Aktiv rollar — bot lichkasida buyruqlarni bajaring.</i>\n\n"
                     f"⏳ <b>Tun davomiyligi: {night_dur}s</b>"
+                    if game.day_number == 1
+                    else (
+                        f"🌑 <b>{game.day_number}-TUN KIRIB KELDI</b>\n\n"
+                        "<i>Shahar chiroqlari so'ndi. Soyalar harakatga keltirildi.\n"
+                        "Aktiv rollar — bot lichkasida buyruqlarni bajaring.</i>\n\n"
+                        f"⏳ <b>Tun davomiyligi: {night_dur}s</b>"
+                    )
                 )
-                if game.day_number == 1:
-                    night_text += "\n\n" + self.format_alive_list(game)
 
                 sent_night = await self._send_group_phase_media(
                     game.chat_id,

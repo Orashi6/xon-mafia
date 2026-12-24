@@ -204,7 +204,7 @@ ROLES: Dict[RoleId, Role] = {
         base_hp=100,
         description=(
             "Ayyor o'yinchi! Maqsadingiz — kunduzi shahar sizni osishi. "
-            "Agar osilsangiz, darhol yolg'iz o'zingiz g'alaba qozonasiz!"
+            "Osilsangiz o'yindan chiqasiz, lekin o'yin davom etadi va oxirida g'oliblar orasida bo'lasiz!"
         ),
     ),
     RoleId.BODYGUARD: Role(

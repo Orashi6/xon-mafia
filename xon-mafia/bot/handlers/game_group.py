@@ -403,6 +403,10 @@ async def cmd_game(
         )
         return
 
+    if game_manager.has_active_game(message.chat.id):
+        await game_manager.repost_lobby_message(message.chat.id)
+        return
+
     ok, msg = await game_manager.create_lobby(
         chat_id=message.chat.id,
         creator_id=message.from_user.id,
