@@ -1496,3 +1496,16 @@ async def on_bot_added_to_group(event: ChatMemberUpdated, db: Database) -> None:
             event.from_user.id,
             getattr(event.chat, "title", "") or str(event.chat.id),
         )
+        bot = getattr(event, "bot", None)
+        if bot is not None:
+            welcome_note = (
+                "🎩 <b>Xon Mafia</b> guruhga qo'shildi!\n"
+                "🛡️ Bot to'liq ishlashi uchun <b>Admin</b> berishingiz afzal.\n"
+                "🎮 Boshlash: <code>/game</code>"
+                if new_s == "member"
+                else "🎩 <b>Xon Mafia</b> guruhga qo'shildi! 🎮 Boshlash: <code>/game</code>"
+            )
+            try:
+                await bot.send_message(chat_id=event.chat.id, text=welcome_note, parse_mode="HTML")
+            except TelegramAPIError:
+                pass

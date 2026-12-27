@@ -2603,6 +2603,89 @@ def test_reload_staff_direct_night_suicide_continue_vote_btn_and_game_repin(tmp_
     _run(scenario())
 
 
+def test_overall_group_stats_and_admin_panel(tmp_path):
+    """Verify aggregated group statistics in DB, Admin Panel (adm:groups), and /topgroups summary."""
+    from types import SimpleNamespace
+    from bot.config import Config
+    from bot.database import Database
+    from bot.handlers.admin import cb_admin_groups
+    from bot.handlers.private import _build_top_groups_text
+
+    async def scenario():
+        cfg = Config(bot_token="123:TEST", database_path=str(tmp_path / "gstats.db"), admin_ids={1})
+        db = Database(cfg.database_path, cfg)
+        await db.init()
+        try:
+            await db.ensure_user(1, "Admin", "adm")
+            await db.ensure_user(2, "PlayerA", "pa")
+            await db.add_balance(1, olmos=50)
+
+            await db.update_group_settings(-1001, mode="mega", anti_link=True)
+            await db.update_group_settings(-1002, mode="zombie", anti_flood=True)
+            await db.record_group_inviter(-1001, 1, "Alpha Mafia")
+            await db.record_group_match_and_bonus(-1001, "Alpha Mafia", player_count=6)
+            await db.record_group_match_and_bonus(-1001, "Alpha Mafia", player_count=5)
+            await db.record_group_match_and_bonus(-1002, "Zombie Clan", player_count=4)
+            await db.record_group_member(-1001, 1, "Admin", "adm")
+            await db.record_group_member(-1001, 2, "PlayerA", "pa")
+            await db.activate_group_vip(-1001, 1, days=30, olmos_cost=25, chat_title="Alpha Mafia")
+
+            gs = await db.get_overall_group_stats(limit=10)
+            assert gs["total_groups"] == 2
+            assert gs["active_groups"] == 2
+            assert gs["vip_groups"] == 1
+            assert gs["total_games"] == 3
+            assert gs["total_members"] == 2
+            assert gs["antilink_groups"] == 1 and gs["antiflood_groups"] == 1
+            assert gs["modes"]["mega"] == 1 and gs["modes"]["zombie"] == 1
+            assert gs["top_groups"][0]["title"] == "Alpha Mafia"
+
+            edits = []
+            async def _rec_edit(text="", reply_markup=None, parse_mode=None):
+                edits.append(text)
+            async def _noop(*a, **k):
+                pass
+            cb = SimpleNamespace(
+                data="adm:groups",
+                from_user=SimpleNamespace(id=1, full_name="Admin"),
+                message=SimpleNamespace(chat=SimpleNamespace(id=1), edit_text=_rec_edit),
+                answer=_noop,
+            )
+            await cb_admin_groups(cb, db, SimpleNamespace(games={-1001: object()}), cfg)
+            assert edits and "GURUHLARDAGI UMUMIY STATISTIKA" in edits[-1]
+            assert "Alpha Mafia" in edits[-1] and "Jami o'ynalgan o'yinlar: <b>3</b>" in edits[-1]
+
+            top_txt = await _build_top_groups_text(db)
+            assert "Jami: <b>2</b> guruh" in top_txt and "O'yinlar: <b>3</b>" in top_txt
+
+            from bot.keyboards.builders import main_menu_kb
+            from bot.handlers.game_group import on_bot_added_to_group
+            kb = main_menu_kb("xon_test_bot")
+            add_btn = next(b for row in kb.inline_keyboard for b in row if b.url and "startgroup=" in b.url)
+            assert "admin=delete_messages+restrict_members+pin_messages+invite_users" in add_btn.url
+
+            sent_notes = []
+            async def _fake_send_msg(chat_id, text, parse_mode=None):
+                sent_notes.append((chat_id, text))
+            bot_stub = SimpleNamespace(send_message=_fake_send_msg)
+            await on_bot_added_to_group(
+                SimpleNamespace(
+                    chat=SimpleNamespace(id=-1003, type="supergroup", title="NewGroup"),
+                    from_user=SimpleNamespace(id=2, full_name="PlayerA", username="pa", is_bot=False),
+                    old_chat_member=SimpleNamespace(status="left"),
+                    new_chat_member=SimpleNamespace(status="member"),
+                    bot=bot_stub,
+                ),
+                db,
+            )
+            assert sent_notes and "Admin" in sent_notes[-1][1] and "afzal" in sent_notes[-1][1]
+        finally:
+            await db.close()
+
+    _run(scenario())
+
+
+
 
 
 

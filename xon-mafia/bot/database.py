@@ -462,7 +462,7 @@ class _Session:
                 self._cache_flags.add("users")
             if any(t in sl for t in ("user_heroes", "user_items", "transactions", "star_payments", "required_channels")):
                 self._cache_flags.add("stats")
-            if "group_settings" in sl or "group_members" in sl:
+            if "group_settings" in sl or "group_members" in sl or "group_referrals" in sl or "group_stats" in sl or "group_activity" in sl:
                 self._cache_flags.add("groups")
 
     async def executemany(self, sql: str, seq_of_params: List[Tuple[Any, ...]]) -> None:
@@ -1248,6 +1248,7 @@ class Database:
         self._cache_bot_stats: Optional[Tuple[float, Dict[str, Any]]] = None
         self._cache_leaderboards: Dict[Tuple[str, int], Tuple[float, List[UserProfile]]] = {}
         self._cache_top_groups: Dict[int, Tuple[float, List[Dict[str, Any]]]] = {}
+        self._cache_overall_group_stats: Optional[Tuple[float, Dict[str, Any]]] = None
         self._cache_channels: Optional[List[RequiredChannel]] = None
         self._cache_maintenance: Optional[bool] = None
         self._cache_double_event: Optional[bool] = None
@@ -1295,6 +1296,7 @@ class Database:
         self._cache_bot_stats = None
         self._cache_leaderboards.clear()
         self._cache_top_groups.clear()
+        self._cache_overall_group_stats = None
         self._cache_channels = None
         self._cache_maintenance = None
         self._cache_double_event = None
@@ -1613,6 +1615,7 @@ class Database:
             self._cache_bot_stats = None
         if "groups" in flags:
             self._cache_top_groups.clear()
+            self._cache_overall_group_stats = None
 
     @asynccontextmanager
     async def _endpoint_session(
@@ -6980,3 +6983,114 @@ class Database:
         ]
         self._cache_top_groups[limit] = (now_m + 60.0, res)
         return [dict(x) for x in res]
+
+    async def get_overall_group_stats(self, limit: int = 10) -> Dict[str, Any]:
+        """Return aggregated statistics across all bot groups (with 60s in-memory cache)."""
+        now_m = time.monotonic()
+        if (
+            self._cache_overall_group_stats is not None
+            and self._cache_overall_group_stats[0] > now_m
+            and limit == 10
+        ):
+            return dict(self._cache_overall_group_stats[1])
+
+        now_iso = self._now_iso()
+        async with self._session() as s:
+            gs_summary = await s.fetchone(
+                """
+                SELECT
+                    COUNT(*) AS total_groups,
+                    COALESCE(SUM(CASE WHEN games_count > 0 THEN 1 ELSE 0 END), 0) AS active_groups,
+                    COALESCE(SUM(games_count), 0) AS total_games,
+                    COALESCE(SUM(CASE WHEN vip_until IS NOT NULL AND vip_until > ? THEN 1 ELSE 0 END), 0) AS vip_groups,
+                    COALESCE(SUM(CASE WHEN anti_link = 1 THEN 1 ELSE 0 END), 0) AS antilink_groups,
+                    COALESCE(SUM(CASE WHEN anti_flood = 1 THEN 1 ELSE 0 END), 0) AS antiflood_groups
+                FROM group_settings
+                WHERE chat_id < 0
+                """,
+                now_iso,
+            )
+            members_summary = await s.fetchone(
+                """
+                SELECT
+                    COUNT(*) AS total_members,
+                    COUNT(DISTINCT chat_id) AS chats_with_members
+                FROM group_members
+                WHERE chat_id < 0
+                """
+            )
+            act_summary = await s.fetchone(
+                """
+                SELECT
+                    COALESCE(SUM(total_messages), 0) AS total_messages,
+                    COUNT(DISTINCT user_id) AS active_chatters
+                FROM group_activity
+                WHERE chat_id < 0
+                """
+            )
+            ref_summary = await s.fetchone(
+                """
+                SELECT
+                    COUNT(*) AS ref_groups_total,
+                    COALESCE(SUM(CASE WHEN rewarded = 1 THEN 1 ELSE 0 END), 0) AS ref_groups_rewarded
+                FROM group_referrals
+                WHERE chat_id < 0
+                """
+            )
+            mode_rows = await s.fetchall(
+                """
+                SELECT mode, COUNT(*) AS cnt
+                FROM group_settings
+                WHERE chat_id < 0
+                GROUP BY mode
+                ORDER BY cnt DESC
+                """
+            )
+            top_rows = await s.fetchall(
+                """
+                SELECT g.chat_id,
+                       COALESCE(NULLIF(g.chat_title, ''), 'Guruh ' || CAST(g.chat_id AS TEXT)) AS title,
+                       g.mode,
+                       g.games_count,
+                       g.vip_until,
+                       (SELECT COUNT(*) FROM group_members m WHERE m.chat_id = g.chat_id) AS members_cnt
+                FROM group_settings g
+                WHERE g.chat_id < 0
+                ORDER BY g.games_count DESC, members_cnt DESC
+                LIMIT ?
+                """,
+                limit,
+            )
+
+        gs_cnt = int(gs_summary["total_groups"] or 0) if gs_summary else 0
+        chats_m = int(members_summary["chats_with_members"] or 0) if members_summary else 0
+        ref_cnt = int(ref_summary["ref_groups_total"] or 0) if ref_summary else 0
+        res: Dict[str, Any] = {
+            "total_groups": max(gs_cnt, chats_m, ref_cnt),
+            "settings_groups": gs_cnt,
+            "active_groups": int(gs_summary["active_groups"] or 0) if gs_summary else 0,
+            "vip_groups": int(gs_summary["vip_groups"] or 0) if gs_summary else 0,
+            "antilink_groups": int(gs_summary["antilink_groups"] or 0) if gs_summary else 0,
+            "antiflood_groups": int(gs_summary["antiflood_groups"] or 0) if gs_summary else 0,
+            "total_games": int(gs_summary["total_games"] or 0) if gs_summary else 0,
+            "total_members": int(members_summary["total_members"] or 0) if members_summary else 0,
+            "total_messages": int(act_summary["total_messages"] or 0) if act_summary else 0,
+            "active_chatters": int(act_summary["active_chatters"] or 0) if act_summary else 0,
+            "ref_groups_total": ref_cnt,
+            "ref_groups_rewarded": int(ref_summary["ref_groups_rewarded"] or 0) if ref_summary else 0,
+            "modes": {str(r["mode"]): int(r["cnt"] or 0) for r in mode_rows},
+            "top_groups": [
+                {
+                    "chat_id": int(r["chat_id"]),
+                    "title": str(r["title"]),
+                    "mode": str(r.get("mode") or "classic"),
+                    "games_count": int(r["games_count"] or 0),
+                    "members_count": int(r["members_cnt"] or 0),
+                    "is_vip": bool(r.get("vip_until") and str(r["vip_until"]) > now_iso),
+                }
+                for r in top_rows
+            ],
+        }
+        if limit == 10:
+            self._cache_overall_group_stats = (now_m + 60.0, res)
+        return dict(res)

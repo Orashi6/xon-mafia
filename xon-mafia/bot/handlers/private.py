@@ -831,8 +831,16 @@ async def cmd_open_miniapp(message: Message, db: Database, game_manager: GameMan
 
 
 async def _build_top_groups_text(db: Database) -> str:
-    groups = await db.get_top_groups(limit=10)
-    lines = ["🏘️ <b>ENG FAOL TOP GURUHLAR</b>", ""]
+    overall = await db.get_overall_group_stats(limit=10)
+    groups = [g for g in overall["top_groups"] if g["games_count"] > 0]
+    lines = [
+        "🏘️ <b>ENG FAOL TOP GURUHLAR</b>",
+        f"📊 Jami: <b>{overall['total_groups']:,}</b> guruh · "
+        f"Faol: <b>{overall['active_groups']:,}</b> · "
+        f"O'yinlar: <b>{overall['total_games']:,}</b> · "
+        f"VIP: <b>{overall['vip_groups']:,}</b>",
+        "",
+    ]
     if not groups:
         lines.append("<i>Hozircha faol guruhlar reytingi bo'sh. Guruhda <code>/game</code> o'ynang!</i>")
     else:

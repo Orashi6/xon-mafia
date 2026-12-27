@@ -12,7 +12,7 @@ from aiogram.client.default import DefaultBotProperties
 from aiogram.dispatcher.event.bases import UNHANDLED
 from aiogram.enums import ParseMode
 from aiogram.exceptions import TelegramAPIError
-from aiogram.types import BotCommand, BotCommandScopeChat, CallbackQuery, ErrorEvent
+from aiogram.types import BotCommand, BotCommandScopeChat, CallbackQuery, ChatAdministratorRights, ErrorEvent
 
 ALLOWED_UPDATES = [
     "message",
@@ -97,6 +97,26 @@ async def set_bot_commands(bot: Bot, admin_ids: set[int]) -> None:
         BotCommand(command="rules", description="O'yin qoidalari"),
     ]
     await bot.set_my_commands(commands)
+    try:
+        await bot.set_my_default_administrator_rights(
+            rights=ChatAdministratorRights(
+                is_anonymous=False,
+                can_manage_chat=True,
+                can_delete_messages=True,
+                can_manage_video_chats=False,
+                can_restrict_members=True,
+                can_promote_members=False,
+                can_change_info=False,
+                can_invite_users=True,
+                can_post_stories=False,
+                can_edit_stories=False,
+                can_delete_stories=False,
+                can_pin_messages=True,
+            ),
+            for_channels=False,
+        )
+    except TelegramAPIError:
+        pass
 
     admin_commands = [
         BotCommand(command="admin", description="Admin panel"),
@@ -112,6 +132,7 @@ async def set_bot_commands(bot: Bot, admin_ids: set[int]) -> None:
         BotCommand(command="set_vip_price", description="VIP narxini sozlash"),
         BotCommand(command="set_night_media", description="Global tun rasmini o'rnatish"),
         BotCommand(command="set_day_media", description="Global kun rasmini o'rnatish"),
+        BotCommand(command="groupstats", description="Guruhlardagi umumiy statistika"),
         BotCommand(command="syncdb", description="DB va Supabase zaxira holati"),
         BotCommand(command="add_channel", description="Majburiy kanal qo'shish"),
     ] + commands

@@ -21,6 +21,9 @@ from bot.models.items import list_items
 from bot.models.roles import ROLE_SHOP_CATALOG, ROLES, TOGGLEABLE_ROLES, RoleId
 
 
+GROUP_ADD_ADMIN_QUERY = "startgroup=true&admin=delete_messages+restrict_members+pin_messages+invite_users"
+
+
 def main_menu_kb(
     bot_username: Optional[str] = None,
     *,
@@ -78,7 +81,7 @@ def main_menu_kb(
         kb.row(
             InlineKeyboardButton(
                 text="➕ Guruhga qo'shish",
-                url=f"https://t.me/{bot_username}?startgroup=true",
+                url=f"https://t.me/{bot_username}?{GROUP_ADD_ADMIN_QUERY}",
             )
         )
     return kb.as_markup()
@@ -422,7 +425,7 @@ def play_again_kb(
         row2 = [
             InlineKeyboardButton(
                 text="➕ Guruhga qo'shish",
-                url=f"https://t.me/{bot_username}?startgroup=true",
+                url=f"https://t.me/{bot_username}?{GROUP_ADD_ADMIN_QUERY}",
             )
         ]
         if miniapp_enabled:
@@ -643,10 +646,24 @@ def admin_home_kb(
         )
         kb.row(
             InlineKeyboardButton(text="🗄️ DB & Zaxira", callback_data="adm:db"),
+            InlineKeyboardButton(text="🏘️ Guruhlar stat", callback_data="adm:groups"),
+        )
+    else:
+        kb.row(
+            InlineKeyboardButton(text="🏘️ Guruhlar stat", callback_data="adm:groups"),
         )
     kb.row(
         InlineKeyboardButton(text="🔄 Yangilash", callback_data="adm:home"),
         InlineKeyboardButton(text="🏠 Menyu", callback_data="menu:home"),
+    )
+    return kb.as_markup()
+
+
+def admin_groups_kb() -> InlineKeyboardMarkup:
+    kb = InlineKeyboardBuilder()
+    kb.row(
+        InlineKeyboardButton(text="🔄 Yangilash", callback_data="adm:groups"),
+        InlineKeyboardButton(text="⬅️ Admin panel", callback_data="adm:home"),
     )
     return kb.as_markup()
 

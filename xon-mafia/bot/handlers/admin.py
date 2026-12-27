@@ -30,6 +30,7 @@ from bot.keyboards.builders import (
     admin_db_kb,
     admin_gift_prices_kb,
     admin_grant_hero_kb,
+    admin_groups_kb,
     admin_hero_prices_kb,
     admin_home_kb,
     admin_item_prices_kb,
@@ -967,6 +968,75 @@ async def cb_admin_games(
         text = "\n".join(lines)
     await _safe_edit(cb, text, reply_markup=admin_home_kb())
     await cb.answer()
+
+
+async def _build_overall_group_stats_text(db: Database, game_manager: GameManager) -> str:
+    gs = await db.get_overall_group_stats(limit=10)
+    mode_labels = {
+        "classic": "🎩 Klassik",
+        "fast": "⚡ Tezkor",
+        "mega": "🔥 Mega",
+        "zombie": "🧟 Zombi",
+        "para": "💞 Para",
+        "clan": "⚔️ Klan",
+    }
+    modes_str = (
+        " · ".join(f"{mode_labels.get(k, k)}: <b>{v}</b>" for k, v in gs["modes"].items())
+        if gs["modes"]
+        else "<i>ma'lumot yo'q</i>"
+    )
+    lines = [
+        "🏘️ <b>GURUHLARDAGI UMUMIY STATISTIKA</b>\n",
+        f"💬 Jami guruhlar: <b>{gs['total_groups']:,}</b>  ·  Faol (o'yin bo'lgan): <b>{gs['active_groups']:,}</b>",
+        f"👑 VIP guruhlar: <b>{gs['vip_groups']:,}</b>  ·  🎮 Hozir jonli o'yin: <b>{len(game_manager.games)}</b>",
+        f"🕹️ Jami o'ynalgan o'yinlar: <b>{gs['total_games']:,}</b>",
+        f"👥 Guruhlardagi a'zolar: <b>{gs['total_members']:,}</b>  ·  ✍️ Xabarlar: <b>{gs['total_messages']:,}</b>",
+        f"🔗 Anti-link: <b>{gs['antilink_groups']}</b>  ·  🌊 Anti-flood: <b>{gs['antiflood_groups']}</b>",
+        f"🎁 Guruh referallari: <b>{gs['ref_groups_rewarded']:,}/{gs['ref_groups_total']:,}</b> (+10 💎 berilgan)",
+        f"\n🎭 <b>Rejimlar taqsimoti:</b>\n   {modes_str}",
+        "\n🏆 <b>TOP-10 FAOL GURUHLAR:</b>",
+    ]
+    if not gs["top_groups"]:
+        lines.append("<i>Hozircha guruhlar statistikasi bo'sh.</i>")
+    else:
+        for idx, g in enumerate(gs["top_groups"], start=1):
+            medal = {1: "🥇", 2: "🥈", 3: "🥉"}.get(idx, f"{idx}.")
+            vip_tag = " 👑" if g["is_vip"] else ""
+            m_lbl = mode_labels.get(g["mode"], g["mode"])
+            lines.append(
+                f"{medal} <b>{escape(g['title'])}</b>{vip_tag} — 🎮 <b>{g['games_count']}</b> o'yin · 👥 {g['members_count']} · <i>{m_lbl}</i>"
+            )
+    return "\n".join(lines)
+
+
+@router.callback_query(F.data == "adm:groups")
+async def cb_admin_groups(
+    cb: CallbackQuery,
+    db: Database,
+    game_manager: GameManager,
+    config: Config,
+) -> None:
+    if not await _has_admin_access(cb.from_user.id, db, config):
+        await cb.answer("❌ Faqat adminlar uchun!", show_alert=True)
+        return
+    await _safe_edit(cb, await _build_overall_group_stats_text(db, game_manager), reply_markup=admin_groups_kb())
+    await cb.answer()
+
+
+@router.message(Command("groupstats"), F.chat.type == "private")
+async def cmd_admin_group_stats(
+    message: Message,
+    db: Database,
+    game_manager: GameManager,
+    config: Config,
+) -> None:
+    if message.from_user is None or not await _has_admin_access(message.from_user.id, db, config):
+        return
+    await message.answer(
+        await _build_overall_group_stats_text(db, game_manager),
+        reply_markup=admin_groups_kb(),
+        parse_mode="HTML",
+    )
 
 
 @router.callback_query(F.data.startswith("adm:users:"))
